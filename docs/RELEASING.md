@@ -75,12 +75,18 @@ Repository Actions secrets (never commit the values):
 | --- | --- |
 | `MACOS_CERTIFICATE` | Base64 PKCS#12 of the selected Developer ID Application identity |
 | `MACOS_CERTIFICATE_PASSWORD` | Random password protecting that export |
-| `MACOS_SIGN_IDENTITY` | Developer ID identity or certificate fingerprint |
+| `MACOS_SIGN_IDENTITY` | Exact Developer ID Application name or 40-digit SHA-1 certificate fingerprint |
 | `APPLE_API_KEY` | App Store Connect API private key in P8 format |
 | `APPLE_API_KEY_ID` | Key ID |
 | `APPLE_API_ISSUER` | Issuer ID |
 
-Each runner imports the identity into a temporary keychain, signs nested code
+Before a stable or candidate publication build, the Mac runner checks that
+the temporary keychain contains the configured, valid Developer ID Application
+identity. A signing dry run checks private key access. The preflight receives
+only the three certificate secrets. A missing, ambiguous or expired identity
+stops the build before it fetches CEF.
+
+The Mac packaging step imports the identity into a fresh temporary keychain, signs nested code
 inside out with the hardened runtime, submits to Apple's notary service, staples
 the ticket, and runs strict signature and Gatekeeper checks. Temporary keychains
 and credential files are removed on exit. The Developer ID team alone cannot

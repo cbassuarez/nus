@@ -157,6 +157,25 @@ class ReleaseTests(unittest.TestCase):
         self.assertIn('NUS_CHANNEL=preview sh',notes)
         self.assertNotIn('Every package is signed',notes)
 
+    def test_mac_identity_is_selected_by_exact_valid_name_or_fingerprint(self):
+        spec = importlib.util.spec_from_file_location('identity', Path(__file__).with_name('mac-identity.py'))
+        identity = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(identity)
+        name = 'Developer ID Application: Example (0123456789)'
+        first, other = 'A' * 40, 'B' * 40
+        valid = f'  1) {first} "{name}"\n'
+        self.assertEqual(identity.resolve(name + '\r\n', valid), first)
+        self.assertEqual(identity.resolve(first.lower(), valid), first)
+        for expected in ('', 'Example', other, 'Developer ID Application'):
+            with self.assertRaisesRegex(ValueError, 'exactly one'):
+                identity.resolve(expected, valid)
+        renewed = valid + f'  2) {other} "{name}"\n'
+        with self.assertRaisesRegex(ValueError, 'exactly one'):
+            identity.resolve(name, renewed)
+        self.assertEqual(identity.resolve(other, renewed), other)
+        with self.assertRaisesRegex(ValueError, 'no valid'):
+            identity.resolve(first, valid.replace('Developer ID Application', 'Apple Development'))
+
     def test_strict_mac_requires_notarization_inputs_before_bundling(self):
         mac = {key:'dummy' for key in release.package.MAC_SIGNING if key.startswith('MACOS_')}
         for tag in ['v0.0.3', 'v0.0.3-rc.1']:
