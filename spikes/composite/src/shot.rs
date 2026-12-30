@@ -1,10 +1,10 @@
 //! The app photographs itself.
 //!
 //! `NUS_SHOT=<script>` runs a step list on the app's own event loop — the
-//! same functions the chords and clicks call, not synthetic input — and at
-//! each `shot` step draws the scene into an offscreen texture and writes it
-//! as a PNG. Nothing here touches the OS's input or focus, so it can run
-//! while the machine is in use. `NUS_MODE` picks the face; the file is
+//! same functions the chords and clicks call. Each `shot` draws the scene
+//! into an offscreen texture and writes it as a PNG. Window tests can
+//! explicitly change focus and post local AppKit events to this process.
+//! `NUS_MODE` picks the face; the file is
 //! `<name>-<face>.png` in `NUS_SHOT_OUT` (default `docs/media`).
 //! `NUS_SHOT_NO_HOVER=1` clears hover state before every capture frame and
 //! omits the automatic terminal URL hint chips.
@@ -117,6 +117,7 @@ pub struct Shot {
     until: Option<Instant>,
     /// The last `eval`, for `assertreply`.
     reply: Option<i32>,
+    ping: Option<serde_json::Value>,
     bench_started: Option<(String, Instant, u64, Option<(std::path::PathBuf, u64)>)>,
     out: PathBuf,
     face: &'static str,
@@ -193,7 +194,7 @@ impl Shot {
         let out = std::env::var_os("NUS_SHOT_OUT").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("docs/media"));
         let face = if std::env::var("NUS_MODE").ok().as_deref() == Some("paper") { "paper" } else { "ink" };
         let no_hover = std::env::var("NUS_SHOT_NO_HOVER").ok().as_deref() == Some("1");
-        Some(Shot { steps, next: 0, until: None, reply: None, bench_started: None, out, face, no_hover, pending: None, done: false, rec: None, settle: None })
+        Some(Shot { steps, next: 0, until: None, reply: None, ping: None, bench_started: None, out, face, no_hover, pending: None, done: false, rec: None, settle: None })
     }
 }
 
@@ -296,6 +297,7 @@ impl App {
     pub(crate) fn shot_step(&mut self, step: &str) {
         let (verb, rest) = step.split_once(' ').unwrap_or((step, ""));
         let rest = rest.trim();
+        crate::background_check::check_step(verb,rest);
         if !crate::clock::recording() {
             eprintln!("shot: {step}");
         }
@@ -482,7 +484,7 @@ impl App {
             }
             "focus" => {
                 if let Some(t) = self.tabs.get_mut(self.active) {
-                    t.focus_right = rest == "page" && t.right.is_some();
+                    t.focus_right = matches!(rest, "page" | "right") && t.right.is_some();
                 }
                 self.layout();
             }
@@ -742,11 +744,77 @@ impl App {
                 for hit in [crate::pip::Hit::Back,crate::pip::Hit::Forward] {assert!(p.hits.iter().any(|(_,h)|*h==hit),"missing skip control");}
                 eprintln!("PIP_FIRST_PICTURE_MS {:?} RECT {:?} AREA {:?}",p.first_frame_ms,p.cur,p.area);assert!(p.first_frame_ms.is_some(),"no video frame presented");
             },
+            "assertnativevisible" => {
+                let Pane::Web(w) = self.tabs[self.active].focused_ref() else { panic!("web expected") };
+                let state = w.tab.shared.borrow();
+                let native = state.native.as_ref().expect("WebKit page");
+                assert_eq!(native.visible_at_home(), rest == "on", "WebKit clip visibility");
+            }
+            "assertkeywindow" => {
+                let window = match rest {
+                    "little" => &self.little.as_ref().expect("little window").window,
+                    "pip" => &self.pip.as_ref().expect("PiP window").window,
+                    "main" => &self.window,
+                    _ => panic!("unknown key window"),
+                };
+                assert!(window.has_focus(), "{rest} does not have keyboard focus");
+            }
+            // A local fixture bypasses the external document opener.
+            "littlepage" if crate::background_check::enabled() && rest.starts_with("file://") => self.little_request=Some(rest.into()),
+            "little" => self.open_little(rest),
+            "littlekeep" => self.keep_little(),
+            "littlekey" => self.shot_key_in(rest, true),
+            "littleime" => self.little_ime(rest),
+            "assertlittle" => {
+                if rest == "closed" { assert!(self.little.is_none()); }
+                else {
+                    let l = self.little.as_ref().expect("little window");
+                    let state = l.pane.tab.shared.borrow();
+                    match rest {
+                        "native" => assert!(state.native.as_ref().is_some_and(|n| n.visible_at_home())),
+                        "menu" => assert!(l.menu.is_open()),
+                        "select" => assert!(state.select.shown && state.select.bind.is_some()),
+                        "dialog" => assert!(state.dialog.is_some()),
+                        "page" => assert!(!l.menu.is_open() && state.dialog.is_none() && state.bind.is_some()),
+                        _ => panic!("unknown little window assertion"),
+                    }
+                }
+            }
+            "littleclick" | "littleright" | "littledrag" | "littlewheel" | "pagepoint" => {
+                let args: Vec<f32> = rest.split_whitespace().map(|v| v.parse().unwrap()).collect();
+                if verb == "pagepoint" {
+                    let Pane::Web(w) = self.tabs[self.active].focused_ref() else { panic!("web expected") };
+                    self.mouse_moved(w.page.x + args[0]*self.scale, w.page.y + args[1]*self.scale);
+                    self.mouse_button(MouseButton::Left, ElementState::Pressed);
+                    self.mouse_button(MouseButton::Left, ElementState::Released);
+                } else {
+                    let l = self.little.as_ref().expect("little window");
+                    let scale = l.window.scale_factor() as f32;
+                    let page = l.pane.page;
+                    let point = |i: usize| (page.x + args[i]*scale, page.y + args[i+1]*scale);
+                    self.little_pos = point(0);
+                    self.little_cursor(self.little_pos);
+                    if verb == "littlewheel" {
+                        self.little_wheel(winit::event::MouseScrollDelta::LineDelta(0.0, args[2]), self.little_pos);
+                    } else {
+                        let b = if verb == "littleright" { MouseButton::Right } else { MouseButton::Left };
+                        self.little_mouse(b, ElementState::Pressed, self.little_pos);
+                        if verb == "littledrag" {
+                            self.little_pos = point(2);
+                            self.little_cursor(self.little_pos);
+                        }
+                        self.little_mouse(b, ElementState::Released, self.little_pos);
+                    }
+                }
+            }
             "pipforeground"=>{self.pip.as_ref().unwrap().window.focus_window();},
             "pipretarget"=>{let p=self.pip.as_ref().unwrap();let (id,rect,tab,right)=(p.window.id(),p.cur,p.tab,p.right);assert!(self.retarget_pip(tab,right));let p=self.pip.as_ref().unwrap();assert_eq!(id,p.window.id());assert_eq!(rect,p.cur);},
             "uilabels"=>self.check_ui_labels(),
             "pipfocus"=>self.focus_changed(rest=="on"),
-            "pipassert"=>assert_eq!(self.pip.is_some(),rest=="open"),
+            "pipassert" => assert_eq!(self.pip.is_some(), rest == "open",
+                "PiP while focused={} minimized={:?} pending={} eligible={} leave_app={}",
+                self.window_focused, self.window.is_minimized(), self.pip_away_pending.is_some(),
+                self.playing_video(self.active).is_some(), self.behavior.pip_policy.leave_app),
             "pipclose"=>self.close_pip(),
             "pipaspect"=>{
                 let expected:f64=rest.parse().unwrap();let p=self.pip.as_ref().expect("PiP exists");
@@ -1197,6 +1265,8 @@ impl App {
             "hatchkey" => {self.in_hatch(|a|a.shot_key(rest));},
             "asserthatchzoom" => {let i=self.hatch_tab().expect("Hatch session");let Pane::Term(t)=self.tabs[i].focused_ref() else {panic!("Hatch terminal")};assert_eq!(t.zoom,rest.parse::<u32>().unwrap());},
             "trafficcheck" => self.check_traffic_lights(),
+            #[cfg(target_os="macos")]
+            "traffichovercheck" if crate::background_check::enabled() => self.check_traffic_hover(),
             "trafficfullscreen" => {let _=self.proxy.send_event(crate::UserEvent::WindowControl(self.window.id(),2));},
             "trafficsize" => {let (w,h)=rest.split_once(' ').unwrap();let _=self.window.request_inner_size(winit::dpi::LogicalSize::new(w.parse::<f64>().unwrap(),h.parse::<f64>().unwrap()));let size=self.window.inner_size();self.resize(size.width,size.height);},
             "assertchrome" => {
@@ -1270,15 +1340,20 @@ impl App {
                 #[cfg(target_os = "macos")]
                 assert!(crate::cef_app_mac::installed(), "NSApp lacks CefAppProtocol");
             }
-            "nativedevtools" => {
+            // nativewindow uses the current AppKit key window, including
+            // its first responder and the application's menu accelerators.
+            "nativedevtools" | "nativewindow" => {
                 #[cfg(target_os = "macos")]
                 unsafe {
                     use objc2::{class, msg_send, runtime::AnyObject};
                     let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
                     let windows: *mut AnyObject = msg_send![app, windows];
                     let n: usize = msg_send![windows, count];
-                    let mut target: *mut AnyObject = std::ptr::null_mut();
+                    let mut target: *mut AnyObject = if verb == "nativewindow" {
+                        msg_send![app, keyWindow]
+                    } else { std::ptr::null_mut() };
                     for i in 0..n {
+                        if verb == "nativewindow" { break; }
                         let w: *mut AnyObject = msg_send![windows, objectAtIndex: i];
                         let title: *mut AnyObject = msg_send![w, title];
                         let utf8: *const std::os::raw::c_char = msg_send![title, UTF8String];
@@ -1287,8 +1362,10 @@ impl App {
                             target = w;
                         }
                     }
-                    assert!(!target.is_null(), "no native DevTools window");
-                    let _: () = msg_send![target, makeKeyAndOrderFront: std::ptr::null_mut::<AnyObject>()];
+                    assert!(!target.is_null(), "no target window for {verb}");
+                    if verb == "nativedevtools" {
+                        let _: () = msg_send![target, makeKeyAndOrderFront: std::ptr::null_mut::<AnyObject>()];
+                    }
                     let num: isize = msg_send![target, windowNumber];
                     let view: *mut AnyObject = msg_send![target, contentView];
                     let frame: objc2_foundation::NSRect = msg_send![view, frame];
@@ -1299,25 +1376,33 @@ impl App {
                             let fy: f64 = args.get(2).and_then(|v| v.parse().ok()).unwrap_or(0.5);
                             // AppKit's y runs up from the bottom.
                             let at = objc2_foundation::NSPoint::new(frame.size.width * fx, frame.size.height * (1.0 - fy));
-                            for kind in [1usize, 2usize] {
+                            for &kind in if verb == "nativewindow" { &[5usize, 1, 2][..] } else { &[1usize, 2][..] } {
                                 let ev: *mut AnyObject = msg_send![class!(NSEvent), mouseEventWithType: kind, location: at, modifierFlags: 0usize, timestamp: 0.0f64, windowNumber: num, context: std::ptr::null_mut::<AnyObject>(), eventNumber: 0isize, clickCount: 1isize, pressure: 1.0f32];
                                 let _: () = msg_send![app, postEvent: ev, atStart: false];
                             }
                         }
                         Some("key") => {
                             let c = args.get(1).copied().unwrap_or("a");
-                            let cmd = args.get(2) == Some(&"cmd");
+                            let flags = match args.get(2).copied() {
+                                Some("cmd") => 1usize << 20,
+                                Some("cmdshift") => (1usize << 20) | (1 << 17),
+                                _ => 0,
+                            };
                             let chars = objc2_foundation::NSString::from_str(c);
-                            let code: u16 = match c { "c" => 8, "a" => 0, "v" => 9, "\\e" => 53, _ => 0 };
-                            for kind in [10usize, 11usize] {
-                                let ev: *mut AnyObject = msg_send![class!(NSEvent), keyEventWithType: kind, location: objc2_foundation::NSPoint::new(0.0, 0.0), modifierFlags: if cmd { 1usize << 20 } else { 0 }, timestamp: 0.0f64, windowNumber: num, context: std::ptr::null_mut::<AnyObject>(), characters: &*chars, charactersIgnoringModifiers: &*chars, isARepeat: false, keyCode: code];
+                            let code: u16 = match c { "c" => 8, "a" => 0, "v" => 9, "r" => 15, "w" => 13, "\\e" => 53, _ => 0 };
+                            // A real chord also releases its modifiers. Otherwise
+                            // the next unmodified transport key still sees Command.
+                            for kind in [10usize, 11, 12] {
+                                if kind == 12 && flags == 0 { break; }
+                                let (flags, code) = if kind == 12 { (0, 55u16) } else { (flags, code) };
+                                let ev: *mut AnyObject = msg_send![class!(NSEvent), keyEventWithType: kind, location: objc2_foundation::NSPoint::new(0.0, 0.0), modifierFlags: flags, timestamp: 0.0f64, windowNumber: num, context: std::ptr::null_mut::<AnyObject>(), characters: &*chars, charactersIgnoringModifiers: &*chars, isARepeat: false, keyCode: code];
                                 let _: () = msg_send![app, postEvent: ev, atStart: false];
                             }
                         }
                         Some("close") => {
                             let _: () = msg_send![target, performClose: std::ptr::null_mut::<AnyObject>()];
                         }
-                        other => panic!("nativedevtools: {other:?}"),
+                        other => panic!("{verb}: {other:?}"),
                     }
                 }
             }
@@ -1476,6 +1561,18 @@ impl App {
             "hatchname" => self.tabs[self.active].name=Some(rest.into()),
             "hatchwork" => self.show_hatch_work(),
             "menudrawer"=>self.toggle_menu_drawer(None),
+            #[cfg(target_os="macos")]
+            "trayprimary" if crate::background_check::enabled() => {
+                use tray_icon::{MouseButton as B,MouseButtonState as S};
+                // Same event mapping and dispatch as the native status item,
+                // without registering a second status item during checks.
+                let (anchor,_,_)=self.menu_geometry();
+                for state in [S::Down,S::Up] {
+                    if let Some(action)=crate::hatch_tray::click(B::Left,state,false,anchor) {
+                        let _=self.proxy.send_event(action);
+                    }
+                }
+            }
             "menutray"=>{let _=self.proxy.send_event(crate::UserEvent::MenuDrawer(None));},
             "menufooter"=>{let r=self.menu_drawer.footer.expect("drawer footer icon");self.mouse_moved(r.x+r.w/2.0,r.y+r.h/2.0);self.mouse_button(MouseButton::Left,ElementState::Pressed);self.mouse_button(MouseButton::Left,ElementState::Released);},
             "menuassert"=>{
@@ -1483,10 +1580,33 @@ impl App {
                 if visible{let d=self.menu_drawer.window.as_ref().unwrap();assert!(d.target.size.0<=d.monitor.2&&d.target.size.1<=d.monitor.3);let p=d.window.outer_position().unwrap();assert!(p.x>=d.monitor.0&&p.y>=d.monitor.1&&p.x+d.target.size.0 as i32<=d.monitor.0+d.monitor.2 as i32&&p.y+d.target.size.1 as i32<=d.monitor.1+d.monitor.3 as i32,"drawer escaped its display");}
             },
             "menuprivacy"=>{let d=self.menu_drawer.window.as_ref().unwrap();assert!(!d.p.hits.iter().any(|(_,_,label,_)|label.contains(rest)),"private name in drawer accessibility labels");},
-            "menuclick"=>{
+            "agentping" if crate::background_check::enabled() => {
+                let (action, message)=rest.split_once(' ').expect("action and reason");
+                let reply=self.remote("ping",&serde_json::json!({"action":action,"agent":"Codex","message":message,"session":"12345678123456781234567812345678"})).unwrap();
+                self.shot.as_mut().unwrap().ping=Some(reply);
+            }
+            "pingstate" | "pingexit" if crate::background_check::enabled() => {
+                let mut ticket=self.shot.as_ref().unwrap().ping.clone().expect("agentping first");
+                if verb=="pingexit" {
+                    ticket["action"]="exit".into();
+                    ticket["code"]=rest.parse::<i32>().unwrap().into();
+                    assert_eq!(self.remote("ping",&ticket).unwrap()["state"],"exited");
+                } else {
+                    ticket["action"]="poll".into();
+                    assert_eq!(self.remote("ping",&ticket).unwrap()["state"],rest);
+                    assert!(self.hatch_state.work.iter().any(|w|w.target.window==0 && ticket["id"]==w.target.tab),"missing Hatch work");
+                }
+            }
+            "menuclick" | "menurelease" | "menuhover"=>{
                 self.menu_drawer_frame();let d=self.menu_drawer.window.as_mut().expect("drawer exists");let (r,_,_,content)=d.p.hits.iter().find(|(_,hit,_,_)|format!("{hit:?}").starts_with(rest)).cloned().expect("drawer action exists");
-                if content {d.p.scroll=(d.p.scroll+(r.y-d.p.viewport.y).max(0.0)).min(d.p.reach);}self.menu_drawer_frame();
+                if content && (r.y<d.p.viewport.y || r.bottom()>d.p.viewport.bottom()) {
+                    d.p.scroll=(d.p.scroll+r.y-d.p.viewport.y).clamp(0.0,d.p.reach);
+                }self.menu_drawer_frame();
                 let d=self.menu_drawer.window.as_mut().unwrap();let(r,_,_,_)=d.p.hits.iter().find(|(_,hit,_,_)|format!("{hit:?}").starts_with(rest)).unwrap();d.p.pos=(r.x+r.w/2.0,r.y+r.h/2.0);
+                if verb=="menuhover" { self.menu_drawer_frame(); return; }
+                if verb=="menuclick" {
+                    self.menu_drawer_event(winit::event::WindowEvent::MouseInput{device_id:winit::event::DeviceId::dummy(),state:ElementState::Pressed,button:MouseButton::Left});
+                }
                 self.menu_drawer_event(winit::event::WindowEvent::MouseInput{device_id:winit::event::DeviceId::dummy(),state:ElementState::Released,button:MouseButton::Left});
             },
             "menushot"=>{
@@ -1504,6 +1624,9 @@ impl App {
             "hatchassertstatus" => {
                 let rows=crate::hatch_work::collect(self);
                 assert!(rows.iter().any(|r|format!("{:?}",r.status).eq_ignore_ascii_case(rest)),"missing {rest}: {rows:?}");
+            }
+            "hatchdetail" if crate::background_check::enabled() => {
+                assert!(self.hatch_state.work.iter().any(|item|item.detail()==rest), "missing work detail: {rest}");
             }
             "hatchassertvisible" => assert_eq!(self.hatch.as_ref().is_some_and(|h|h.visible),rest=="true"),
             "hatchbadgeshot" => {
@@ -2885,6 +3008,7 @@ impl App {
                     s.done = true;
                 }
             }
+            other if crate::background_check::enabled() => panic!("unknown background step {other}"),
             other => eprintln!("shot: unknown step `{other}`"),
         }
         self.dirty = true;
@@ -3074,6 +3198,10 @@ impl App {
     /// `key cmd+s`, `key down`, `key enter` — the chord, through the app's
     /// own key handling, with the modifiers held for exactly that press.
     fn shot_key(&mut self, chord: &str) {
+        self.shot_key_in(chord, false);
+    }
+
+    fn shot_key_in(&mut self, chord: &str, little: bool) {
         use winit::keyboard::{Key as WKey, KeyCode, ModifiersState, NamedKey, PhysicalKey, SmolStr};
         let mut mods = ModifiersState::empty();
         let mut name = chord.trim();
@@ -3127,13 +3255,22 @@ impl App {
             (WKey::Named(NamedKey::Space), true, _) => (logical.clone(), Some(SmolStr::new(" "))),
             _ => (logical.clone(), None),
         };
-        let was = self.mods;
-        self.mods = mods;
         let mut k = crate::app::KeyIn { physical_key: PhysicalKey::Code(code), logical_key: logical, text, state: ElementState::Pressed, repeat: false };
-        self.key_in(&k);
-        k.state = ElementState::Released;
-        self.key_in(&k);
-        self.mods = was;
+        if little {
+            let was = self.little.as_ref().expect("little window").mods;
+            self.little_modifiers(mods);
+            self.little_key(&k);
+            k.state = ElementState::Released;
+            self.little_key(&k);
+            self.little_modifiers(was);
+        } else {
+            let was = self.mods;
+            self.mods = mods;
+            self.key_in(&k);
+            k.state = ElementState::Released;
+            self.key_in(&k);
+            self.mods = was;
+        }
     }
 
     /// Text into the shell of the active tab, or the first shell.

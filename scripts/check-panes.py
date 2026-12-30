@@ -17,6 +17,8 @@ pane split
 wait 300
 assertlayout split=yes left=term right=web focus=right
 pane undo
+# Give Chromium time to complete a normal close and its unload handlers.
+wait 750
 assertlayout split=no
 pane redo
 wait 300
@@ -53,6 +55,7 @@ asserttabs 3
 pane undo
 # Kill the right pane: no way back from a stopped process, but a split undoes.
 pane kill right
+wait 750
 assertlayout split=no left=term
 shot panes
 '''

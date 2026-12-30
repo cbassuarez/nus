@@ -1,0 +1,34 @@
+tab {fixture}/media.html?left
+wait 1500
+tab {fixture}/media.html?right
+wait 1800
+pane join 1
+wait 500
+assertlayout active=1 split=yes focus=right
+pip
+wait 700
+pipassert open
+shotpip original
+pane swap
+wait 700
+shotpip swap
+piptransportcheck
+pipclick return
+wait 500
+assertlayout focus=left
+eval location.search
+awaitreply ?right
+pip
+wait 550
+pipassert open
+pane swap
+wait 420
+pane totab right
+wait 650
+pipassert open
+pipclick return
+wait 420
+assertlayout active=2
+eval location.search
+awaitreply ?right
+pipassert closed

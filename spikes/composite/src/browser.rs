@@ -36,10 +36,9 @@ pub struct FindState {
 /// What the app reads each frame.
 #[derive(Default)]
 pub struct Shared {
-    /// This page's video is up in picture in picture, cropped from this
-    /// page's own paint: the pane shows the way back instead, and the page
-    /// takes no input, so nothing here can scroll the picture away.
-    pub pip_covered: bool,
+    /// Only the source pane draws the PiP return control. Chromium's
+    /// surrounding page stays live. WebKit moves its view into PiP.
+    pub pip_source: bool,
     /// Download provenance (Finish Work, finish_work.rs). The user's own
     /// input into this page, as nus forwarded it: a page cannot make these.
     /// The watch reads it too: only a page you are waiting on is hung.
@@ -251,6 +250,7 @@ pub struct Shared {
     /// WebKit's page as its own tracker reports it (webkit.rs polls it):
     /// the Chromium fields above describe the about:blank underneath.
     pub native_video: Option<Video>,
+    pub(crate) native_media_document: Option<String>,
     pub native_playing: bool,
     pub(crate) native_control_error: Option<String>,
     pub(crate) native_media_diagnostic: Option<String>,
@@ -614,6 +614,12 @@ wrap_load_handler! {
                 s.arrived(&url);
                 s.committed=true;
                 s.opened_at=Some(crate::clock::now());
+                // The previous JS world is gone. Do not send its unpin or
+                // transport commands to a fresh document reusing this tab.
+                if s.pip_source && s.native.is_none() {
+                    s.pip_source = false;
+                    s.forget_media(None);
+                }
                 // It answered after all: the page that said it was slow goes.
                 if s.overlay.as_ref().is_some_and(|o|o.kind==crate::interstitial::Kind::Slow) {s.overlay=None;}
                 // A new document: its overscroll script says when it listens.
@@ -1026,14 +1032,20 @@ pub(crate) struct VideoFrames {
 }
 
 impl Shared {
-    fn refresh_media(&mut self) {
-        let selected = self.video_frames.reports.iter().filter_map(|(&id, r)| r.video.as_ref().map(|v| (id,v)))
+    pub(crate) fn refresh_media(&mut self) {
+        // PiP pins one JS world as well as one element. Missing video in
+        // that world means a missing picture, never a switch to an ad.
+        let selected = if self.pip_source {
+            self.video_frames.selected
+        } else {
+            self.video_frames.reports.iter().filter_map(|(&id, r)| r.video.as_ref().map(|v| (id,v)))
             .max_by(|(a,av),(b,bv)| {
                 (!av.paused && !av.ended).cmp(&(!bv.paused && !bv.ended))
                     .then_with(|| (av.w*av.h).total_cmp(&(bv.w*bv.h)))
                     .then_with(|| (Some(*a)==self.video_frames.selected).cmp(&(Some(*b)==self.video_frames.selected)))
                     .then_with(|| b.cmp(a))
-            }).map(|(id,_)| id);
+            }).map(|(id,_)| id)
+        };
         let video = selected.and_then(|id| self.video_frames.reports.get(&id)).and_then(|r| r.video.clone());
         let playing = self.video_frames.reports.values().any(|r| r.playing);
         let mut media = Vec::new();
@@ -1058,6 +1070,9 @@ impl Shared {
     }
 
     fn forget_media(&mut self, context: Option<i64>) {
+        if context.is_none() || self.video_frames.selected == context {
+            self.video_frames.selected = None;
+        }
         if let Some(id)=context { self.video_frames.reports.remove(&id); }
         else { self.video_frames.reports.clear(); self.sleep_safe=false; }
         self.refresh_media();
@@ -1183,6 +1198,27 @@ mod report_tests {
         assert_eq!(s.media.len(),1);
         s.forget_media(None);
         assert!(s.video.is_none() && s.media.is_empty() && !s.sleep_safe);
+    }
+
+    #[test]
+    fn pinned_frame_survives_a_competing_player_and_cannot_be_replaced_after_removal() {
+        let mut s = Shared::default();
+        s.record_media(20, frame(false, 320, false, "source"));
+        s.pip_source = true;
+        s.record_media(20, frame(false, 320, true, "source"));
+        s.record_media(10, frame(true, 960, false, "other"));
+        assert_eq!(s.video_frames.selected, Some(20));
+        assert!(s.video.as_ref().unwrap().paused);
+        s.record_media(20, Report::default());
+        assert!(s.video.is_none());
+        s.record_media(20, frame(false, 320, true, "source"));
+        assert!(s.video.is_some());
+        s.forget_media(Some(20));
+        s.record_media(20, frame(false, 320, true, "replacement"));
+        assert!(s.video.is_none() && s.video_frames.selected.is_none());
+        s.pip_source = false;
+        s.refresh_media();
+        assert_eq!(s.video_frames.selected, Some(10));
     }
 
     #[test]
@@ -1312,6 +1348,14 @@ fn save_pdf(title: &str, bytes: &[u8]) -> Result<std::path::PathBuf, String> {
 /// Injected into every document: tracks the largest playing <video>, reports
 /// it through the `nusVideo` binding, and exposes transport on `__nus`.
 pub const VIDEO_JS: &str = include_str!("../assets/video.js");
+
+/// What a page shows where it paints no background: opaque white, as in
+/// Chrome. It has to be set on every browser. For an off-screen browser CEF
+/// reads only the browser's own colour, and its default (alpha 0) turns on
+/// transparent painting, so the global `background_color` never applies.
+/// A page that sets no background would show the theme's PAGE colour
+/// through it.
+pub const PAGE_CANVAS: u32 = 0xFFFF_FFFF;
 
 #[derive(Clone)]
 pub struct AppHandler;
@@ -1508,10 +1552,13 @@ wrap_render_handler! {
             let popup = type_ != PaintElementType::default();
             use cef::osr_texture_import::shared_texture_handle::SharedTextureHandle;
             let handle = SharedTextureHandle::new(info);
+            let import = crate::perf::scope("page_import");
             // SAFETY: inside CEF's own callback, with its current frame, on
             // the device and queue the compositor draws with. The import
             // copies the frame and waits, so the texture outlives the call.
-            match unsafe { handle.import_texture(&self.osr.device, &self.osr.queue) } {
+            let imported = unsafe { handle.import_texture(&self.osr.device, &self.osr.queue) };
+            drop(import);
+            match imported {
                 Ok(texture) => {
                     let bind = (self.osr.bind_texture)(&texture);
                     let mut s = self.osr.shared.borrow_mut();
@@ -2189,7 +2236,10 @@ wrap_life_span_handler! {
                 info.windowless_rendering_enabled = 1;
                 info.shared_texture_enabled = 1;
                 info.external_begin_frame_enabled = 1;
-                if let Some(settings) = _settings { settings.windowless_frame_rate = 60; }
+                if let Some(settings) = _settings {
+                    settings.windowless_frame_rate = 60;
+                    settings.background_color = PAGE_CANVAS;
+                }
                 self.d.shared.borrow_mut().opened.push(child);
                 return 0;
             }
@@ -2894,6 +2944,7 @@ impl BrowserTab {
         };
         let settings = BrowserSettings {
             windowless_frame_rate: 60,
+            background_color: PAGE_CANVAS,
             ..Default::default()
         };
         let mut client = make_client(&shared, device.clone(), queue.clone(), bind_texture.clone(), container);
@@ -3160,6 +3211,7 @@ impl BrowserTab {
         }
         let report = read_report(&poll.report);
         let mut s = self.shared.borrow_mut();
+        s.native_media_document = poll.document;
         if report.media_diagnostic!=s.native_media_diagnostic {
             if let Some(diagnostic)=&report.media_diagnostic {tracing::debug!(%diagnostic,"native media state");}
             s.native_media_diagnostic=report.media_diagnostic;
@@ -3236,6 +3288,7 @@ impl BrowserTab {
         s.reset_favicon();
         s.native_ask = None;
         s.native_video = None;
+        s.native_media_document = None;
         s.native_playing = false;
         s.native_sleep_safe = false;
         s.native_control_error = None;
@@ -3619,12 +3672,14 @@ impl BrowserTab {
     }
 
     pub fn zoom_percent(&self) -> u32 {
+        if let Some(n) = &self.shared.borrow().native { return n.zoom_percent(); }
         let pending = self.shared.borrow().zoom_motion.map(|a| a.target() as f64);
         let level = pending.or_else(|| self.host().map(|h| h.zoom_level())).unwrap_or(0.0);
         (1.2_f64.powf(level) * 100.0).round() as u32
     }
 
     pub fn zoom_to(&self, percent: u32, duration: f32) {
+        if let Some(n) = &self.shared.borrow().native { return n.set_zoom(percent); }
         let Some(host) = self.host() else { return };
         let target = crate::sites::zoom_level(percent);
         if duration <= 0.0 {
@@ -3664,7 +3719,7 @@ impl BrowserTab {
     pub fn mouse_move(&self, x: i32, y: i32, mods: u32, leave: bool) {
         // While the page's question (or a sign-in) stands, the page gets
         // nothing from you: every key, click, wheel and move stops here.
-        if self.shared.borrow().dialog.is_some() || self.shared.borrow().pip_covered { return; }
+        if self.shared.borrow().dialog.is_some() || self.shared.borrow().native.is_some() { return; }
         if let Some(h) = self.host() {
             let ev = MouseEvent {
                 x,
@@ -3678,7 +3733,7 @@ impl BrowserTab {
     pub fn mouse_click(&self, x: i32, y: i32, mods: u32, button: MouseButtonType, up: bool, count: i32) {
         // While the page's question (or a sign-in) stands, the page gets
         // nothing from you: every key, click, wheel and move stops here.
-        if self.shared.borrow().dialog.is_some() || self.shared.borrow().pip_covered { return; }
+        if self.shared.borrow().dialog.is_some() || self.shared.borrow().native.is_some() { return; }
         if !up {
             self.shared.borrow_mut().gesture_at = Some(crate::clock::now());
         }
@@ -3695,7 +3750,7 @@ impl BrowserTab {
     pub fn wheel(&self, x: i32, y: i32, mods: u32, dx: i32, dy: i32) {
         // While the page's question (or a sign-in) stands, the page gets
         // nothing from you: every key, click, wheel and move stops here.
-        if self.shared.borrow().dialog.is_some() || self.shared.borrow().pip_covered { return; }
+        if self.shared.borrow().dialog.is_some() || self.shared.borrow().native.is_some() { return; }
         if let Some(h) = self.host() {
             let ev = MouseEvent {
                 x,
@@ -3709,7 +3764,7 @@ impl BrowserTab {
     pub fn key(&self, ev: &KeyEvent) {
         // While the page's question (or a sign-in) stands, the page gets
         // nothing from you: every key, click, wheel and move stops here.
-        if self.shared.borrow().dialog.is_some() || self.shared.borrow().pip_covered { return; }
+        if self.shared.borrow().dialog.is_some() || self.shared.borrow().native.is_some() { return; }
         self.shared.borrow_mut().gesture_at = Some(crate::clock::now());
         if let Some(h) = self.host() {
             h.send_key_event(Some(ev));
@@ -3773,6 +3828,18 @@ impl BrowserTab {
     }
 
     pub fn reload(&self) {
+        self.reload_with_cache_policy(false);
+    }
+
+    /// A hard reload: the page again, past the cache.
+    pub fn reload_ignore_cache(&self) {
+        self.reload_with_cache_policy(true);
+    }
+
+    fn reload_with_cache_policy(&self, ignore_cache: bool) {
+        // WebKit moved the whole view to PiP. The source window now
+        // contains only the return button, with no document to reload.
+        if self.shared.borrow().native.as_ref().is_some_and(|n| n.in_pip()) { return; }
         self.shared.borrow_mut().load_cue.user_navigation();
         if self.browser.is_none() {
             self.shared.borrow_mut().interstitial_acts.push("retry".into());
@@ -3782,16 +3849,15 @@ impl BrowserTab {
             let mut s = self.shared.borrow_mut();
             let url = s.url.clone();
             if s.hold_until_stopped(&url) { return; }
-            if s.native.is_some() { s.reset_favicon(); s.loading = true; return s.native.as_ref().unwrap().reload(); }
+            if s.native.is_some() {
+                s.reset_favicon();
+                s.loading = true;
+                return s.native.as_ref().unwrap().reload(ignore_cache);
+            }
         }
-        if let Some(b)=&self.browser { b.reload(); }
-        self.nudge();
-    }
-
-    /// A hard reload: the page again, past the cache.
-    pub fn reload_ignore_cache(&self) {
-        self.shared.borrow_mut().load_cue.user_navigation();
-        if let Some(b)=&self.browser { b.reload_ignore_cache(); }
+        if let Some(b) = &self.browser {
+            if ignore_cache { b.reload_ignore_cache(); } else { b.reload(); }
+        }
         self.nudge();
     }
 

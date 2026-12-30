@@ -1,0 +1,26 @@
+agentping send Background checks complete
+agentping run Test suite
+pingexit 0
+agentping request Check native PiP shortcuts in the NUS window for 15 seconds.
+wait 550
+pingstate waiting
+menudrawer
+wait 450
+menushot request
+menuhover AllowSession
+menushot hover-session
+menurelease AllowOnce
+pingstate waiting
+menuclick AllowOnce
+wait 350
+pingstate allowed
+pingexit 7
+wait 400
+pingstate exited
+menushot finished
+menuclick DismissPing
+agentping request Check a second window
+wait 400
+menuclick Decline
+wait 400
+pingstate denied

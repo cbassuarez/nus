@@ -72,32 +72,40 @@ PiP when leaving the app or video tab, and closing it on app focus, window click
 window restoration, or return to the video tab. Both automatic opening switches
 are on by default; all return-close switches are off.
 
-Leaving the app waits briefly for native focus to settle, ignores focus moving
-to PiP or another auxiliary window, and tolerates a late media report. Manual
-close cancels pending automatic requests. Existing transport, placement and
-single-PiP-per-process behavior are retained. macOS uses a non-activating,
-always-on-top window that remains visible across Spaces.
+Automatic PiP waits briefly for focus to settle. On macOS, moving the key
+window within nus, using a menu extra, or activating Finder (including a click
+on the desktop) leaves the video in place. Switching to another regular app,
+hiding nus or minimizing the source window can open PiP for eligible playback.
+Manual close cancels pending automatic requests.
+
+While PiP has keyboard focus, playback keys and close still work. Browser
+shortcuts such as Reload cannot reach the source. The return button sits over
+the visible player in Chromium, leaving the rest of the page interactive.
+WebKit moves its single live view into PiP and centers the return button in the
+vacated pane. Returning restores that same view.
 
 ## Checks
 
 - `cargo test --manifest-path scripts/library-check/Cargo.toml`
 - `CEF_PATH=$PWD/vendor/cef cargo test --manifest-path spikes/composite/Cargo.toml --bin composite hyperdrive::tests`
 - `python3 scripts/check-documents-reading-pip.py /path/to/nus.app`
+- `python3 scripts/check-window-pages.py /path/to/nus.app`
+- `python3 scripts/check-webkit-pip.py /path/to/nus.app`
 - `python3 scripts/check-reading-arrival.py /path/to/nus.app`
 
-The native focus regressions deliver application focus events. Actual OS
+The macOS focus regressions combine simulated focus events with hiding nus.
+The local PiP video fixtures require ffmpeg. Actual OS
 application switching, minimizing and restoring require a desktop check in
 addition to these deterministic cases. Windows and Linux require their own
 native runs.
 
-### Verification on this change
+### Earlier document and reading checks
 
 The isolated native checks passed for all four formats, local Markdown images
 and linked documents, theme override and format disabling, reading add/edit/
 cancel at 1200 and 480 logical pixels, PiP keep/close return policies, and the
-introduction in Paper and Ink. Screenshots were inspected. A desktop switch to
-Finder created PiP; returning to nus kept it open. Minimize/restore and actual
-Windows/Linux app switching remain platform checks.
+introduction in Paper and Ink. Screenshots were inspected. The earlier Finder switch check
+predates the desktop exception described above.
 
 The production-module harness passed 75 tests. The complete app unit run passed
 242 tests with one ignored; three TLS-server tests failed inside the sandbox,

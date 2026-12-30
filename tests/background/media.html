@@ -1,0 +1,16 @@
+<!doctype html><title>Background check</title>
+<style>
+body{margin:0;height:4000px;background:#702382}
+video{position:absolute;top:60px;left:260px;width:320px;height:180px}
+input{position:absolute;top:20px;left:20px;width:180px;height:40px}
+</style>
+<input><video muted autoplay playsinline></video><canvas width="320" height="180" hidden></canvas>
+<script>
+const input=document.querySelector('input'), v=document.querySelector('video'),
+      c=document.querySelector('canvas'), ctx=c.getContext('2d');
+ctx.fillStyle=location.search==='?right'?'#2358ed':'#22ba70';
+v.srcObject=c.captureStream(12);
+setInterval(()=>ctx.fillRect(0,0,320,180),80);
+v.play();
+addEventListener('beforeunload', e=>{if(input.value){e.preventDefault();e.returnValue=''}});
+</script>

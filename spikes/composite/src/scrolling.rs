@@ -278,33 +278,37 @@ impl App {
         self.glides.contains_key(&who)
     }
 
-    /// A page's wheel, in the units CEF's own client sends on this platform.
-    /// Windows takes WHEEL_DELTA notches and applies the system's lines
-    /// setting itself; macOS and Linux take pixels. Precise deltas keep
-    /// their fractions here, so a slow trackpad still moves.
     pub(crate) fn page_wheel_units(&self, delta: winit::event::MouseScrollDelta, carry: &mut (f32, f32)) -> (i32, i32) {
-        use winit::event::MouseScrollDelta;
-        let step = self.behavior.wheel_px.clamp(20, 400) as f32;
-        // Logical pixels the wheel asks for.
-        let (px_x, px_y) = match delta {
-            MouseScrollDelta::LineDelta(x, y) => (x * step, y * step),
-            MouseScrollDelta::PixelDelta(p) => (p.x as f32 / self.scale, p.y as f32 / self.scale),
-        };
-        // What to hand CEF so the page moves that far.
-        let (ux, uy) = if cfg!(windows) {
-            let lines = windows_wheel_lines();
-            let per_px = 120.0 / (lines * 100.0 / 3.0);
-            (px_x * per_px, px_y * per_px)
-        } else {
-            (px_x, px_y)
-        };
-        carry.0 += ux;
-        carry.1 += uy;
-        let (ix, iy) = (carry.0.trunc(), carry.1.trunc());
-        carry.0 -= ix;
-        carry.1 -= iy;
-        (ix as i32, iy as i32)
+        page_wheel_units(delta, carry, self.scale, self.behavior.wheel_px)
     }
+}
+
+/// A page's wheel, in the units CEF's own client sends on this platform.
+/// Windows takes WHEEL_DELTA notches and applies the system's lines
+/// setting itself; macOS and Linux take pixels. Precise deltas keep
+/// their fractions here, so a slow trackpad still moves.
+pub(crate) fn page_wheel_units(delta: winit::event::MouseScrollDelta, carry: &mut (f32, f32), scale: f32, wheel_px: u16) -> (i32, i32) {
+    use winit::event::MouseScrollDelta;
+    let step = wheel_px.clamp(20, 400) as f32;
+    // Logical pixels the wheel asks for.
+    let (px_x, px_y) = match delta {
+        MouseScrollDelta::LineDelta(x, y) => (x * step, y * step),
+        MouseScrollDelta::PixelDelta(p) => (p.x as f32 / scale, p.y as f32 / scale),
+    };
+    // What to hand CEF so the page moves that far.
+    let (ux, uy) = if cfg!(windows) {
+        let lines = windows_wheel_lines();
+        let per_px = 120.0 / (lines * 100.0 / 3.0);
+        (px_x * per_px, px_y * per_px)
+    } else {
+        (px_x, px_y)
+    };
+    carry.0 += ux;
+    carry.1 += uy;
+    let (ix, iy) = (carry.0.trunc(), carry.1.trunc());
+    carry.0 -= ix;
+    carry.1 -= iy;
+    (ix as i32, iy as i32)
 }
 
 /// SPI_GETWHEELSCROLLLINES: what Chromium multiplies a notch by on

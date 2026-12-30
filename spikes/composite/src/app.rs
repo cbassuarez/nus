@@ -194,6 +194,8 @@ pub enum Action {
     AttachHeld(String),
     /// STARTUP · THEN · HOME PAGE, set from the palette.
     SetHome(String),
+    /// What New Tab (⌘T) and launch open, set from the prompt (`new tab …`).
+    SetStart(crate::prompt::StartChoice),
     /// A page pinned to the sidebar by its address, without visiting it.
     PinUrl(String),
     /// The active tab, pinned (the palette's `pin` with no address).
@@ -973,6 +975,21 @@ impl Tab {
 
 }
 
+/// A split can swap sides or lose one page without losing the tab.
+struct PageFullscreen {
+    tab: u64,
+    page: std::rc::Weak<std::cell::RefCell<Shared>>,
+    window: bool,
+    focus: bool,
+    solo: bool,
+}
+
+impl PageFullscreen {
+    fn owns(&self, pane: &Pane) -> bool {
+        matches!(pane, Pane::Web(w) if Rc::as_ptr(&w.tab.shared) == self.page.as_ptr())
+    }
+}
+
 pub struct App {
     pub library: crate::library::Library,
     pub window: Arc<Window>,
@@ -1172,6 +1189,9 @@ pub struct App {
     pub tip_icon: Option<(u64, Rect, Rect)>,
     pub page_menu_buttons: std::collections::HashSet<MouseButton>,
     pub page_menu_keys: std::collections::HashSet<PhysicalKey>,
+    // A shortcut or a dialog may disappear before its key comes back up.
+    // Only the renderer that received the press may receive its release.
+    page_keys: std::collections::HashMap<PhysicalKey, (std::rc::Weak<std::cell::RefCell<crate::browser::Shared>>, Option<std::time::Instant>)>,
     /// The automatic window name and what it was computed from.
     pub auto_name: std::cell::RefCell<Option<String>>,
     pub auto_name_key: Option<(Option<String>, Vec<String>)>,
@@ -1268,9 +1288,8 @@ pub struct App {
     pub toast_anim: Anim,
     /// A toast that arrived while a problem was up, waiting for it to go.
     pub toast_held: Option<crate::toast::Toast>,
-    /// A page has the whole screen: which tab, and how the window, focus
-    /// mode and the tab's split were before, to put back after.
-    pub page_fullscreen: Option<(u64, bool, bool, bool)>,
+    /// The browser that requested fullscreen and the layout to restore.
+    page_fullscreen: Option<PageFullscreen>,
     /// The nus button, held down over home (home.rs).
     pub home_latch: Option<crate::home::Latch>,
     /// NUS_SHOT: the app photographing itself (a test hook, see shot.rs).
@@ -1329,7 +1348,9 @@ pub struct App {
     pub pip: Option<crate::pip::Pip>,
     /// Picture in picture pinned over a shell instead (pip_dock.rs).
     pub docked: Option<crate::pip_dock::Docked>,
-    pub pip_request: Option<(usize, bool)>,
+    /// Stable tab id and pane. Tabs can move before the host consumes this.
+    pub pip_request: Option<crate::pip::PipSource>,
+    pip_notice_pressed: bool,
     pub viewer_config_seen: Option<crate::file_viewer::Config>,
     pub pip_away_pending: Option<Instant>,
     pub pip_was_minimized: bool,
@@ -1445,7 +1466,8 @@ pub struct App {
     pub pty_told: Option<Instant>,
     /// The last press on the top strip, for its double click.
     pub strip_press: Option<(Instant, (f32, f32))>,
-    pub last_begin_frame: Instant,
+    /// When the visible pages are next asked for a frame (`begin_frames`).
+    pub next_begin_frame: Instant,
     /// When trackpad fingers last lifted (swipe.rs `wheel_phase`).
     pub wheel_lifted: Option<Instant>,
     pub frames: u64,
@@ -1628,6 +1650,7 @@ impl App {
             tip_icon: None,
             page_menu_buttons: Default::default(),
             page_menu_keys: Default::default(),
+            page_keys: Default::default(),
             auto_name: std::cell::RefCell::new(None),
             auto_name_key: None,
             taskbar_shown: None,
@@ -1729,6 +1752,7 @@ impl App {
             pip: None,
             docked: None,
             pip_request: None,
+            pip_notice_pressed: false,
             viewer_config_seen: None,
             pip_away_pending: None,
             pip_was_minimized: false,
@@ -1800,7 +1824,7 @@ impl App {
             live_resizing: false,
             pty_told: None,
             strip_press: None,
-            last_begin_frame: crate::clock::now(),
+            next_begin_frame: crate::clock::now(),
             wheel_lifted: None,
             frame_at: None,
             refresh: None,
@@ -1860,7 +1884,7 @@ impl App {
         }
         // The hatch's global hotkey: the first window registers it; a
         // second Space shares it (main routes the event to the focused one).
-        if !secondary && !crate::private::enabled() {
+        if !secondary && !crate::private::enabled() && !crate::background_check::enabled() {
             app.news_at_launch();
             if app.hotkey.is_none() { app.hotkey = Some(crate::hotkey::Hotkey::register(app.behavior.hatch_hotkey, app.proxy.clone())); }
             if let Some(k) = &app.hotkey {
@@ -2172,7 +2196,7 @@ impl App {
     /// each over its pane's page when that page is on screen and nothing
     /// of nus's is over it; hide it otherwise.
     fn sync_webkit(&self) {
-        let covered = self.palette.is_some() || self.start.is_some() || self.orrery.is_some() || self.me_card.open || self.timeline.is_some()
+        let covered = self.settings_view.is_some() || self.palette.is_some() || self.start.is_some() || self.orrery.is_some() || self.me_card.open || self.timeline.is_some()
             || self.splash.is_some() || self.board.open || self.scm.open || self.page_menu.is_some() || self.peeking().is_some();
         let narrow = self.width_class() == Width::Narrow;
         for (k, tab) in self.tabs.iter().enumerate() {
@@ -2424,9 +2448,29 @@ impl App {
         nus_render::oklch::on(fill, self.theme.paper, self.theme.ink, 4.5)
     }
 
+    fn leave_page_fullscreen(&mut self, tell_page: bool) {
+        let Some(saved) = self.page_fullscreen.take() else { return };
+        // On Escape or a change of pane, only the owner should exit. It
+        // may have moved to another tab or already been closed.
+        if tell_page {
+            let panes = self.tabs.iter().flat_map(|t| std::iter::once(&t.left)
+                .chain(t.right.as_ref()).chain(t.held_right.as_ref()));
+            if let Some(Pane::Web(w)) = panes.chain(self.anchor.as_ref().and_then(|a| a.parked.as_ref()))
+                .find(|p| saved.owns(p)) {
+                w.tab.exit_fullscreen();
+            }
+        }
+        if let Some(t) = self.tabs.iter_mut().find(|t| t.id == saved.tab) {
+            t.solo = saved.solo && t.right.is_some();
+        }
+        self.focus = saved.focus;
+        if self.fullscreen != saved.window { self.toggle_fullscreen(); } else { self.layout(); }
+        self.dirty = true;
+    }
+
     pub fn toggle_fullscreen(&mut self) {
         self.fullscreen = !self.fullscreen;
-        self.window.set_fullscreen(if self.fullscreen { Some(winit::window::Fullscreen::Borderless(None)) } else { None });
+        if !crate::background_check::enabled() { self.window.set_fullscreen(if self.fullscreen { Some(winit::window::Fullscreen::Borderless(None)) } else { None }); }
         self.sidebar_hover = false;
         self.layout();
     }
@@ -4167,7 +4211,7 @@ impl App {
         let mut interstitial_acts: Vec<(u64, bool, String)> = Vec::new();
         let mut externals: Vec<String> = Vec::new();
         let mut printed: Vec<Result<std::path::PathBuf, String>> = Vec::new();
-        let mut fullscreens: Vec<(u64, bool)> = Vec::new();
+        let mut fullscreens = Vec::new();
         let mut webkit_began: Vec<(u64, bool)> = Vec::new();
         // Each window tends its own pages. The last window created is not
         // necessarily the window whose streaming page is being attached.
@@ -4183,7 +4227,7 @@ impl App {
                         externals.push(url);
                     }
                     if let Some(on) = w.tab.shared.borrow_mut().page_fullscreen.take() {
-                        fullscreens.push((id, on));
+                        fullscreens.push((id, right, Rc::downgrade(&w.tab.shared), on));
                     }
                     w.tab.tend_native();
                     if std::mem::take(&mut w.tab.shared.borrow_mut().native_began) {
@@ -4216,37 +4260,40 @@ impl App {
             changed = true;
         }
         self.tend_docked();
-        // A page's fullscreen: the screen, with nus's chrome and the other
-        // half of a split out of the way; all of it back when it's over.
-        for (id, on) in fullscreens {
-            if on && self.page_fullscreen.is_none() {
-                if let Some(i) = self.tabs.iter().position(|t| t.id == id) {
-                    self.page_fullscreen = Some((id, self.fullscreen, self.focus, self.tabs[i].solo));
-                    self.activate(i);
-                    self.tabs[i].solo = self.tabs[i].right.is_some();
-                    self.focus = true;
-                    if !self.fullscreen { self.toggle_fullscreen(); }
-                    self.layout();
-                }
-            } else if !on {
-                if let Some((was_id, window, focus, solo)) = self.page_fullscreen.take() {
-                    if let Some(t) = self.tabs.iter_mut().find(|t| t.id == was_id) { t.solo = solo; }
-                    self.focus = focus;
-                    if self.fullscreen != window { self.toggle_fullscreen(); }
-                    self.layout();
-                }
-            }
+        // Leaving the owner also ends fullscreen when the browser has
+        // already gone and can no longer send an exit notification.
+        if self.page_fullscreen.as_ref().is_some_and(|saved| {
+            !self.tabs.get(self.active).is_some_and(|t| t.id == saved.tab && saved.owns(t.focused_ref()))
+        }) {
+            self.leave_page_fullscreen(true);
             changed = true;
         }
-        // Its tab closed while it had the screen: put everything back.
-        if let Some((id, window, focus, _)) = self.page_fullscreen {
-            if !self.tabs.iter().any(|t| t.id == id) {
-                self.page_fullscreen = None;
-                self.focus = focus;
-                if self.fullscreen != window { self.toggle_fullscreen(); }
-                self.layout();
-                changed = true;
+        for (id, right, page, on) in fullscreens {
+            let owner = self.page_fullscreen.as_ref().is_some_and(|saved| saved.page.ptr_eq(&page));
+            if !on {
+                if owner {
+                    self.leave_page_fullscreen(false);
+                    changed = true;
+                }
+                continue;
             }
+            if owner { continue; }
+            let Some((index, t)) = self.tabs.iter_mut().enumerate().find(|(_, t)| t.id == id) else { continue };
+            let Some(Pane::Web(w)) = (if right { t.right.as_ref() } else { Some(&t.left) }) else { continue };
+            if Rc::as_ptr(&w.tab.shared) != page.as_ptr() { continue; }
+            // A delayed request must not pull a background tab to the front.
+            if self.page_fullscreen.is_some() || self.settings_view.is_some() || self.active != index {
+                w.tab.exit_fullscreen();
+                continue;
+            }
+            self.page_fullscreen = Some(PageFullscreen {
+                tab: id, page, window: self.fullscreen, focus: self.focus, solo: t.solo,
+            });
+            t.focus_right = right;
+            t.solo = t.right.is_some();
+            self.focus = true;
+            if !self.fullscreen { self.toggle_fullscreen(); } else { self.layout(); }
+            changed = true;
         }
         for (id, right) in webkit_began {
             self.toast(nus_render::text::icons::GLOBE, "Protected Video", "shown by WebKit", Some(crate::toast::Act::LeaveWebKit(id, right)));
@@ -4352,15 +4399,18 @@ impl App {
             std::iter::once(&tab.left).chain(tab.right.as_ref()).any(|pane|matches!(pane,Pane::Web(w) if w.asleep.is_none()))
         }));
         (visible || self.pip.is_some() || self.little.is_some() || self.docked.is_some()).then(|| {
-            std::time::Duration::from_millis(16).saturating_sub(crate::clock::since(self.last_begin_frame))
+            self.next_begin_frame.saturating_duration_since(crate::clock::now())
         })
     }
 
     pub fn begin_frames(&mut self) {
-        if crate::clock::since(self.last_begin_frame).as_millis() < 16 {
-            return;
+        let now = crate::clock::now();
+        let Some(next) = next_page_frame(self.next_begin_frame, now) else { return };
+        if crate::perf::enabled() {
+            crate::perf::record("page_begin_frame_late", now.saturating_duration_since(self.next_begin_frame).as_secs_f64() * 1000.0);
         }
-        self.last_begin_frame = crate::clock::now();
+        self.next_begin_frame = next;
+        crate::perf::interval("page_begin_frame_interval");
         if let Some(p) = &self.pip {
             if let Some(tab) = self.tabs.get(p.tab) {
                 for pane in std::iter::once(&tab.left).chain(tab.right.as_ref()) {
@@ -5117,17 +5167,17 @@ impl App {
         if self.sidebar_visible() { self.draw_window_menu(&mut scene); }
         self.draw_compact_tip(&mut scene);
         self.draw_focus_hint(&mut scene);
-        self.draw_docked(&mut scene);
+        if !settings_open { self.draw_docked(&mut scene); }
         self.draw_pane_drag(&mut scene);
         self.draw_pane_mode(&mut scene);
         self.draw_tab_drag(&mut scene);
         if self.sidebar_visible() && (self.look_menu||self.look_anim.active()) {self.draw_look_menu(&mut scene,self.list_rect());}
         // A page's question: the strip turns and the sheet hangs from it.
         self.draw_page_dialog(&mut scene);
-        // A page's address being edited: its suggestions, over the page.
-        self.draw_address_list(&mut scene);
-        // A page just kept: the slip under its field.
-        self.draw_keep_slip(&mut scene);
+        if !settings_open {
+            self.draw_address_list(&mut scene);
+            self.draw_keep_slip(&mut scene);
+        }
         // Palette.
         // Find, over the panes and under the palette.
         self.draw_find_bar(&mut scene);
@@ -7029,6 +7079,7 @@ impl App {
     }
 
     pub(crate) fn open_settings(&mut self) {
+        self.hotkey_recording = false;
         if crate::private::enabled() { self.notice(nus_render::text::icons::EYE_SLASH, "Not In Incognito", "open Settings in a regular nus window"); return; }
         self.refresh_register_note();
         if self.settings_view.is_none() {
@@ -7040,6 +7091,9 @@ impl App {
             self.close_find();
             self.settings_focus = None;
             self.settings_view = Some(Pane::Settings(SettingsPane { rect: self.content_rect(), section: 0, scroll: 0.0, drill: false }));
+            // Native pages sit above the GPU scene. Hand input back to the
+            // window now, even if its next frame has been deferred.
+            self.sync_webkit();
         }
         self.dirty = true;
     }
@@ -7058,8 +7112,10 @@ impl App {
         self.settings_hits.clear();
         self.settings_focus = None;
         self.settings_drag = None;
+        self.hotkey_recording = false;
         self.glide_stop(crate::scrolling::Glider::Settings(0));
         self.layout();
+        self.sync_webkit();
         self.dirty = true;
     }
 
@@ -7399,7 +7455,7 @@ impl App {
                 let painted = if p.still.is_none() { s.paint_size } else { (0, 0) };
                 let media_n = s.media.iter().filter(|mm| !mm.blob).count();
                 let media_any = !s.media.is_empty();
-                let in_pip = s.pip_covered || s.native.as_ref().is_some_and(|n| n.in_pip());
+                let native_pip = s.native.as_ref().is_some_and(|n| n.in_pip());
                 drop(s);
                 let local = is_local(&url);
                 if !p.bare {
@@ -7468,19 +7524,12 @@ impl App {
                 }
                 // Page — or the reader set over it.
                 scene.rect(p.page, t.page);
-                if in_pip {
-                    self.draw_pip_notice(scene, p.page);
-                } else if let Some(reader) = p.reader.as_mut() {
+                if let Some(reader) = p.reader.as_mut() {
                     let rf = self.reader_fonts();
                     let paper = self.pane_paper_of(self.paper());
                     reader.draw(scene, &mut self.fonts, &rf, p.page, self.scale, ink, t.dim, paper, self.surface.signal);
-                } else if let Some(bind) = bind {
-                    // Stretched past its end, the page moves and the pane shows behind it.
-                    // A paint from before a resize keeps its pixels, top left, with the
-                    // page's own paper around it until the new one comes.
-                    let (w, h) = if painted.0 > 0 && painted.1 > 0 { (painted.0 as f32, painted.1 as f32) } else { (p.page.w, p.page.h) };
-                    let (w, h) = if (w - p.page.w).abs() <= 1.0 && (h - p.page.h).abs() <= 1.0 { (p.page.w, p.page.h) } else { (w, h) };
-                    let drawn = Rect::new(p.page.x, p.page.y - p.bounce_y, w, h);
+                } else if let Some(bind) = bind.filter(|_| !native_pip) {
+                    let drawn = p.painted_rect(painted);
                     scene.texture(drawn, bind, Some(p.page));
                     scene.layer(None);
                     if p.still.is_some() {
@@ -7490,6 +7539,9 @@ impl App {
                 }
                 if local {
                     crate::page_signal::plot(scene, p.page, self.scale, ink, t.paper, false);
+                }
+                if let Some(button) = p.pip_notice_rect(self.scale) {
+                    self.draw_pip_notice(scene, button);
                 }
                 let _ = loading;
                 self.draw_load_bar(scene, p.page, p, look.signal);
@@ -7691,11 +7743,47 @@ impl App {
                 if hit("copy") || hit("url") || hit("address") {
                     rows.push(row("⧉", "copy this page's url (ctrl+shift+c on a page)".into(), Action::CopyUrl));
                 }
-                if let Some(u) = q.strip_prefix("home ").map(str::trim).filter(|u| !u.is_empty()) {
-                    rows.push(row("⌂", format!("home page · {u} · opens at launch"), Action::SetHome(u.to_string())));
+                // The address keeps its case; a word is not an address.
+                let typed = input.trim();
+                if let Some(u) = typed.get(5..).filter(|_| q.starts_with("home ")).map(str::trim).filter(|u| !u.is_empty()) {
+                    match crate::links::home_address(u) {
+                        Some(url) => rows.push(row("⌂", format!("home page · {url} · opens at launch and on new tab"), Action::SetHome(url))),
+                        None => rows.push(row("⌂", format!("“{u}” is not a web address · home example.com, or new tab home"), Action::SettingsAt(crate::settings::SEC_STARTUP, None))),
+                    }
+                }
+                // `new tab …`: what ⌘T opens. Alone, every choice, the current one marked.
+                if let Some(choice) = crate::prompt::new_tab_choice(typed) {
+                    use crate::prompt::StartChoice;
+                    use crate::settings::Then;
+                    let mut choices: Vec<StartChoice> = Vec::new();
+                    if choice == StartChoice::Help(String::new()) {
+                        choices.extend([Then::Prompt, Then::Palette, Then::Shell, Then::LastPage].map(StartChoice::Then));
+                        choices.extend(crate::layout_file::saved().into_iter().map(|(name, _)| StartChoice::Layout(name)));
+                        if let Some(url) = crate::links::home_address(&self.behavior.home_url) { choices.push(StartChoice::Website(url)); }
+                    } else {
+                        choices.push(choice);
+                    }
+                    let b = &self.behavior;
+                    let current = |c: &StartChoice| match c {
+                        StartChoice::Then(t) => b.then == *t,
+                        StartChoice::Layout(n) => b.then == Then::Layout && *n == b.then_layout,
+                        StartChoice::Website(u) => b.then == Then::HomePage && crate::links::home_address(&b.home_url).as_deref() == Some(u.as_str()),
+                        StartChoice::Help(_) => false,
+                    };
+                    let mut at = 0;
+                    if choices.len() > 1 {
+                        rows.insert(at, row("⌘", format!("new tab opens {} now · pick another below", crate::prompt::start_words(b)), Action::SettingsAt(crate::settings::SEC_STARTUP, None)));
+                        at += 1;
+                    }
+                    for c in choices {
+                        let mark = if current(&c) { " · now" } else { "" };
+                        let words = c.describe(b);
+                        let action = match &c { StartChoice::Help(_) => Action::SettingsAt(crate::settings::SEC_STARTUP, None), _ => Action::SetStart(c.clone()) };
+                        rows.insert(at, row("⌘", format!("{words}{mark}"), action));
+                        at += 1;
+                    }
                 }
                 // First, so Enter on `pin …` pins; the address keeps its case.
-                let typed = input.trim();
                 if let Some(u) = typed.get(4..).filter(|_| q.starts_with("pin ")).map(str::trim).filter(|u| crate::prompt::pinnable(u)) {
                     rows.insert(0, row("⌖", format!("pin to sidebar · {u}"), Action::PinUrl(u.to_string())));
                 } else if q == "pin" {
@@ -8118,7 +8206,7 @@ impl App {
         let input = if mode == PaletteMode::Go {
             self.tabs.get(self.active).and_then(|t| if let Pane::Home(h)=t.focused_ref() {(!h.library).then(||h.input.clone())} else {None}).unwrap_or_default()
         } else {String::new()};
-        self.address = None;
+        if self.settings_view.is_none() { self.address = None; }
         self.palette = Some((mode, input));
         self.palette_sel = 0;
         self.palette_scroll = 0.0;
@@ -8286,10 +8374,48 @@ impl App {
             Action::SendTo(dest) => self.send_focused(dest),
             Action::PinTab(id) => if let Some(i) = self.tabs.iter().position(|t| t.id == id) { self.pin_tab(i); },
             Action::SetHome(url) => {
-                self.behavior.home_url = crate::links::normalize(&url);
+                // Checked again here: a word stored as the home page broke
+                // launch and every new tab.
+                let Some(url) = crate::links::home_address(&url) else {
+                    self.notice_problem("Not A Web Address", "home example.com sets one · new tab home opens the prompt instead");
+                    return;
+                };
+                self.behavior.home_url = url;
                 self.behavior.then = crate::settings::Then::HomePage;
                 self.save_prefs();
                 self.notice(nus_render::text::icons::HOME, "Home Page Set", format!("{} · opens at launch and in new tabs", crate::links::host(&self.behavior.home_url)));
+            }
+            Action::SetStart(choice) => {
+                use crate::prompt::StartChoice;
+                use crate::settings::Then;
+                match choice {
+                    StartChoice::Then(then) => self.behavior.then = then,
+                    StartChoice::Layout(name) => {
+                        let saved = crate::layout_file::saved();
+                        let found = if name.is_empty() { saved.first().map(|(n, _)| n.clone()) } else { saved.iter().find(|(n, _)| n.eq_ignore_ascii_case(&name)).map(|(n, _)| n.clone()) };
+                        let Some(found) = found else {
+                            self.notice_problem("No Such Layout", "save one first: Settings · Start/New Tab · Save current layout");
+                            return;
+                        };
+                        self.behavior.then = Then::Layout;
+                        self.behavior.then_layout = found;
+                    }
+                    StartChoice::Website(url) => {
+                        let Some(url) = crate::links::home_address(&url) else {
+                            self.notice_problem("Not A Web Address", "new tab example.com sets one");
+                            return;
+                        };
+                        self.behavior.home_url = url;
+                        self.behavior.then = Then::HomePage;
+                    }
+                    StartChoice::Help(_) => {
+                        self.open_settings_at(crate::settings::SEC_STARTUP, None);
+                        return;
+                    }
+                }
+                self.save_prefs();
+                let words = crate::prompt::start_words(&self.behavior);
+                self.notice(nus_render::text::icons::HOME, "New Tab Set", format!("new tabs and launch open {words}"));
             }
             Action::SetSearch(template) => {
                 let template = if template.contains("://") { template } else { format!("https://{template}") };
@@ -8398,11 +8524,8 @@ impl App {
             Action::Start => self.open_orrery(false),
             Action::Pip => {
                 let tab = self.active;
-                let right = match (&self.tabs[tab].left, &self.tabs[tab].right) {
-                    (Pane::Web(_), _) => Some(false),
-                    (_, Some(Pane::Web(_))) => Some(true),
-                    _ => None,
-                };
+                let focused = self.tabs[tab].focus_right;
+                let right = [focused, !focused].into_iter().find(|&r| self.pane_video(tab, r).is_some());
                 if let Some(right) = right {
                     self.request_pip(tab, right);
                 }
@@ -8448,6 +8571,11 @@ impl App {
 
     pub fn key_in(&mut self, ev: &KeyIn) {
         let _key = crate::perf::scope("input_handler");
+        let page_press = if ev.repeat && ev.state == ElementState::Pressed {
+            self.page_keys.get(&ev.physical_key).cloned()
+        } else {
+            self.page_keys.remove(&ev.physical_key)
+        };
         self.tend_anchor();
         if ev.state == ElementState::Pressed {
             self.last_key = crate::clock::now();
@@ -8481,17 +8609,14 @@ impl App {
         let tip_was_visible = self.tooltips.visible();
         if pressed { self.dismiss_tip(); }
         if self.page_menu_key(ev) { return; }
-        if self.keep_slip_key(ev) { return; }
-        // A page's address being edited owns its keys (address.rs).
-        if self.address_key(ev) { return; }
+        let settings_open = self.settings_view.is_some();
+        // Keep the page's draft, but stop sending input to it while covered.
+        if !settings_open && (self.keep_slip_key(ev) || self.address_key(ev)) { return; }
         // Esc leaves a page's fullscreen, as in any browser; the page is told.
-        if pressed && self.mods.is_empty() && matches!(ev.logical_key, WKey::Named(NamedKey::Escape)) {
-            if let Some((id, ..)) = self.page_fullscreen {
-                if let Some(t) = self.tabs.iter().find(|t| t.id == id) {
-                    for p in std::iter::once(&t.left).chain(t.right.as_ref()) {
-                        if let Pane::Web(w) = p { w.tab.exit_fullscreen(); }
-                    }
-                }
+        if !settings_open && pressed && self.mods.is_empty() && matches!(ev.logical_key, WKey::Named(NamedKey::Escape)) {
+            if self.page_fullscreen.is_some() {
+                self.page_menu_keys.insert(ev.physical_key);
+                self.leave_page_fullscreen(true);
                 return;
             }
         }
@@ -8499,30 +8624,47 @@ impl App {
             self.page_menu_keys.insert(ev.physical_key);
             return;
         }
-        if self.library_context_key(ev) { return; }
+        if !settings_open && self.library_context_key(ev) { return; }
         // An overlay takes its keys; a dialog's also takes Shift (typing)
         // and ⌘↵ / ⌘V, and lets every other chord through.
-        if self.palette.is_none() && self.overlay_key(ev) { return; }
-        if self.dock_key(ev) { return; }
+        if !settings_open && self.palette.is_none() && self.overlay_key(ev) { return; }
+        if !settings_open && self.dock_key(ev) { return; }
         let ctrl = self.mods.control_key();
         let shift = self.mods.shift_key();
         let alt = self.mods.alt_key();
         let sup = self.mods.super_key();
-        if self.settings_view.is_some() && self.palette.is_none() && !self.me_card.open && self.start.is_none() && self.orrery.is_none() {
-            if pressed && matches!(ev.logical_key, WKey::Named(NamedKey::Escape)) { self.close_settings(); return; }
+        if settings_open && self.palette.is_none() && !self.me_card.open && self.start.is_none() && self.orrery.is_none() {
+            if self.hotkey_recording {
+                if pressed {
+                    self.page_menu_keys.insert(ev.physical_key);
+                    self.record_hotkey(ev);
+                }
+                return;
+            }
+            if pressed && matches!(ev.logical_key, WKey::Named(NamedKey::Escape)) {
+                // A held key that closes Settings cannot also answer the
+                // newly revealed page's question or close another surface.
+                self.page_menu_keys.insert(ev.physical_key);
+                self.close_settings();
+                return;
+            }
             if pressed && crate::field::command(self.mods) {
                 match ev.physical_key {
-                    PhysicalKey::Code(KeyCode::Comma) | PhysicalKey::Code(KeyCode::KeyW) => { self.close_settings(); return; }
+                    PhysicalKey::Code(KeyCode::Comma | KeyCode::KeyW) => {
+                        self.page_menu_keys.insert(ev.physical_key);
+                        self.close_settings();
+                        return;
+                    }
                     PhysicalKey::Code(KeyCode::KeyF) => { self.open_palette(PaletteMode::Settings); return; }
                     PhysicalKey::Code(KeyCode::KeyK) => { self.open_palette(PaletteMode::Go); return; }
+                    // Editing and page shortcuts must not mutate the tab
+                    // behind Settings. Window, tab and zoom keys still work.
+                    PhysicalKey::Code(KeyCode::KeyA | KeyCode::KeyC | KeyCode::KeyV | KeyCode::KeyX |
+                        KeyCode::KeyL | KeyCode::KeyD | KeyCode::KeyR | KeyCode::Enter) => return,
                     _ => {}
                 }
             }
             if !ctrl && !sup && !alt { self.settings_key(ev); return; }
-        }
-        if self.hotkey_recording {
-            if pressed { self.record_hotkey(ev); }
-            return;
         }
         // Quit: ⌘Q on macOS reaches the menu first and lands here only when
         // something in the window (a page, WebKit) had it; Ctrl+Shift+Q
@@ -9193,6 +9335,15 @@ impl App {
                         _ => {}
                     }
                 }
+                let page = &w.tab.shared;
+                let document = page.borrow().opened_at;
+                if pressed && !ev.repeat {
+                    self.page_keys.insert(ev.physical_key, (std::rc::Rc::downgrade(page), document));
+                } else if !page_press.is_some_and(|(owner, doc)| {
+                    owner.as_ptr() == std::rc::Rc::as_ptr(page) && doc == document
+                }) {
+                    return;
+                }
                 forward_key(&w.tab, ev, self.mods);
             }
         }
@@ -9409,7 +9560,9 @@ impl App {
         self.active = self.tabs.iter().position(|t| t.id == active_id).unwrap_or(0);
         self.mru = vec![self.active];
         self.selected.clear();
-        self.pip = None;
+        if let Some(p) = self.pip.as_mut() {
+            if let Some(index) = self.tabs.iter().position(|t| t.id == p.tab_id) { p.tab = index; }
+        }
         self.layout();
         self.dirty = true;
     }
@@ -9566,24 +9719,26 @@ impl App {
         // Pages closing with a batch: a leave-page question brings its tab
         // forward (and it's no longer part of the batch); the gone ones
         // leave together, without a sound of their own.
-        let mut asking: Option<usize> = None;
+        let mut asking = None;
         let mut batch: Vec<u64> = Vec::new();
         for (i, tab) in self.tabs.iter().enumerate() {
             let mut all_gone = true;
             let mut any_closing = false;
-            for p in std::iter::once(&tab.left).chain(tab.right.as_ref()) {
+            for (right,p) in std::iter::once((false,&tab.left)).chain(tab.right.as_ref().map(|p|(true,p))) {
                 if let Pane::Web(w) = p {
                     let mut s = w.tab.shared.borrow_mut();
-                    if !s.closing {
-                        continue;
+                    // A live sibling which declined the close must never be
+                    // swept away by a slower pane's final close callback.
+                    if !s.gone && (s.closing || w.tab.browser.is_some()) {
+                        all_gone = false;
                     }
+                    if !s.closing { continue; }
                     any_closing = true;
                     if s.dialog.is_some() {
                         s.closing = false;
-                        asking = Some(i);
-                    }
-                    if !s.gone {
-                        all_gone = false;
+                        if asking.is_none() || (i==self.active && right==tab.focus_right) {
+                            asking = Some((i,right));
+                        }
                     }
                 }
             }
@@ -9591,8 +9746,9 @@ impl App {
                 batch.push(tab.id);
             }
         }
-        if let Some(i) = asking {
-            self.activate(i);
+        if let Some((i,right)) = asking {
+            self.tabs[i].focus_right = right;
+            self.activate_without_pip(i);
         }
         if !batch.is_empty() {
             let was_active = self.tabs.get(self.active).map(|t| t.id);
@@ -9611,9 +9767,11 @@ impl App {
                 }
                 self.tab_removed(i);
             }
-            if was_active.is_some_and(|id| batch.contains(&id)) || self.active >= self.tabs.len() {
+            if let Some(kept)=was_active.and_then(|id|self.tabs.iter().position(|t| t.id==id)) {
+                self.active=kept;
+            } else {
                 let next = self.mru.first().copied().unwrap_or(0).min(self.tabs.len().saturating_sub(1));
-                self.activate(next);
+                self.activate_without_pip(next);
             }
             self.layout();
             self.dirty = true;
@@ -9639,9 +9797,11 @@ impl App {
             if right {
                 tab.right = None;
                 tab.focus_right = false;
+                tab.solo = false;
             } else if let Some(r) = tab.right.take() {
                 tab.left = r;
                 tab.focus_right = false;
+                tab.solo = false;
             } else if self.tabs.len() > 1 {
                 self.selected.clear();
                 self.active = i;
@@ -9703,6 +9863,16 @@ impl App {
 
     /// Make tab `i` active and record it as most recently used.
     pub fn activate(&mut self, i: usize) {
+        self.activate_impl(i, true);
+    }
+
+    // Returning a PiP or removing a tab is not leaving the surviving tab at
+    // that index. Running leave-tab policy here can instantly spawn a new PiP.
+    pub(crate) fn activate_without_pip(&mut self, i: usize) {
+        self.activate_impl(i, false);
+    }
+
+    fn activate_impl(&mut self, i: usize, leaving: bool) {
         self.last_key = crate::clock::now();
         if i >= self.tabs.len() {
             return;
@@ -9717,7 +9887,7 @@ impl App {
             let mut j = (i + dir) % n;
             for _ in 0..n {
                 if !self.tabs[j].hatch {
-                    return self.activate(j);
+                    return self.activate_impl(j, leaving);
                 }
                 j = (j + dir) % n;
             }
@@ -9726,16 +9896,14 @@ impl App {
         if self.timeline.as_ref().is_some_and(|t|self.tabs[i].id!=t.tab_id){self.close_timeline();}
         self.wake_tab(i);
         let prev = self.active;
-        if let Some(p) = &self.pip {
-            if p.tab == i && self.behavior.pip_policy.focus_tab {
-                self.pip = None;
-            }
+        if self.behavior.pip_policy.focus_tab && self.pip.as_ref().is_some_and(|p| p.source.locate(self).is_some_and(|(tab,_)|tab==i)) {
+            self.close_pip();
         }
         let together = self.is_tiled(prev) && self.is_tiled(i);
         // A video pinned to a shell is already watched; leaving its tab
         // doesn't need a floating window as well.
         let docked_src = self.docked.as_ref().is_some_and(|d| self.tabs.get(prev).is_some_and(|t| t.id == d.src_tab));
-        if prev != i && self.pip.is_none() && !together && !docked_src && self.behavior.pip_policy.leave_tab {
+        if leaving && prev != i && self.pip.is_none() && !together && !docked_src && self.behavior.pip_policy.leave_tab {
             if let Some(right) = self.playing_video(prev) {
                 self.request_pip(prev, right);
             }
@@ -9778,13 +9946,8 @@ impl App {
 
     /// Keep `mru`/`selected` valid after `tabs[i]` was removed.
     pub(crate) fn tab_removed(&mut self, i: usize) {
-        if let Some(p) = self.pip.as_mut() {
-            if p.tab == i && self.behavior.pip_policy.focus_tab {
-                self.pip = None;
-            } else if p.tab > i {
-                p.tab -= 1;
-            }
-        }
+        // A split/join may still be moving this page. Resolve the surviving
+        // pane once the mutation is complete, before the next PiP frame.
         self.mru.retain(|&t| t != i);
         for t in self.mru.iter_mut() {
             if *t > i {
@@ -9881,7 +10044,11 @@ impl App {
     /// A page in a new tab right after the current one, which stays in front:
     /// the ⌘/Ctrl-click tab. It wakes when you go to it.
     pub(crate) fn open_url_behind(&mut self, url: &str) {
-        if let Some(w) = self.new_web_pane(url) {
+        self.open_url_behind_in(url, &self.container.clone());
+    }
+
+    pub(crate) fn open_url_behind_in(&mut self, url: &str, container: &str) {
+        if let Some(w) = self.new_web_pane_in(url, container) {
             let mut tab = self.make_tab(Pane::Web(w), None);
             tab.closes_on_back = true;
             let at = (self.active + 1).min(self.tabs.len());
@@ -10070,37 +10237,6 @@ impl App {
                 return;
             }
         }
-        // A page with unsaved work gets its say (`beforeunload`): its tab
-        // stays, with the leave-page question up, until you answer. Pages
-        // with nothing to say start closing here.
-        // Chromium usually finishes closing a page a moment later (its
-        // unload handlers run first): those pages are marked and leave with
-        // this close, quietly, when they're gone (take_away_gone_pages), so
-        // closing many tabs is one transition and one sound, not a cascade.
-        // A page that asks "leave this page?" is brought forward there.
-        let mut held_any = false;
-        targets.retain(|&i| {
-            let Some(tab) = self.tabs.get(i) else { return true };
-            let mut ok = true;
-            for p in std::iter::once(&tab.left).chain(tab.right.as_ref()) {
-                if let Pane::Web(w) = p {
-                    if !w.tab.shared.borrow().gone && !w.tab.ask_to_close() {
-                        w.tab.shared.borrow_mut().closing = true;
-                        ok = false;
-                    }
-                }
-            }
-            if !ok { held_any = true; }
-            ok
-        });
-        if held_any {
-            self.selected.clear();
-            self.dirty = true;
-            if targets.is_empty() {
-                self.play_event("tab.close");
-                return;
-            }
-        }
         // A note whose last view is in these tabs saves first; one that
         // cannot be saved keeps its tab, and says why.
         let may = self.notes_let_tabs_close(&targets);
@@ -10153,6 +10289,43 @@ impl App {
                 return;
             }
         }
+        // Check notes and running shells BEFORE asking any browser to close.
+        // Chromium can finish asynchronously and remove the whole split.
+        // A page with unsaved work gets its say (`beforeunload`): its tab
+        // stays, with the leave-page question up, until you answer. Pages
+        // with nothing to say start closing here.
+        // Chromium usually finishes closing a page a moment later (its
+        // unload handlers run first): those pages are marked and leave with
+        // this close, quietly, when they're gone (take_away_gone_pages), so
+        // closing many tabs is one transition and one sound, not a cascade.
+        // A page that asks "leave this page?" is brought forward there.
+        let mut held_any = false;
+        targets.retain(|&i| {
+            let Some(tab) = self.tabs.get(i) else { return true };
+            let mut ok = true;
+            for p in std::iter::once(&tab.left).chain(tab.right.as_ref()) {
+                if let Pane::Web(w) = p {
+                    let (gone, closing, asking) = {
+                        let s = w.tab.shared.borrow();
+                        (s.gone, s.closing, s.dialog.is_some())
+                    };
+                    if !gone && (closing || asking || !w.tab.ask_to_close()) {
+                        w.tab.shared.borrow_mut().closing = true;
+                        ok = false;
+                    }
+                }
+            }
+            if !ok { held_any = true; }
+            ok
+        });
+        if held_any {
+            self.selected.clear();
+            self.dirty = true;
+            if targets.is_empty() {
+                self.play_event("tab.close");
+                return;
+            }
+        }
         self.play_event("tab.close");
         // Closing is terminating: every shell in the targets goes, and so
         // does everything it started. The whole stack is reaped in one
@@ -10175,7 +10348,7 @@ impl App {
         }
         self.selected.clear();
         let next = self.mru.first().copied().unwrap_or(0).min(self.tabs.len() - 1);
-        self.activate(next);
+        self.activate_without_pip(next);
     }
 
     fn reopen_closed(&mut self) {
@@ -10205,12 +10378,14 @@ impl App {
         self.caret_dragging = false;
         if focused { self.last_key = crate::clock::now(); }
         if !focused {
+            self.hotkey_recording = false;
             self.prompt_composing = false;
             self.prompt_accept_keys.clear();
             self.dismiss_tip();
             self.close_page_menu();
             self.page_menu_buttons.clear();
             self.page_menu_keys.clear();
+            self.page_keys.clear();
         }
         if !focused {if let Some(tl)=&mut self.timeline{tl.map_drag=None;}}
         self.window_focused = focused;
@@ -10371,6 +10546,7 @@ impl App {
         self.term_drag(x, y);
         self.editor_motion(x, y);
         self.home_drag(x);
+        if self.settings_view.is_none() { self.address_drag(x); }
         self.dock_moved();
         if let Some((i, off, y0)) = self.drag_armed {
             let x0 = self.row_host.map(|h| h.1).unwrap_or(x);
@@ -10417,6 +10593,7 @@ impl App {
         } else if self.hover_row.is_some() {
             self.hover_row = None;
         }
+        if self.settings_view.is_some() { return; }
         let flags = cef_mods(self.mods) | if self.mouse_down_in_web { 16 } else { 0 };
         if let Some(tab) = self.tabs.get(self.active) {
             for p in std::iter::once(&tab.left).chain(tab.right.as_ref()) {
@@ -10516,6 +10693,16 @@ impl App {
         self.tend_anchor();
         let (x, y) = self.mouse;
         let pressed = state == ElementState::Pressed;
+        // A press on the return button can uncover a live page immediately.
+        // Never deliver the other half of that click to the page beneath it.
+        if button == MouseButton::Left && std::mem::take(&mut self.pip_notice_pressed) && !pressed {
+            self.caret_dragging = false;
+            return;
+        }
+        // A drag in the address field ends on any release, wherever it lands.
+        if !pressed && button == MouseButton::Left {
+            self.address_release();
+        }
         if button == MouseButton::Left { self.caret_dragging = pressed; self.last_key = crate::clock::now(); }
         if pressed { self.last_key = crate::clock::now(); self.dismiss_tip(); }
         if self.splash.as_ref().is_some_and(|s|s.arrival) {
@@ -10532,14 +10719,18 @@ impl App {
         }
         // The find bar's buttons; a press anywhere else gives the keys back.
         if self.find_mouse(button, state) { self.dirty = true; return; }
-        if pressed && self.behavior.pip_policy.click_app {self.close_pip();}
+        // Snapshot the hit before click-to-close removes the button.
+        let return_video = pressed && button == MouseButton::Left && self.palette.is_none()
+            && self.settings_view.is_none() && self.pip_notice_hit(x, y);
+        if pressed && self.behavior.pip_policy.click_app && !return_video { self.close_pip(); }
         // A page's question stands: its sheet answers, its page takes nothing.
         if self.palette.is_none() && self.page_dialog_mouse(pressed && button == MouseButton::Left, x, y) { self.dirty = true; return; }
         if self.page_menu_mouse(button, state) { return; }
-        if self.keep_slip_mouse(pressed, button == MouseButton::Left, x, y) { self.dirty = true; return; }
+        if self.settings_view.is_none() && self.keep_slip_mouse(pressed, button == MouseButton::Left, x, y) { self.dirty = true; return; }
         if self.timeline_mouse(button,state,x,y){return;}
         // The mouse's own back and forward buttons, on the page under them.
         if pressed && matches!(button, MouseButton::Back | MouseButton::Forward) {
+            if self.settings_view.is_some() { return; }
             if button == MouseButton::Back && self.home_latch_back() {
                 return;
             }
@@ -10577,7 +10768,7 @@ impl App {
         if pressed && button == MouseButton::Left && self.toast_click(x, y) {
             return;
         }
-        if pressed && button == MouseButton::Left && self.address_click(x, y) {
+        if self.settings_view.is_none() && pressed && button == MouseButton::Left && self.address_click(x, y) {
             return;
         }
         if pressed && button == MouseButton::Left && self.palette.is_some() {
@@ -10726,13 +10917,12 @@ impl App {
             return;
         }
 
+        // Only the window chrome and sidebar surround Settings. In
+        // particular a release on the header shouldn't refocus the page.
+        if self.settings_view.is_some() { return; }
+
         // The welcome page's controls.
         if pressed && button == MouseButton::Left && self.hints_open() && self.welcome_click(x, y) {
-            return;
-        }
-
-        // Settings: chips, sliders, swatches, buttons.
-        if pressed && button == MouseButton::Left && self.settings_click(x, y) {
             return;
         }
 
@@ -10917,7 +11107,9 @@ impl App {
         if pressed && button == MouseButton::Left && self.site_click(x, y) {
             return;
         }
-        if pressed && button == MouseButton::Left && self.palette.is_none() && self.pip_notice_click(x, y) {
+        if return_video {
+            self.pip_notice_pressed = true;
+            self.return_from_pip();
             return;
         }
 // The keep marks' boxes, measured before the tab is borrowed for the click.
@@ -12006,5 +12198,56 @@ impl Caps for str {
 impl Caps for String {
     fn caps(&self) -> String {
         self.as_str().caps()
+    }
+}
+
+/// One page frame: 60 Hz, the interval Chromium assumes for every frame
+/// it is asked for, which is what its video player plans around.
+const PAGE_FRAME: std::time::Duration = std::time::Duration::from_nanos(16_666_667);
+
+/// When pages are due their next frame, or None while this one isn't due.
+/// Deadlines keep to a fixed 60 Hz beat, each one frame after the last, so
+/// a late wake costs that frame a little lateness and no more. Counting
+/// from the wake instead slowed every page by the loop's lateness: about
+/// 54 Hz, so a 60 fps video lost one frame in ten. More than a frame
+/// behind (asleep, or a long stall), the beat starts again from now rather
+/// than catching up in a burst.
+fn next_page_frame(due: Instant, now: Instant) -> Option<Instant> {
+    if now < due {
+        return None;
+    }
+    let next = due + PAGE_FRAME;
+    Some(if next <= now { now + PAGE_FRAME } else { next })
+}
+
+#[cfg(test)]
+mod page_frame_tests {
+    use super::*;
+
+    #[test]
+    fn late_wakes_keep_the_sixty_hertz_beat() {
+        let start = Instant::now();
+        let mut due = start;
+        let mut asked = 0;
+        // A loop that wakes every 1.7 ms, each wake late by up to 1.5 ms.
+        for step in 0..60_000u64 {
+            let now = start + std::time::Duration::from_micros(step * 1_700 + (step * 7919) % 1_500);
+            if let Some(next) = next_page_frame(due, now) {
+                due = next;
+                asked += 1;
+            }
+        }
+        // 102 s of wakes: 60 frames a second, give or take the last one.
+        let seconds = 60_000.0 * 1.7 / 1000.0;
+        assert!((asked as f64 - seconds * 60.0).abs() <= 2.0, "{asked} frames in {seconds} s");
+    }
+
+    #[test]
+    fn a_long_stall_starts_the_beat_again() {
+        let start = Instant::now();
+        let after = start + std::time::Duration::from_millis(500);
+        assert_eq!(next_page_frame(start, start - std::time::Duration::from_millis(1)), None);
+        assert_eq!(next_page_frame(start, after), Some(after + PAGE_FRAME));
+        assert_eq!(next_page_frame(after + PAGE_FRAME, after + PAGE_FRAME), Some(after + PAGE_FRAME * 2));
     }
 }

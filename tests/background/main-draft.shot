@@ -1,0 +1,17 @@
+tab {fixture}/little-draft.html
+wait 1800
+pagepoint 60 40
+key x
+wait 350
+eval draft.value
+awaitreply x
+key cmd+w
+wait 800
+assertdialog Leave
+key esc
+wait 350
+assertnodialog
+key z
+wait 300
+eval [draft.value,releases.join(',')].join('|')
+awaitreply xz|88,90

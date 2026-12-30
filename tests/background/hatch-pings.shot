@@ -1,0 +1,12 @@
+agentping send Imagery ready
+agentping run Package desktop build
+pingexit 2
+agentping request Check whether the player keeps focus
+wait 650
+hatchwork
+wait 700
+hatchassertvisible true
+hatchdetail Window request · Check whether the player keeps focus
+hatchdetail Failed · Package desktop build · exit 2
+hatchdetail Message · Imagery ready
+hatchshot work

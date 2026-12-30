@@ -1,0 +1,16 @@
+littlepage {fixture}/media.html
+wait 1850
+assertlittle page
+littleclick 60 40
+littlekey x
+wait 350
+littlekey cmd+w
+wait 750
+assertlittle dialog
+littlekey esc
+wait 350
+assertlittle page
+littlekeep
+wait 500
+eval input.value
+awaitreply x

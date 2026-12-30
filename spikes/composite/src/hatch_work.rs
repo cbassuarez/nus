@@ -30,6 +30,30 @@ pub struct Item {
     pub unread: bool,
 }
 
+impl Item {
+    /// Agent work already carries a privacy-filtered status and reason.
+    /// Only terminal sessions have a working directory or missing shell marks.
+    pub fn detail(&self) -> String {
+        if self.target.window == 0 {
+            return match self.exit {
+                Some(code) => format!("{} · exit {code}", self.command),
+                None => self.command.clone(),
+            };
+        }
+        let suffix = match (self.status, self.exit) {
+            (Status::Failed, Some(code)) => format!(" · exit {code}"),
+            (Status::Finished, None) => " · exit status unavailable".into(),
+            _ => String::new(),
+        };
+        format!("{} · {}{}", self.space, self.cwd, suffix)
+    }
+
+    pub fn current_notice<'a>(&'a self, work: &'a [Item]) -> Option<&'a Item> {
+        if self.target.window != 0 { return Some(self); }
+        work.iter().find(|i| i.target == self.target && i.status == self.status && i.unread)
+    }
+}
+
 pub fn classify(running: bool, attention: bool, input: bool, completed: bool, exit: Option<i32>) -> Status {
     if input { Status::NeedsInput }
     else if completed && !running && exit.is_some_and(|n| n != 0) { Status::Failed }

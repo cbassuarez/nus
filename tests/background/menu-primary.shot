@@ -1,0 +1,11 @@
+agentping request Check window focus
+wait 500
+trayprimary
+wait 700
+menuassert visible
+pingstate waiting
+menushot drawer-primary
+trayprimary
+wait 400
+menuassert hidden
+pingstate waiting

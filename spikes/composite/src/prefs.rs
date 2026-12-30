@@ -106,6 +106,18 @@ fn migrate(p: &mut Prefs) {
             }
         }
     }
+    // Any schema: a home page that is not an address (`home`, saved by the
+    // prompt's old unchecked `home …`) made launch and every New Tab open a
+    // broken page. Home, the prompt, opens instead, until an address is set.
+    if let Some(b) = p.behavior.as_mut() {
+        if crate::links::home_address(&b.home_url).is_none() {
+            tracing::warn!("settings: home page {:?} is not an address; New Tab opens Home", b.home_url);
+            if b.then == crate::settings::Then::HomePage {
+                b.then = crate::settings::Then::Prompt;
+            }
+            b.home_url = crate::settings::Behavior::default().home_url;
+        }
+    }
     p.schema = SCHEMA;
 }
 

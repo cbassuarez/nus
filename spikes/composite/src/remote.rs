@@ -218,6 +218,7 @@ impl App {
         let n = |k: &str| args.get(k).and_then(Value::as_u64).map(|v| v as usize);
         let b = |k: &str| args.get(k).and_then(Value::as_bool).unwrap_or(false);
         match cmd {
+            "ping" => crate::agent_pings::handle(args),
             "version" => Ok(json!({ "nus": crate::updates::CURRENT })),
             // git's credential helper (`nus credential get`): only when the
             // setting lets git use the sign-in, only over https, only for
@@ -232,8 +233,8 @@ impl App {
             }
             "raise" => {
                 self.hatch_state.main_hidden = false;
-                self.window.set_visible(true);
-                self.window.focus_window();
+                crate::background_check::show(&self.window);
+                crate::background_check::focus(&self.window);
                 Ok(Value::Null)
             }
             "ls" => {
@@ -421,7 +422,7 @@ impl App {
                     return Err("no such tab".into());
                 }
                 self.activate(i);
-                self.window.focus_window();
+                crate::background_check::focus(&self.window);
                 Ok(Value::Null)
             }
             "close" => {

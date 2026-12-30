@@ -31,10 +31,17 @@ pub enum Channel {
 }
 
 impl Channel {
+    /// A release candidate (`x.y.z-rc.N`) rides the preview channel: the
+    /// same profile, update feed and packages as the previews before it, so
+    /// a preview install moves onto it and on to the next preview.
     pub fn for_version(version: &str) -> Self {
         match semver::Version::parse(version) {
             Ok(v) if v.pre.is_empty() => Self::Current,
-            Ok(v) if v.pre.as_str().starts_with("preview.") => Self::Preview,
+            Ok(v)
+                if v.pre.as_str().starts_with("preview.") || v.pre.as_str().starts_with("rc.") =>
+            {
+                Self::Preview
+            }
             _ => Self::Development,
         }
     }
@@ -59,6 +66,7 @@ mod tests {
     #[test]
     fn channels_and_wire_versions_are_explicit() {
         assert_eq!(Channel::for_version("0.8.0-preview.2"), Channel::Preview);
+        assert_eq!(Channel::for_version("0.8.0-rc.1"), Channel::Preview);
         assert_eq!(Channel::for_version("0.8.0"), Channel::Current);
         assert_eq!(Channel::for_version("0.8.0-dev"), Channel::Development);
         assert!(protocol_matches(None, 1));

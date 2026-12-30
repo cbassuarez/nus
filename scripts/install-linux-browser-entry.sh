@@ -16,7 +16,7 @@ if [ ! -x "$src/nus" ] || [ ! -f "$src/nus-package.json" ]; then
     fail 'Run install-desktop.sh from the complete extracted nus package.'
 fi
 case $(cat "$src/nus-package.json") in
-    *-preview.*) channel=preview ;;
+    *-preview.*|*-rc.*) channel=preview ;;
     *) channel=release ;;
 esac
 

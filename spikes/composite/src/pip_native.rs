@@ -2,6 +2,39 @@
 use super::LRect;
 use winit::window::Window;
 
+/// Losing the key window is not necessarily an app switch. Menu extras
+/// can take focus and a click on the wallpaper activates Finder. Require
+/// a foreground application, or an explicit hide/minimize, before floating.
+#[cfg(target_os = "macos")]
+pub fn left_app() -> bool {
+    use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy, NSWorkspace};
+    let Some(mtm) = objc2::MainThreadMarker::new() else { return false };
+    let app = NSApplication::sharedApplication(mtm);
+    if app.isHidden() { return true; }
+    if app.isActive() { return false; }
+    let Some(front) = NSWorkspace::sharedWorkspace().frontmostApplication() else { return false };
+    switched_app(front.activationPolicy() == NSApplicationActivationPolicy::Regular,
+        front.bundleIdentifier().map(|id| id.to_string()).as_deref())
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn switched_app(regular: bool, bundle: Option<&str>) -> bool {
+    regular && !matches!(bundle, None | Some("com.apple.finder" | "com.apple.dock" | "com.apple.controlcenter" | "com.apple.systemuiserver"))
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn left_app() -> bool { true }
+
+#[cfg(test)]
+#[test]
+fn desktop_and_menu_extras_are_not_app_switches() {
+    assert!(!switched_app(true, Some("com.apple.finder")));
+    assert!(!switched_app(true, Some("com.apple.controlcenter")));
+    assert!(!switched_app(false, Some("com.example.menuextra")));
+    assert!(!switched_app(true, None));
+    assert!(switched_app(true, Some("com.apple.TextEdit")));
+}
+
 pub fn configure(window: &Window) {
     window.set_window_level(winit::window::WindowLevel::AlwaysOnTop);
     #[cfg(target_os="macos")]
@@ -86,6 +119,7 @@ pub(crate) fn x11_work_area(monitor:LRect,scale:f64)->Option<LRect> {
 
 /// Bring PiP forward without taking keyboard focus from the browsing window.
 pub fn show(window:&Window) {
+    if crate::background_check::enabled() { return; }
     #[cfg(target_os="macos")] {
         use objc2_app_kit::NSView;
         use winit::raw_window_handle::{HasWindowHandle,RawWindowHandle};

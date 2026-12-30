@@ -206,22 +206,28 @@ fn target() -> &'static str {
     }
 }
 
-/// Order a version: x.y.z, and a preview before the release it leads to.
-fn version_key(v: &str) -> Option<(u64, u64, u64, u64)> {
+/// Order a version: x.y.z, and before the release it leads to its previews,
+/// then its release candidates (`-preview.N` < `-rc.N` < none).
+fn version_key(v: &str) -> Option<(u64, u64, u64, u64, u64)> {
     let v = v.trim_start_matches('v');
-    let (core, pre) = v
-        .split_once("-preview.")
-        .map_or((v, None), |(c, p)| (c, Some(p)));
+    let (core, pre) = match v.split_once('-') {
+        Some((core, pre)) => (core, Some(pre)),
+        None => (v, None),
+    };
     let mut n = core.split('.').map(|p| p.parse::<u64>().ok());
     let key = (n.next()??, n.next()??, n.next()??);
     if n.next().is_some() {
         return None;
     }
-    let pre = match pre {
-        Some(p) => p.parse().ok()?,
-        None => u64::MAX,
+    let (stage, number) = match pre {
+        None => (2, 0),
+        Some(p) => match p.split_once('.') {
+            Some(("preview", n)) => (0, n.parse().ok()?),
+            Some(("rc", n)) => (1, n.parse().ok()?),
+            _ => return None,
+        },
     };
-    Some((key.0, key.1, key.2, pre))
+    Some((key.0, key.1, key.2, stage, number))
 }
 
 /// The newest published release of this channel with a package for this
@@ -262,7 +268,7 @@ fn newest(releases: &Value, preview: bool, target: &str) -> Option<String> {
                 .as_array()?
                 .iter()
                 .any(|a| a["name"].as_str().is_some_and(|n| n.contains(target)));
-            (has && tag.contains("-preview.") == preview)
+            (has && tag.contains('-') == preview)
                 .then(|| (key, tag.trim_start_matches('v').to_string()))
         })
         .max_by_key(|(key, _)| *key)
@@ -1687,6 +1693,10 @@ mod tests {
         assert!(version_key("0.0.2-preview.11") > version_key("0.0.2-preview.9"));
         assert!(version_key("v0.0.2") > version_key("v0.0.2-preview.11"));
         assert!(version_key("0.1.0-preview.1") > version_key("0.0.2"));
+        assert!(version_key("0.0.3-rc.1") > version_key("0.0.3-preview.12"));
+        assert!(version_key("0.0.3-rc.2") > version_key("0.0.3-rc.1"));
+        assert!(version_key("0.0.3") > version_key("0.0.3-rc.2"));
+        assert_eq!(version_key("0.0.3-beta.1"), None);
         assert_eq!(version_key("0.0.2-dev"), None);
         assert_eq!(version_key("1.2"), None);
     }
@@ -1706,6 +1716,17 @@ mod tests {
         );
         assert_eq!(newest(&r, false, "linux-x86_64"), None);
         assert_eq!(newest(&r, false, "macos-arm64").as_deref(), Some("0.0.1"));
+        // A release candidate is the preview channel's newest; stable never sees it.
+        let r = json!([
+            {"tag_name": "v0.0.3-rc.1", "draft": false, "assets": [{"name": "nus-0.0.3-rc.1-linux-x86_64.tar.gz"}]},
+            {"tag_name": "v0.0.3-preview.7", "draft": false, "assets": [{"name": "nus-0.0.3-preview.7-linux-x86_64.tar.gz"}]},
+            {"tag_name": "v0.0.2", "draft": false, "assets": [{"name": "nus-0.0.2-linux-x86_64.tar.gz"}]}
+        ]);
+        assert_eq!(
+            newest(&r, true, "linux-x86_64").as_deref(),
+            Some("0.0.3-rc.1")
+        );
+        assert_eq!(newest(&r, false, "linux-x86_64").as_deref(), Some("0.0.2"));
     }
 
     #[test]

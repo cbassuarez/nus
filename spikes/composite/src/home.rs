@@ -296,7 +296,14 @@ impl App {
             }
             Then::HomePage | Then::LastPage => {
                 let url = if self.behavior.then == Then::HomePage {
-                    Some(self.behavior.home_url.clone())
+                    // A saved home page that is not an address (`home`, from
+                    // an old unchecked `home …`) falls back to the prompt
+                    // instead of a broken tab, and says how to fix it.
+                    let url = crate::links::home_address(&self.behavior.home_url);
+                    if url.is_none() {
+                        self.notice_problem("Home Page Is Not An Address", format!("“{}” · type new tab home, or home example.com", self.behavior.home_url));
+                    }
+                    url
                 } else {
                     self.recent.iter().find_map(|r| match &r.item {
                         crate::start::Saved::Page { url, .. } => Some(url.clone()),

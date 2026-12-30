@@ -23,6 +23,8 @@
 //! that is there whether or not the controls are, off by default — the
 //! scrubber already tells you, and a window at rest should be a picture.
 
+use std::cell::RefCell;
+use std::rc::{Rc, Weak};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -34,7 +36,7 @@ use winit::keyboard::{Key as WKey, NamedKey};
 use winit::window::Window;
 
 use crate::app::App;
-use crate::browser::Video;
+use crate::browser::{Shared, SharedRef, Video};
 
 #[path="pip_geometry.rs"] mod geometry;
 #[path="pip_native.rs"] pub(crate) mod native;
@@ -53,11 +55,78 @@ pub struct LRect {
     pub h: f64,
 }
 
+/// Tab indices, ids and split sides can all change when a pane moves. Keep
+/// the document's identity without keeping its browser or GPU surface alive.
+pub(crate) struct PipSource {
+    page: Weak<RefCell<Shared>>,
+    opened_at: Option<Instant>,
+    native: bool,
+    native_document: Option<String>,
+}
+
+impl PipSource {
+    fn new(page: &SharedRef) -> Self {
+        let s = page.borrow();
+        Self {
+            page: Rc::downgrade(page),
+            opened_at: s.opened_at,
+            native: s.native.is_some(),
+            native_document: s.native_media_document.clone(),
+        }
+    }
+
+    fn current(&self) -> Option<SharedRef> {
+        let page = self.page.upgrade()?;
+        let same = {
+            let s = page.borrow();
+            // A pending navigation clears opened_at. Only a new commit
+            // replaces the document. WebKit's backing CEF page is blank.
+            match (self.native, s.native.is_some()) {
+                (true, true) => self.native_document.as_ref().zip(s.native_media_document.as_ref())
+                    .is_none_or(|(was, now)| was == now),
+                (false, false) => !s.gone && !s.letting_go && s.ended.is_none()
+                    && (s.opened_at.is_none() || s.opened_at == self.opened_at),
+                _ => false,
+            }
+        };
+        same.then_some(page)
+    }
+
+    pub(crate) fn locate(&self, app: &App) -> Option<(usize, bool)> {
+        let page = self.current()?;
+        (0..app.tabs.len()).find_map(|tab| {
+            [false, true].into_iter().find(|&right| {
+                app.web_tab(tab, right).is_some_and(|t| Rc::ptr_eq(&t.shared, &page))
+            }).map(|right| (tab, right))
+        })
+    }
+}
+
+/// The same viewport intersection determines both liveness and sampled pixels.
+fn visible_crop(v: &Video) -> Option<[f32; 4]> {
+    if ![v.x, v.y, v.w, v.h, v.vw, v.vh].into_iter().all(f32::is_finite) { return None; }
+    let x = v.x.max(0.0);
+    let y = v.y.max(0.0);
+    let w = (v.x + v.w).min(v.vw) - x;
+    let h = (v.y + v.h).min(v.vh) - y;
+    (w > 0.0 && h > 0.0).then_some([x, y, w, h])
+}
+
+fn source_expired(missing_since: &mut Option<Instant>, visible: bool, now: Instant) -> bool {
+    if visible {
+        *missing_since = None;
+        return false;
+    }
+    now.saturating_duration_since(*missing_since.get_or_insert(now)) >= Duration::from_millis(900)
+}
+
 pub struct Pip {
     pub window: Arc<Window>,
     pub target: Target,
     pub scene: Scene,
-    /// Which tab and pane the video lives in.
+    pub(crate) source: PipSource,
+    missing_since: Option<Instant>,
+    /// Cached location for rendering, refreshed from the source.
     pub tab: usize,
     pub tab_id: u64,
     pub right: bool,
@@ -160,11 +229,13 @@ fn clock(secs: f64) -> String {
 
 
 impl Pip {
-    pub fn new(window: Arc<Window>, target: Target, tab: usize, right: bool, area: LRect, start: LRect) -> Pip {
+    fn new(window: Arc<Window>, target: Target, source: PipSource, tab: usize, right: bool, area: LRect, start: LRect) -> Pip {
         Pip {
             window,
             target,
             scene: Scene::new(),
+            source,
+            missing_since: None,
             tab,
             tab_id: 0,
             right,
@@ -270,10 +341,33 @@ impl Pip {
 }
 
 impl App {
-    /// Ask the host to create a PiP window for `tab`'s web pane.
+    /// Resolve again before rendering or routing an event. A pane can be
+    /// between tabs mid-move, and player layout can vanish for a few reports.
+    pub(crate) fn refresh_pip_source(&mut self) -> Option<(usize, bool)> {
+        let p = self.pip.as_ref()?;
+        let at = p.source.locate(self);
+        if at.is_none() && p.source.current().is_none() {
+            self.retire_pip();
+            return None;
+        }
+        let visible = at.and_then(|(tab, right)| self.pane_video(tab, right))
+            .is_some_and(|v| p.source.native || visible_crop(&v).is_some());
+        let p = self.pip.as_mut()?;
+        if source_expired(&mut p.missing_since, visible, crate::clock::now()) {
+            self.retire_pip();
+            return None;
+        }
+        let (tab, right) = at?;
+        p.tab = tab;
+        p.tab_id = self.tabs[tab].id;
+        p.right = right;
+        Some((tab, right))
+    }
+
+    /// Reconcile the source and wait for a genuine departure before auto-opening.
     pub(crate) fn tend_pip_focus(&mut self) {
-        // However PiP ended or moved, only its source page stays covered.
-        self.cover_pip_source();
+        self.refresh_pip_source();
+        self.mark_pip_source();
         let minimized=self.window.is_minimized().unwrap_or(false);
         if self.pip_was_minimized && !minimized && self.behavior.pip_policy.restore_window {self.close_pip();}
         if !self.pip_was_minimized && minimized && self.behavior.pip_policy.leave_app {
@@ -289,7 +383,8 @@ impl App {
             ||self.hatch.as_ref().is_some_and(|p|p.window.has_focus())
             ||self.little.as_ref().is_some_and(|p|p.window.has_focus())
             ||self.menu_drawer.window.as_ref().is_some_and(|p|p.window.has_focus());
-        if !self.behavior.pip_policy.leave_app || self.window_focused && !minimized || child_focused || self.pip.is_some() {
+        if !self.behavior.pip_policy.leave_app || child_focused || self.pip.is_some()
+            || (!minimized && (self.window_focused || !native::left_app())) {
             self.pip_away_pending=None;return;
         }
         if let Some(right)=self.playing_video(self.active) {
@@ -302,7 +397,7 @@ impl App {
     /// into the window and every other one home. Every tick, so each way
     /// PiP ends — closed, returned, replaced, its tab gone — brings the
     /// page back.
-    fn tend_webkit(&mut self) {
+    fn tend_webkit(&mut self) -> Option<(usize, bool)> {
         let mut asked = None;
         for (k, tab) in self.tabs.iter().enumerate() {
             for (right, p) in std::iter::once((false, &tab.left)).chain(tab.right.as_ref().map(|p| (true, p))) {
@@ -316,8 +411,10 @@ impl App {
         if let Some((tab, right)) = asked {
             self.request_pip(tab, right);
         }
-        let target = self.pip.as_ref().map(|p| (p.tab_id, p.right, p.window.clone()));
+        let at = self.refresh_pip_source();
+        let target = at.and(self.pip.as_ref()).map(|p| (p.tab_id, p.right, p.window.clone()));
         self.place_webkit_pip(target);
+        at
     }
 
     /// The WebKit page of (tab id, right pane) into `target`'s window, any
@@ -352,6 +449,7 @@ impl App {
         if refused {
             tracing::info!("WebKit's page can't come into picture in picture; closing it");
             self.pip = None;
+            self.mark_pip_source();
         }
         if moved {
             self.dirty = true;
@@ -364,25 +462,28 @@ impl App {
     }
 
     pub fn request_pip(&mut self, tab: usize, right: bool) {
-        if self.pip_request.is_some() || self.web_tab(tab,right).is_none() {
-            return;
+        if self.pip_request.is_none() {
+            self.pip_request = self.web_tab(tab, right).filter(|t| t.video().is_some())
+                .map(|t| PipSource::new(&t.shared));
         }
-        self.pip_request = Some((tab, right));
     }
 
     /// Keep the native window and GPU surface warm when changing the source.
     pub fn retarget_pip(&mut self, tab: usize, right: bool) -> bool {
         let started=Instant::now();
-        if self.web_tab(tab,right).is_none() {return false;}
+        let Some(t) = self.web_tab(tab, right) else { return false };
+        let source = PipSource::new(&t.shared);
         let Some(p)=self.pip.as_mut() else {return false;};
+        p.source = source;
+        p.missing_since = None;
         p.opening=Some(started);p.first_frame_ms=None;
         p.tab=tab; p.tab_id=self.tabs[tab].id; p.right=right;
         p.track=None; p.hits.clear(); p.key_focus=None; p.scrubbing=false;
         p.pressed=false; p.dragging=false; p.gesture=None; p.press_hit=None;
         p.left_at=Some(crate::clock::now());
         p.last_frame=crate::clock::now()-Duration::from_millis(17);
+        self.mark_pip_source();
         if let Some(t)=self.web_tab(tab,right) {t.prepare_pip();}
-        self.cover_pip_source();
         self.pip_frame();
         true
     }
@@ -390,7 +491,8 @@ impl App {
     /// Called by the host with the freshly created window.
     pub fn attach_pip(&mut self, window: Arc<Window>, tab: usize, right: bool, previous: Option<LRect>) {
         let started=Instant::now();
-        if self.web_tab(tab,right).is_none() {window.set_visible(false);return;}
+        let Some(t) = self.web_tab(tab, right) else {window.set_visible(false);return;};
+        let source = PipSource::new(&t.shared);
         native::configure(&window);
         let area=native::work_area(&self.window);
         let aspect = self.pane_video(tab, right).and_then(|v| geometry::stream_aspect(v.video_width,v.video_height)).unwrap_or(16.0 / 9.0);
@@ -401,26 +503,32 @@ impl App {
         window.set_outer_position(LogicalPosition::new(to.x,to.y));
         let _=window.request_inner_size(LogicalSize::new(to.w,to.h));
         let Ok(target)=self.gpu.target(window.clone()) else {window.set_visible(false);return;};
-        let mut pip=Pip::new(window,target,tab,right,area,to);
+        let mut pip=Pip::new(window,target,source,tab,right,area,to);
         pip.opening=Some(started);
         pip.tab_id=self.tabs[tab].id;
-        if let Some(t)=self.web_tab(tab,right) {t.prepare_pip();}
         self.pip=Some(pip);
-        self.cover_pip_source();
+        self.mark_pip_source();
+        if let Some(t)=self.web_tab(tab,right) {t.prepare_pip();}
         self.pip_frame();
         if let Some(p)=&self.pip {native::show(&p.window);}
     }
 
     /// Mark which page the picture comes from (and only that one).
-    pub(crate) fn cover_pip_source(&mut self) {
-        let source = self.pip.as_ref().and_then(|p| self.web_tab(p.tab, p.right)).map(|t| t.shared.clone());
+    pub(crate) fn mark_pip_source(&mut self) {
+        let source = self.pip.as_ref().map(|p| p.source.page.as_ptr());
         for t in &self.tabs {
             for pane in std::iter::once(&t.left).chain(t.right.as_ref()) {
                 if let crate::app::Pane::Web(w) = pane {
-                    let mine = source.as_ref().is_some_and(|s| std::rc::Rc::ptr_eq(s, &w.tab.shared));
-                    if let Ok(mut s) = w.tab.shared.try_borrow_mut() {
-                        if s.pip_covered != mine { s.pip_covered = mine; self.dirty = true; }
-                    }
+                    let mine = source == Some(Rc::as_ptr(&w.tab.shared));
+                    let Ok(mut s) = w.tab.shared.try_borrow_mut() else { continue };
+                    if s.pip_source == mine { continue; }
+                    s.pip_source = mine;
+                    drop(s);
+                    // Release the old player in its own world before another
+                    // frame can win the page's ordinary media selection.
+                    w.tab.media(if mine { "__nus.pin(true)" } else { "__nus.pin(false)" });
+                    if !mine { w.tab.shared.borrow_mut().refresh_media(); }
+                    self.dirty = true;
                 }
             }
         }
@@ -429,12 +537,16 @@ impl App {
     pub fn close_pip(&mut self) {
         self.pip_away_pending = None;
         self.pip_request = None;
-        self.place_webkit_pip(None);
-        self.pip = None;
-        self.cover_pip_source();
+        self.retire_pip();
     }
 
-    fn pane_video(&self, tab: usize, right: bool) -> Option<Video> {
+    fn retire_pip(&mut self) {
+        self.place_webkit_pip(None);
+        self.pip = None;
+        self.mark_pip_source();
+    }
+
+    pub(crate) fn pane_video(&self, tab: usize, right: bool) -> Option<Video> {
         self.web_tab(tab, right).and_then(|t| t.video())
     }
 
@@ -449,7 +561,8 @@ impl App {
 
     /// A playing video in `tab`, if any: (pane is right, video).
     pub fn playing_video(&self, tab: usize) -> Option<bool> {
-        for right in [false, true] {
+        let focused = self.tabs.get(tab)?.focus_right;
+        for right in [focused, !focused] {
             if let Some(v) = self.pane_video(tab, right) {
                 if !v.paused && !v.ended && v.audible {
                     return Some(right);
@@ -462,10 +575,8 @@ impl App {
     /// Per-frame: draw the cropped video, ease the window, retire PiP when
     /// the tab is gone.
     pub fn pip_frame(&mut self) {
-        self.tend_webkit();
+        let Some((tab, right)) = self.tend_webkit() else { return };
         let Some(pip) = self.pip.as_mut() else { return };
-        let Some(index)=self.tabs.iter().position(|t|t.id==pip.tab_id) else {self.pip=None;return;};
-        pip.tab=index;
         // Native resize callbacks can be coalesced (or omitted during a
         // programmatic change). Render against the actual drawable size.
         let size=pip.window.inner_size();
@@ -481,11 +592,7 @@ impl App {
             return;
         }
         pip.last_frame = crate::clock::now();
-        let (tab, right) = (pip.tab, pip.right);
-        let Some(t) = self.web_tab(tab, right) else {
-            self.pip = None;
-            return;
-        };
+        let Some(t) = self.web_tab(tab, right) else { return };
         // WebKit's page is in the window itself, under the drawing: there is
         // no picture to draw for it, only the controls over it.
         let native = t.shared.borrow().native.is_some();
@@ -513,19 +620,15 @@ impl App {
         let band = if self.behavior.pip_band { (4.0 * scale).round() } else { 0.0 };
         // Decorations overlay the stream; subtracting the band would squeeze it.
         let picture = Rect::new(0.0, 0.0, w, h);
-        let picture_ready=(native || bind.is_some()) && video.is_some();
+        let picture_ready=video.as_ref().is_some_and(|v| native || bind.is_some() && visible_crop(v).is_some());
         if let (Some(bind), Some(v)) = (bind, video.clone()) {
             scene.rect(picture,[0.0,0.0,0.0,1.0]);
             // Missing page pixels (object-fit:cover or an offscreen edge)
             // remain blank in their original position, never stretched.
-            if v.w>0.0 && v.h>0.0 && v.vw>0.0 && v.vh>0.0 {
-                let x=v.x.max(0.0);let y=v.y.max(0.0);
-                let cw=(v.x+v.w).min(v.vw)-x;let ch=(v.y+v.h).min(v.vh)-y;
-                if cw>0.0 && ch>0.0 {
-                    let [dx,dy,dw,dh]=v.picture;
-                    let dest=Rect::new((dx+(x-v.x)/v.w*dw)*w,(dy+(y-v.y)/v.h*dh)*h,cw/v.w*dw*w,ch/v.h*dh*h);
-                    scene.texture_uv(dest,[x/v.vw,y/v.vh,(x+cw)/v.vw,(y+ch)/v.vh],bind,None);
-                }
+            if let Some([x, y, cw, ch]) = visible_crop(&v) {
+                let [dx,dy,dw,dh]=v.picture;
+                let dest=Rect::new((dx+(x-v.x)/v.w*dw)*w,(dy+(y-v.y)/v.h*dh)*h,cw/v.w*dw*w,ch/v.h*dh*h);
+                scene.texture_uv(dest,[x/v.vw,y/v.vh,(x+cw)/v.vw,(y+ch)/v.vh],bind,None);
             }
             scene.layer(None);
         }
@@ -754,6 +857,7 @@ impl App {
         if ev.state != ElementState::Pressed {
             return;
         }
+        let Some((tab, right)) = self.refresh_pip_source() else { return };
         let Some(pip) = self.pip.as_ref() else { return };
         if !pip.focused {
             return;
@@ -780,7 +884,6 @@ impl App {
             if let Some(hit)=pip.key_focus {if !ev.repeat {self.pip_act(hit);}return;}
         }
         if ev.repeat && toggles_playback(&ev.logical_key) { return; }
-        let (tab, right) = (pip.tab, pip.right);
         let back=format!("__nus.skip(-{})",self.behavior.pip_skip_seconds.clamp(1,120));
         let forward=format!("__nus.skip({})",self.behavior.pip_skip_seconds.clamp(1,120));
         let cmd = match &ev.logical_key {
@@ -816,7 +919,7 @@ impl App {
         let Some(p)=self.pip.as_mut() else {return;};
         match state {
             ElementState::Pressed=>{
-                p.window.focus_window();p.focused=true;p.key_focus=None;
+                crate::background_check::focus(&p.window);p.focused=true;p.key_focus=None;
                 let scale=p.window.scale_factor();
                 let (x,y)=p.pos;let edge=p.edge_at(x,y);
                 let pos=p.window.outer_position().map(|p|(p.x as f64/scale,p.y as f64/scale)).unwrap_or((p.cur.x,p.cur.y));
@@ -834,7 +937,7 @@ impl App {
                 let dragged=p.dragging;
                 p.pressed=false;p.dragging=false;p.gesture=None;
                 // Let go over one of the main window's shells: pinned there.
-                if dragged && self.pip_dropped() {return;}
+                if dragged && self.refresh_pip_source().is_some() && self.pip_dropped() {return;}
                 let Some(p)=self.pip.as_mut() else {return;};
                 if let Some(hit)=p.press_hit.take() {
                     let scrubbed=std::mem::take(&mut p.scrubbing);
@@ -901,8 +1004,7 @@ impl App {
     fn pip_seek_to(&mut self, f: f32) {
         if !f.is_finite() { return; }
         let f = f.clamp(0.0, 1.0);
-        let Some(pip) = self.pip.as_ref() else { return };
-        let (tab, right) = (pip.tab, pip.right);
+        let Some((tab, right)) = self.refresh_pip_source() else { return };
         if let Some(t) = self.web_tab(tab, right) {
             t.media(&format!("__nus.seekTo({f})"));
         }
@@ -913,8 +1015,6 @@ impl App {
 
     /// What a control does. The keys call the same things.
     fn pip_act(&mut self, hit: Hit) {
-        let Some(pip) = self.pip.as_ref() else { return };
-        let (tab, right) = (pip.tab, pip.right);
         let back=format!("__nus.skip(-{})",self.behavior.pip_skip_seconds.clamp(1,120));
         let forward=format!("__nus.skip({})",self.behavior.pip_skip_seconds.clamp(1,120));
         let cmd = match hit {
@@ -930,6 +1030,7 @@ impl App {
             // Handled on the press, and followed by the drag.
             Hit::Track => return,
         };
+        let Some((tab, right)) = self.refresh_pip_source() else { return };
         if let Some(t) = self.web_tab(tab, right) {
             t.media(cmd);
         }
@@ -984,32 +1085,24 @@ impl App {
         }
     }
 
-    pub(crate) fn pip_notice_click(&mut self, x: f32, y: f32) -> bool {
-        let Some(pip) = self.pip.as_ref() else { return false };
-        let Some(tab) = self.tabs.get(self.active).filter(|t| t.id == pip.tab_id) else { return false };
-        let pane = if pip.right { tab.right.as_ref() } else { Some(&tab.left) };
+    pub(crate) fn pip_notice_hit(&self, x: f32, y: f32) -> bool {
+        let Some((index, right)) = self.pip.as_ref().and_then(|p| p.source.locate(self)) else { return false };
+        if self.active != index { return false; }
+        let tab = &self.tabs[index];
+        let pane = if right { tab.right.as_ref() } else { Some(&tab.left) };
         let Some(crate::app::Pane::Web(w)) = pane else { return false };
-        if !w.page.contains(x, y) || !(w.tab.shared.borrow().pip_covered || w.tab.shared.borrow().native.as_ref().is_some_and(|n| n.in_pip())) { return false; }
-        self.return_from_pip();
-        true
+        w.pip_notice_rect(self.scale).is_some_and(|r| r.contains(x, y))
     }
 
     /// Bring the video's tab back and close PiP.
     pub fn return_from_pip(&mut self) {
-        if self.pip.is_some() {
-            self.place_webkit_pip(None);
-        }
-        if let Some(p) = self.pip.take() {
-            self.cover_pip_source();
-            let tab = p.tab;
-            let right = p.right;
-            drop(p);
-            if let Some(t) = self.tabs.get_mut(tab) { t.focus_right = right && t.right.is_some(); }
-            self.hatch_state.main_hidden=false;
-            self.window.set_visible(true);self.window.set_minimized(false);
-            self.window.focus_window();
-            self.activate(tab);
-        }
+        let Some((tab, right)) = self.refresh_pip_source() else { return };
+        self.close_pip();
+        self.tabs[tab].focus_right = right;
+        self.hatch_state.main_hidden=false;
+        crate::background_check::show(&self.window);crate::background_check::restore(&self.window);
+        crate::background_check::focus(&self.window);
+        self.activate_without_pip(tab);
     }
 }
 
@@ -1025,7 +1118,7 @@ impl App {
         if let Some(p)=&self.pip {
             for hit in control_order(&p.hits) {
                 let id=NodeId(10+hit as u64);let mut n=Node::new(if hit==Hit::Track {Role::Slider}else{Role::Button});n.set_label(match hit {Hit::Back=>format!("Back {} seconds",self.behavior.pip_skip_seconds.clamp(1,120)),Hit::Forward=>format!("Forward {} seconds",self.behavior.pip_skip_seconds.clamp(1,120)),_=>hit.label().into()});n.add_action(Action::Focus);
-                if hit==Hit::Track {n.add_action(Action::Increment);n.add_action(Action::Decrement);n.add_action(Action::SetValue);n.set_min_numeric_value(0.0);n.set_max_numeric_value(100.0);if let Some(v)=self.pane_video(p.tab,p.right){n.set_numeric_value((v.t/v.dur*100.0).clamp(0.0,100.0));}}
+                if hit==Hit::Track {n.add_action(Action::Increment);n.add_action(Action::Decrement);n.add_action(Action::SetValue);n.set_min_numeric_value(0.0);n.set_max_numeric_value(100.0);if let Some(v)=p.source.locate(self).and_then(|(tab,right)|self.pane_video(tab,right)){n.set_numeric_value((v.t/v.dur*100.0).clamp(0.0,100.0));}}
                 else {n.add_action(Action::Click);}
                 if let Some((r,_))=p.hits.iter().find(|(_,h)|*h==hit){n.set_bounds(accesskit::Rect{x0:r.x as f64,y0:r.y as f64,x1:r.right()as f64,y1:r.bottom()as f64});}
                 if p.key_focus==Some(hit){focus=id;}children.push(id);nodes.push((id,n));
@@ -1040,7 +1133,7 @@ impl App {
         if !self.pip.as_ref().is_some_and(|p| p.hits.iter().any(|(_, drawn)| *drawn == hit)) { return; }
         match req.action {
             Action::Click=>self.pip_act(hit),
-            Action::Focus=>{if let Some(p)=&mut self.pip {p.key_focus=Some(hit);p.window.focus_window();p.window.request_redraw();}},
+            Action::Focus=>{if let Some(p)=&mut self.pip {p.key_focus=Some(hit);crate::background_check::focus(&p.window);p.window.request_redraw();}},
             Action::Increment if hit==Hit::Track=>self.pip_act(Hit::Forward),
             Action::Decrement if hit==Hit::Track=>self.pip_act(Hit::Back),
             Action::SetValue if hit==Hit::Track=>{if let Some(ActionData::NumericValue(v))=req.data{if v.is_finite(){self.pip_seek_to((v/100.0).clamp(0.0,1.0)as f32);}}},
@@ -1052,6 +1145,41 @@ impl App {
 #[cfg(test)]
 mod control_tests {
     use super::*;
+
+    #[test]
+    fn source_tracks_a_document_without_keeping_its_browser_alive() {
+        let page = SharedRef::default();
+        let at = Instant::now();
+        page.borrow_mut().opened_at = Some(at);
+        let source = PipSource::new(&page);
+        assert!(Rc::ptr_eq(&page, &source.current().unwrap()));
+        page.borrow_mut().opened_at = None;
+        assert!(source.current().is_some(), "requesting a page is not a commit");
+        page.borrow_mut().opened_at = Some(at + Duration::from_millis(1));
+        assert!(source.current().is_none());
+        let next = PipSource::new(&page);
+        drop(page);
+        assert!(next.current().is_none());
+    }
+
+    #[test]
+    fn crop_and_grace_period_require_a_continuous_loss_of_picture() {
+        let mut video = Video { x: -99.0, y: 10.0, w: 100.0, h: 50.0,
+            vw: 320.0, vh: 40.0, ..Video::default() };
+        assert_eq!(visible_crop(&video), Some([0.0, 10.0, 1.0, 30.0]));
+        video.x = -100.0;
+        assert_eq!(visible_crop(&video), None);
+        video.x = 320.0;
+        assert_eq!(visible_crop(&video), None);
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut missing = None;
+        assert!(!source_expired(&mut missing, false, start));
+        assert!(!source_expired(&mut missing, true, at(870)));
+        assert!(!source_expired(&mut missing, false, at(900)));
+        assert!(!source_expired(&mut missing, false, at(1799)));
+        assert!(source_expired(&mut missing, false, at(1800)));
+    }
 
     #[test]
     fn overlapping_targets_choose_the_nearest_control() {

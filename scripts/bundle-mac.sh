@@ -137,31 +137,59 @@ rm -rf "$icons"
 # signature: an ad hoc one changes with every build, so each new build asks
 # again for nus's local-state key and Chromium's Safe Storage. A certificate
 # keeps the same identity from build to build, so it asks once, ever.
-#   NUS_SIGN_IDENTITY="Apple Development: …"  or any code-signing cert name
-# Otherwise the first Apple Development or Developer ID identity in your
-# keychain is used; with none, a self-signed one works too (Keychain Access ›
-# Certificate Assistant › Create a Certificate…, type Code Signing, named
-# e.g. "nus local", then NUS_SIGN_IDENTITY="nus local").
+#   NUS_SIGN_IDENTITY="Apple Development: …"  or any code-signing cert name,
+#   or its SHA-1 hash (security find-identity -v -p codesigning) when two
+#   certificates share the name
+# Otherwise a Developer ID Application identity from your keychain, as the
+# release workflow signs with (so the keychain trusts local and released
+# builds alike), else an Apple Development one. Of several, the one valid
+# longest: a renewed certificate keeps its name, and codesign refuses a name
+# two certificates share, so it is chosen by hash. With none, a self-signed
+# one works too (Keychain Access › Certificate Assistant › Create a
+# Certificate…, type Code Signing, named e.g. "nus local", then
+# NUS_SIGN_IDENTITY="nus local").
+expires() { # expires <sha1>: when that keychain certificate lapses, in epoch seconds
+  local end
+  end=$(security find-certificate -a -Z -p 2>/dev/null \
+    | awk -v h="SHA-1 hash: $1" '$0==h{on=1;next} /^SHA-1 hash:/{on=0} on' \
+    | openssl x509 -noout -enddate 2>/dev/null | sed 's/^notAfter=//')
+  [[ -n "$end" ]] && date -j -f '%b %e %T %Y %Z' "$end" +%s 2>/dev/null || echo 0
+}
 sign="${NUS_SIGN_IDENTITY:-}"
+label="$sign"
 if [[ -z "$sign" ]]; then
-  sign=$(security find-identity -v -p codesigning 2>/dev/null | sed -nE 's/.*"((Apple Development|Developer ID Application): [^"]*)".*/\1/p' | head -1 || true)
+  for kind in 'Developer ID Application' 'Apple Development'; do
+    best=0
+    while read -r hash name; do
+      end=$(expires "$hash")
+      if (( end > best )); then best=$end; sign=$hash; label="$name"; fi
+    done < <(security find-identity -v -p codesigning 2>/dev/null | sed -nE "s/^ *[0-9]+\) ([0-9A-F]{40}) \"(${kind}: [^\"]*)\".*/\1 \2/p")
+    [[ -n "$sign" ]] && break
+  done
+  [[ -n "$sign" ]] && label="$label (until $(date -r "$best" '+%b %Y'))"
 fi
 if [[ -n "$sign" ]]; then
-  echo "· signing as $sign"
+  echo "· signing as $label"
 else
   sign=-
   echo "· signing (ad hoc: the keychain will ask again after each rebuild; see NUS_SIGN_IDENTITY above)"
 fi
+seal() { # seal <path>: sign it, and stop with codesign's own words if that fails
+  local out
+  out=$(codesign --force --sign "$sign" "$1" 2>&1) || { printf '%s\n' "$out" >&2; echo "could not sign $1" >&2; exit 1; }
+}
 # Inside out: the framework, each helper, then the app.
-codesign --force --sign "$sign" "$app/Contents/Frameworks/Chromium Embedded Framework.framework" >/dev/null 2>&1
+seal "$app/Contents/Frameworks/Chromium Embedded Framework.framework"
 for h in "$app/Contents/Frameworks/"*Helper*.app; do
-  codesign --force --sign "$sign" "$h" >/dev/null 2>&1
+  seal "$h"
 done
-codesign --force --sign "$sign" "$app" >/dev/null 2>&1
+seal "$app"
 codesign --verify --deep --strict "$app"
 # Let Finder and Dock observe a bundle update, including an in-place rebuild.
 touch "$app"
-/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$app"
+if [[ "${NUS_BUNDLE_SKIP_REGISTER:-0}" != 1 ]]; then
+  /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$app"
+fi
 
 echo "✓ $app ($(du -sh "$app" | cut -f1))"
 echo "  open it:   open \"$app\""

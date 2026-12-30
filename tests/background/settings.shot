@@ -1,0 +1,16 @@
+tab {fixture}/media.html
+wait 1750
+eval window.sentinel='preserved'
+awaitreply preserved
+headerclick settings
+wait 300
+assertpane settings
+shot over-page
+key cmd+r
+key cmd+shift+r
+wait 300
+key esc
+wait 400
+assertpane web
+eval window.sentinel || 'reloaded'
+awaitreply preserved

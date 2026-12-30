@@ -69,11 +69,19 @@ fn killing_a_shell_takes_what_it_started() {
     assert!(alive(child), "the sleeper should be running");
 
     pty.kill();
+    assert_eq!(pty.pid(), None);
+    // A second close must not signal the old pid.
+    pty.kill();
+
     // The signals have gone out; the table takes a moment to catch up.
     let deadline = Instant::now() + Duration::from_secs(10);
-    while Instant::now() < deadline && (alive(child) || alive(shell_pid)) {
+    while Instant::now() < deadline
+        && (alive(child) || alive(shell_pid) || pty.exit_code().is_none())
+    {
         std::thread::sleep(Duration::from_millis(50));
     }
+    let code = pty.exit_code().expect("the holder needs the exit status");
+    assert_eq!(pty.exit_code(), Some(code));
     assert!(!alive(child), "the sleeper outlived the shell: pid {child}");
     assert!(
         !alive(shell_pid),

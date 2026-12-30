@@ -1,6 +1,8 @@
 {
   "schema": 1,
   "transition_days": 30,
-  "feature_lines": [],
+  "feature_lines": [
+    {"line": "0.0", "promoted_at": "2026-12-30T18:04:45Z"}
+  ],
   "platforms": ["macos-arm64", "windows-x86_64", "linux-x86_64"]
 }

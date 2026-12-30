@@ -1,0 +1,19 @@
+tab {fixture}/media.html
+wait 1700
+eval window.other=document.createElement('video');other.style='left:20px;top:300px;width:160px;height:90px';other.muted=true;other.srcObject=c.captureStream(12);document.body.append(other);other.play();'ready'
+awaitreply ready
+wait 500
+pip
+wait 600
+pipassert open
+pipclick play
+wait 500
+eval [v.paused,other.paused].join('|')
+awaitreply true|false
+pipclick play
+wait 500
+eval [v.paused,other.paused].join('|')
+awaitreply false|false
+eval v.remove()
+wait 1650
+pipassert closed

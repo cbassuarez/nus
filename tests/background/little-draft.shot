@@ -1,0 +1,19 @@
+littlepage {fixture}/little-draft.html
+wait 1850
+assertlittle page
+littleclick 60 40
+littlekey x
+wait 350
+littlekey cmd+w
+wait 800
+assertlittle dialog
+littlekey esc
+wait 350
+assertlittle page
+littlekey z
+wait 250
+littlekeep
+wait 550
+assertlittle closed
+eval [draft.value,releases.join(',')].join('|')
+awaitreply xz|88,90

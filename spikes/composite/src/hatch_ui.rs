@@ -8,7 +8,7 @@ impl App {
         if let Some(h)=&self.hatch {
             for (n,(r,hit)) in h.hits.iter().enumerate() {
                 let label=match hit {
-                    Hit::Job(target)=>self.hatch_state.work.iter().find(|i|i.target==*target).map(|i|format!("{}, {}, {}, {}",i.title,i.status.label(),i.space,i.cwd)).unwrap_or_else(||"Session no longer available".into()),
+                    Hit::Job(target)=>self.hatch_state.work.iter().find(|i|i.target==*target).map(|i|format!("{}, {}, {}",i.title,i.status.label(),i.detail())).unwrap_or_else(||"Session no longer available".into()),
                     Hit::Work=>"Ongoing work".into(),Hit::Terminal=>"Return to terminal".into(),Hit::New=>"New shell".into(),Hit::Land=>"Expand into nus".into(),Hit::Close=>"Hide Hatch".into(),Hit::Pin=>if h.pinned {"Unpin Hatch"} else {"Pin Hatch"}.into(),Hit::Previous=>"Previous session".into(),Hit::Next=>"Next session".into(),Hit::Main=>"Open nus window".into(),Hit::Quit=>"Quit nus".into(),_=>continue,
                 };
                 let id=NodeId(n as u64+10);let mut node=Node::new(Role::Button);node.set_label(label);node.add_action(Action::Click);
@@ -155,8 +155,7 @@ impl App {
                 h.scene.rect(Rect::new(r.x+px(10.0),y+px(18.0),px(6.0),px(6.0)),color);
                 self.fonts.draw(&mut h.scene,label,r.x+px(26.0),y+px(25.0),&title);
                 self.fonts.draw(&mut h.scene,muted,r.right()-status_w-px(8.0),y+px(25.0),&status);
-                let suffix=match (item.status,item.exit) { (Status::Failed,Some(code))=>format!(" · exit {code}"),(Status::Finished,None)=>" · exit status unavailable".into(),_=>String::new() };
-                let detail=self.fit(muted,format!("{} · {}{}",item.space,item.cwd,suffix),r.w-px(34.0));
+                let detail=self.fit(muted,item.detail(),r.w-px(34.0));
                 self.fonts.draw(&mut h.scene,muted,r.x+px(26.0),y+px(47.0),&detail);
                 h.scene.hline(r.x,y+row_h-px(1.0),r.w,px(1.0),crate::surface::mix(paper,ink,0.15));
                 h.hits.push((r,Hit::Job(item.target)));

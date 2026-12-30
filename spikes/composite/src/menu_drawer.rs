@@ -39,19 +39,53 @@ impl Config {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Signal {pub running:usize,pub attention:usize,pub finished:usize,pub downloads:usize}
+pub struct Signal {pub running:usize,pub attention:usize,pub finished:usize,pub downloads:usize,pub messages:usize}
 impl Signal {
-    pub fn collect(work:&[Item],downloads:&[crate::downloads::Download])->Self{Self{running:work.iter().filter(|i|i.status==Status::Running).count(),attention:work.iter().filter(|i|i.status.attention()&&(i.unread||matches!(i.status,Status::NeedsInput|Status::Attention))).count(),finished:work.iter().filter(|i|i.status==Status::Finished&&i.unread).count(),downloads:downloads.iter().filter(|d|d.active()).count()}}
-    pub fn count(self)->usize{self.running+self.attention+self.downloads}
+    pub fn collect(work: &[Item], downloads: &[crate::downloads::Download]) -> Self {
+        let mut signal = Self { downloads: downloads.iter().filter(|d| d.active()).count(), ..Self::default() };
+        // Hatch also shows synthetic agent targets. Count them once, via include_pings.
+        for item in work.iter().filter(|i| i.target.window != 0) {
+            match item.status {
+                Status::Running => signal.running += 1,
+                Status::NeedsInput | Status::Attention => signal.attention += 1,
+                Status::Failed if item.unread => signal.attention += 1,
+                Status::Finished if item.unread => signal.finished += 1,
+                _ => {}
+            }
+        }
+        signal
+    }
+    pub fn include_pings(mut self, pings: &[crate::agent_pings::Ping]) -> Self {
+        use crate::agent_pings::State::*;
+        for ping in pings {
+            match ping.state {
+                Message => self.messages += 1,
+                Waiting => self.attention += 1,
+                Allowed | Running => self.running += 1,
+                Exited if ping.code != Some(0) => self.attention += 1,
+                Exited => self.finished += 1,
+                Denied | Expired => {}
+            }
+        }
+        self
+    }
+    pub fn count(self)->usize{self.running+self.attention+self.downloads+self.messages}
     pub fn text(self)->String{
         let mut parts=Vec::new();
-        if self.attention>0{parts.push(format!("{} need attention",self.attention));}
+        if self.attention>0{parts.push(format!("{} need{} attention",self.attention,if self.attention==1{"s"}else{""}));}
+        if self.messages>0{parts.push(format!("{} message{}",self.messages,if self.messages==1{""}else{"s"}));}
         if self.running>0{parts.push(format!("{} running",self.running));}
         if self.downloads>0{parts.push(format!("{} active download{}",self.downloads,if self.downloads==1{""}else{"s"}));}
         if self.finished>0{parts.push(format!("{} finished",self.finished));}
         if parts.is_empty(){"All quiet".into()}else{parts.join(" · ")}
     }
-    pub fn short(self)->String{if self.attention>0{format!("{} need you",self.attention)}else if self.count()>0{format!("{} active",self.count())}else{"Quiet".into()}}
+    pub fn short(self)->String{
+        if self.attention>0{format!("{} need{} you",self.attention,if self.attention==1{"s"}else{""})}
+        else if self.messages>0{format!("{} ping{}",self.messages,if self.messages==1{""}else{"s"})}
+        else if self.count()>0{format!("{} active",self.count())}
+        else if self.finished>0{format!("{} finished",self.finished)}
+        else{"Quiet".into()}
+    }
 }
 
 /// Physical desktop pixels, matching winit and tray-icon.
@@ -78,6 +112,16 @@ pub use ui::State;
         let work=[item(Status::Idle,true),item(Status::Failed,false),item(Status::Failed,true),item(Status::Running,false),item(Status::NeedsInput,false),item(Status::Finished,true)];
         let downloads=[crate::downloads::Download{live:true,paused:true,..Default::default()},crate::downloads::Download{done:true,..Default::default()}];
         let signal=Signal::collect(&work,&downloads);
-        assert_eq!(signal,Signal{running:1,attention:2,finished:1,downloads:1});assert_eq!(signal.count(),4);
+        assert_eq!(signal,Signal{running:1,attention:2,finished:1,downloads:1,messages:0});assert_eq!(signal.count(),4);
+    }
+    #[test] fn pings_distinguish_messages_requests_and_exits(){
+        use crate::agent_pings::{Ping, State::*};
+        let ping=|state,code| Ping{id:1,agent:"Private agent".into(),message:"Private message".into(),state,code};
+        let signal=Signal::default().include_pings(&[ping(Message,None)]);
+        assert_eq!(signal.text(),"1 message");assert_eq!(signal.short(),"1 ping");
+        let signal=signal.include_pings(&[ping(Waiting,None),ping(Running,None),ping(Exited,Some(0)),ping(Exited,Some(2)),ping(Denied,None),ping(Expired,None)]);
+        assert_eq!(signal,Signal{running:1,attention:2,finished:1,downloads:0,messages:1});
+        assert_eq!(signal.count(),4);assert!(!signal.text().contains("Private"));
+        assert_eq!(Signal::default().include_pings(&[ping(Exited,Some(0))]).short(),"1 finished");
     }
 }

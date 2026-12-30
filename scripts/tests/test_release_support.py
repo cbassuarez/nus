@@ -34,5 +34,14 @@ class SupportTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'Register'):
             support.evaluate(policy, 'v0.1.0')
         self.assertEqual(support.evaluate(policy, 'v0.1.0-preview.1')['kind'], 'preview')
+        self.assertEqual(support.evaluate(policy, 'v0.1.0-rc.1')['kind'], 'preview')
+
+    def test_first_stable_becomes_latest_at_promotion(self):
+        policy = self.policy()
+        policy['feature_lines'] = [{'line': '0.0', 'promoted_at': '2026-01-01T00:00:00Z'}]
+        with self.assertRaisesRegex(ValueError, 'future'):
+            support.evaluate(policy, 'v0.0.3', datetime(2025, 12, 31, tzinfo=timezone.utc))
+        result = support.evaluate(policy, 'v0.0.3', datetime(2026, 1, 1, tzinfo=timezone.utc))
+        self.assertEqual(result, {'kind': 'current', 'latest': True, 'support_until': None})
 
 if __name__ == '__main__': unittest.main()

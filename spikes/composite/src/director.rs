@@ -231,6 +231,9 @@ impl App {
             // Undoing a split closes the pane it opened; redoing opens one again.
             let resplit = match op {
                 Op::Kill { tab, right: true } if back => {
+                    // The split may already have closed itself. Undoing that
+                    // split must never close the surviving tab.
+                    if self.tab_at(tab).is_none_or(|i|self.tabs[i].right.is_none()) {continue;}
                     let shell = self.tab_at(tab).and_then(|i| self.tabs[i].right.as_ref()).is_some_and(|p| matches!(p, Pane::Term(_)));
                     Some(if shell { Op::SplitShell { tab } } else { Op::Split { tab } })
                 }
@@ -324,6 +327,22 @@ impl App {
                     self.activate(i);
                     self.close_tabs(false);
                     return Some(None);
+                }
+                // Dropping a WebPane force-closes Chromium. Start a normal
+                // close instead and keep its sibling alive. A deferred close
+                // is resolved by take_away_gone_pages, never the tab batch.
+                let closing = if right { self.tabs[i].right.as_ref()? } else { &self.tabs[i].left };
+                if let Pane::Web(w) = closing {
+                    let (gone, pending) = {
+                        let s = w.tab.shared.borrow();
+                        (s.gone, s.closing || s.dialog.is_some())
+                    };
+                    if !gone && (pending || !w.tab.ask_to_close()) {
+                        self.tabs[i].focus_right = right;
+                        self.activate_without_pip(i);
+                        self.dirty = true;
+                        return Some(None);
+                    }
                 }
                 let t = &mut self.tabs[i];
                 if right {

@@ -38,7 +38,7 @@ impl App {
             Some("the quick terminal's tab stays with it")
         } else if t.peek.is_some() {
             Some("a peek belongs to its page")
-        } else if self.pip.as_ref().is_some_and(|p| p.tab == i) {
+        } else if self.pip.as_ref().is_some_and(|p| p.source.locate(self).is_some_and(|(tab,_)|tab==i)) {
             Some("it is in the floating player · bring it back first")
         } else if real < 2 {
             Some("it is this window's only tab")

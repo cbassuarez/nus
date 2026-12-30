@@ -13,11 +13,11 @@ use std::time::Instant;
 use nus_render::text::icons;
 use nus_render::theme::metric as m;
 use nus_render::{Rect, Scene, Style, Target, Theme};
-use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta};
+use winit::event::{ElementState, MouseButton, MouseScrollDelta};
 use winit::keyboard::{Key as WKey, KeyCode, NamedKey, PhysicalKey};
 use winit::window::Window;
 
-use crate::app::{Caps, App, WebPane};
+use crate::app::{Caps, App, KeyIn, Pane, WebPane};
 
 // ── Single instance ──────────────────────────────────────────────────────
 // The first instance listens on a loopback port written to
@@ -194,18 +194,130 @@ pub struct Little {
     /// Header hit rects: keep, close.
     pub keep: Rect,
     pub close: Rect,
-    /// Double and triple clicks on its page.
-    pub clicks: std::cell::Cell<crate::clicks::Counter>,
+    pub menu: crate::page_menu::LittleMenu,
+    clicks: crate::clicks::Counter,
+    /// Only buttons whose press reached Chromium can drag or release there.
+    buttons: u32,
+    /// Repeats and releases belong to the target that got the press.
+    page_keys: std::collections::HashSet<PhysicalKey>,
+    hovering: bool,
+    /// The two actions shown in the request bar.
+    prompt: Option<(Rect, Rect)>,
+    /// The particular beforeunload question visible to the user and when it appeared.
+    leave_shown: Option<(String, Instant)>,
 }
 
 pub const LITTLE_W: f64 = 560.0;
 pub const LITTLE_H: f64 = 720.0;
 
+fn page_point(page: Rect, scale: f32, (x, y): (f32, f32)) -> (i32, i32) {
+    (((x - page.x) / scale).floor() as i32, ((y - page.y) / scale).floor() as i32)
+}
+
+/// Pair releases with page presses. In particular, dragging the header
+/// and letting go over a link must not send that link a mouse-up.
+fn page_button(buttons: &mut u32, button: MouseButton, pressed: bool) -> Option<cef::MouseButtonType> {
+    use cef::sys::cef_event_flags_t as Flags;
+    let (button, flag) = match button {
+        MouseButton::Left => (cef::MouseButtonType::LEFT, Flags::CEF_EVENTFLAG_LEFT_MOUSE_BUTTON),
+        MouseButton::Right => (cef::MouseButtonType::RIGHT, Flags::CEF_EVENTFLAG_RIGHT_MOUSE_BUTTON),
+        MouseButton::Middle => (cef::MouseButtonType::MIDDLE, Flags::CEF_EVENTFLAG_MIDDLE_MOUSE_BUTTON),
+        _ => return None,
+    };
+    let bit = flag.0 as u32;
+    if pressed {
+        *buttons |= bit;
+    } else if *buttons & bit != 0 {
+        *buttons &= !bit;
+    } else {
+        return None;
+    }
+    Some(button)
+}
+
+impl Little {
+    fn native(&self) -> bool {
+        let s = self.pane.tab.shared.borrow();
+        s.native.is_some() || s.native_ask.is_some()
+    }
+
+    fn leave_page(&mut self) {
+        if std::mem::take(&mut self.hovering) {
+            self.pane.tab.mouse_move(-1, -1, crate::app::cef_mods(self.mods), true);
+        }
+    }
+
+    fn reset_input(&mut self) {
+        self.menu.close();
+        self.buttons = 0;
+        self.page_keys.clear();
+        self.clicks = Default::default();
+        self.mods = Default::default();
+        self.pane.wheel_carry = (0.0, 0.0);
+        self.leave_page();
+    }
+
+    fn on_permission_band(&self, pos: (f32, f32)) -> bool {
+        !self.pane.perm_hits.is_empty() && self.pane.page.contains(pos.0, pos.1)
+            && pos.1 < self.pane.page.y + (m::PANE_HEADER * self.window.scale_factor() as f32).round()
+    }
+
+    pub(crate) fn document_blocked(&self) -> bool {
+        self.menu.is_open() || self.request().is_some()
+    }
+
+    fn request(&self) -> Option<&'static str> {
+        let s = self.pane.tab.shared.borrow();
+        if s.dialog.is_some() { Some("THE PAGE ASKS FOR A REPLY") }
+        else if s.external.is_some() { Some("OPEN ANOTHER APP?") }
+        else if s.print_asked { Some("PRINT THIS PAGE?") }
+        else if s.transcript().is_some() { Some("PAGE NEEDS ATTENTION") }
+        else if self.prompt.is_some() && s.permission.is_some() { Some("PERMISSION REQUEST") }
+        else { None }
+    }
+
+    /// Only Chromium's leave/reload question has a Stay action. A site's
+    /// confirm or sign-in still needs the full window to accept it.
+    fn leave_action(&self) -> Option<(&'static str, String)> {
+        let s = self.pane.tab.shared.borrow();
+        s.dialog.as_ref()?;
+        let page = s.overlay.as_ref()?;
+        if !page.acts.iter().any(|a| a.verb == "stay") { return None; }
+        let action = if page.acts.iter().any(|a| a.verb == "reload") { "RELOAD" } else { "LEAVE" };
+        Some((action, page.token.clone()))
+    }
+
+    fn confirm_leave(&mut self) {
+        // Match the main window's hold and reject a stale button press.
+        let Some((_, token)) = self.leave_action() else { return };
+        let Some((shown, at)) = &self.leave_shown else { return };
+        if token != *shown || crate::clock::since(*at) < crate::page_dialog::HOLD { return; }
+        self.leave_shown = None;
+        self.prompt = None;
+        self.pane.tab.answer_dialog(true, &[]);
+    }
+
+    fn dismiss_request(&mut self) -> bool {
+        self.leave_shown = None;
+        self.prompt = None;
+        let mut s = self.pane.tab.shared.borrow_mut();
+        if s.dialog.is_some() {
+            drop(s);
+            self.pane.tab.answer_dialog(false, &[]);
+        } else if s.external.take().is_none() && !std::mem::take(&mut s.print_asked) {
+            if s.permission.is_none() || s.transcript().is_some() { return false; }
+            drop(s);
+            self.pane.tab.answer_permission(false);
+        }
+        true
+    }
+}
+
 impl App {
     /// A URL handed in from outside: open it little, or raise the window.
     pub fn open_little(&mut self, url: &str) {
         if url == "raise" {
-            self.window.focus_window();
+            crate::background_check::focus(&self.window);
             return;
         }
         // A requested URL is more important than a decorative introduction.
@@ -215,18 +327,26 @@ impl App {
             // or the bare form an older launch wrote.
             let path = url::Url::parse(url).ok().and_then(|u| u.to_file_path().ok()).unwrap_or_else(|| std::path::PathBuf::from(p));
             self.open_from_system(&path);
-            self.window.focus_window();
+            crate::background_check::focus(&self.window);
             return;
         }
         if self.behavior.outside == crate::settings::Outside::NewTab {
             self.open_url_by_other(url);
-            self.window.focus_window();
+            crate::background_check::focus(&self.window);
             return;
         }
         // Reuse the little window if it is up; else ask the host for one.
         if let Some(l) = self.little.as_mut() {
+            if l.request().is_some() {
+                // Do not navigate away from a question the user has yet to answer.
+                return self.open_url_by_other(url);
+            }
+            l.reset_input();
+            l.prompt = None;
             l.pane.tab.load(url);
-            l.window.focus_window();
+            l.pane.tab.focus(!l.native());
+            crate::background_check::restore(&l.window);
+            crate::background_check::focus(&l.window);
             return;
         }
         if self.little_request.is_some() {
@@ -254,8 +374,8 @@ impl App {
     pub fn attach_little(&mut self, window: Arc<Window>, url: &str) {
         let Ok(target) = self.gpu.target(window.clone()) else { return };
         let Some(pane) = self.new_web_pane(url) else { return };
-        let scale = window.scale_factor() as f32;
-        pane.tab.set_scale(scale);
+        window.set_ime_allowed(true);
+        self.little_pos = (-1.0, -1.0);
         let mut l = Little {
             window,
             target,
@@ -267,10 +387,17 @@ impl App {
             keep: Rect::new(0.0, 0.0, 0.0, 0.0),
             close: Rect::new(0.0, 0.0, 0.0, 0.0),
             clicks: Default::default(),
+            menu: Default::default(),
+            buttons: 0,
+            page_keys: Default::default(),
+            hovering: false,
+            prompt: None,
+            leave_shown: None,
         };
-        l.window.set_visible(true);
-        l.window.focus_window();
+        crate::background_check::show(&l.window);
+        crate::background_check::focus(&l.window);
         self.little_layout(&mut l);
+        l.pane.tab.focus(!l.native());
         self.little = Some(l);
     }
 
@@ -279,7 +406,7 @@ impl App {
         let (w, h) = (l.target.size.0 as f32, l.target.size.1 as f32);
         let band = (4.0 * scale).round();
         let head = (34.0 * scale).round();
-        l.pane.rect = Rect::new(0.0, band + head, w, h - band - head);
+        l.pane.rect = Rect::new(0.0, band + head, w, (h - band - head).max(1.0));
         l.pane.page = l.pane.rect;
         {
             let mut s = l.pane.tab.shared.borrow_mut();
@@ -289,10 +416,45 @@ impl App {
             }
         }
         l.pane.tab.set_scale(scale);
-        l.pane.tab.resized((w / scale).floor(), ((h - band - head) / scale).floor());
+        l.pane.tab.resized((w / scale).floor().max(1.0), (l.pane.page.h / scale).floor().max(1.0));
         let isz = (16.0 * scale).round();
         l.close = Rect::new(w - 14.0 * scale - isz, band, isz + 14.0 * scale, head);
         l.keep = Rect::new(l.close.x - 14.0 * scale - isz - 8.0 * scale, band, isz + 22.0 * scale, head);
+    }
+
+    /// A popup is already a live Chromium document. Preserve its opener
+    /// (sign-ins depend on this) and give it a tab in the main window.
+    fn little_links(&mut self, l: &Little) {
+        let mut s = l.pane.tab.shared.borrow_mut();
+        if s.opened.is_empty() && s.popup.is_none() && s.link_open.is_empty() && s.opens.is_empty() { return; }
+        let (ready, pending): (Vec<_>, Vec<_>) =
+            std::mem::take(&mut s.opened).into_iter().partition(|c| c.borrow().adopted.is_some());
+        s.opened = pending;
+        let links = std::mem::take(&mut s.link_open);
+        let popup = s.popup.take();
+        let opens = std::mem::take(&mut s.opens);
+        drop(s);
+        for (url, window) in links {
+            if window {
+                self.new_window_urls.push(url);
+                self.new_window_request = true;
+            } else {
+                self.open_url_behind_in(&url, &l.pane.container);
+            }
+        }
+        for child in ready {
+            let viewer = child.borrow().viewer.clone();
+            if let Ok(mut config) = viewer.write() { *config = self.viewer_config(); }
+            if let Some(tab) = crate::browser::BrowserTab::adopt(child) {
+                let pane = self.pane_for(tab, &l.pane.container);
+                self.show_little_tab(pane);
+            }
+        }
+        for url in popup.into_iter().chain(opens.into_iter().map(|(url, _)| url)) {
+            if let Some(pane) = self.new_web_pane_in(&url, &l.pane.container) {
+                self.show_little_tab(pane);
+            }
+        }
     }
 
     /// Draw the little window: band, header (title · keep · close), page.
@@ -303,6 +465,14 @@ impl App {
             return;
         }
         l.last_frame = crate::clock::now();
+        self.little_links(&l);
+        let gone = { let s = l.pane.tab.shared.borrow(); s.gone || s.download_only };
+        if gone { return; }
+        // WebKit creates a real subview. It must be attached to this
+        // window, not whichever main window happened to pump last.
+        crate::webkit::set_host(&l.window);
+        l.pane.tab.tend_native();
+        crate::webkit::set_host(&self.window);
         l.pane.tab.begin_frame();
         let scale = l.window.scale_factor() as f32;
         let (w, h) = (l.target.size.0 as f32, l.target.size.1 as f32);
@@ -316,35 +486,89 @@ impl App {
         if let (Some(kind), true) = (self.surface.texture_kind.shader_kind(), self.surface.texture > 0.0) {
             l.scene.push(nus_render::Instance::texture_kind(Rect::new(0.0, 0.0, w, band), kind, [1.0, 1.0, 1.0, self.surface.texture], self.surface.texture_scale * scale, 0.0));
         }
-        let (title, url, bind) = {
+        l.prompt = None;
+        let mut request = l.request();
+        let (title, url, bind, painted) = {
             let s = l.pane.tab.shared.borrow();
-            (s.title.clone(), s.url.clone(), s.bind.clone())
+            if let Some(n) = &s.native {
+                n.place(l.pane.page, l.pane.page);
+                n.show(request.is_none());
+            }
+            (s.title.clone(), s.url.clone(), s.bind.clone(), s.paint_size)
         };
         let label = Style { font: self.f.ui, px: (m::LABEL_PX * scale).round(), color: ink, tracking: m::LABEL_PX * scale * m::LABEL_TRACKING };
-        let dim = Style { color: t.dim, ..label };
         let base = band + head / 2.0 + (m::LABEL_PX * scale) / 2.0 - 2.0 * scale;
         let isz = (16.0 * scale).round();
         let mut x = 14.0 * scale;
         self.fonts.draw_icon(&mut l.scene, icons::GLOBE, isz, x, base - isz + 2.0 * scale, ink);
         x += isz + 8.0 * scale;
-        let shown = if title.is_empty() { url.clone() } else { title.clone() };
+        let shown = if title.is_empty() { url } else { title };
         let maxw = l.keep.x - 14.0 * scale - x;
-        let mut s: String = shown.caps();
-        while !s.is_empty() && self.fonts.measure(label, &format!("{s}…")) > maxw {
-            s.pop();
-        }
-        let text = if s.len() < shown.len() { format!("{s}…") } else { s };
+        let text = self.fit(label, shown.caps(), maxw.max(0.0));
         self.fonts.draw(&mut l.scene, label, x, base, &text);
         // Keep: arrow-square-in. Close: x.
         self.fonts.draw_icon(&mut l.scene, icons::OPEN_EXTERNAL, isz, l.keep.x + 8.0 * scale, base - isz + 2.0 * scale, ink);
         self.fonts.draw_icon(&mut l.scene, icons::CLOSE, isz, l.close.x + 7.0 * scale, base - isz + 2.0 * scale, ink);
         l.scene.hline(0.0, band + head - scale, w, scale, ink);
-        let _ = dim;
         // Page.
         l.scene.rect(l.pane.page, t.page);
         if let Some(b) = bind {
-            l.scene.texture(l.pane.page, b, Some(l.pane.page));
+            l.scene.texture(l.pane.painted_rect(painted), b, Some(l.pane.page));
             l.scene.layer(None);
+        }
+        if request.is_none() && !l.native() {
+            let saved = std::mem::replace(&mut self.scale, scale);
+            self.draw_page_popups(&mut l.scene, &mut l.pane);
+            self.scale = saved;
+            // A long origin must not put Deny outside the window or leave
+            // a partial, clickable permission prompt behind the banner.
+            if l.pane.perm_hits.iter().any(|(chip, _)| chip.right() > l.pane.page.right()) {
+                l.pane.perm_hits.clear();
+                request = Some("PERMISSION REQUEST");
+            }
+        }
+        let leave = l.leave_action();
+        if leave.is_none() { l.leave_shown = None; }
+        if let Some(text) = request {
+            l.menu.close();
+            l.buttons = 0;
+            let page = l.pane.page;
+            let bar = Rect::new(page.x, page.y, page.w, head);
+            l.scene.rect(bar, ink);
+            let style = Style { color: t.paper, ..label };
+            let by = bar.y + base - band;
+            let (text, primary, dismiss) = if let Some((action, token)) = leave {
+                if l.leave_shown.as_ref().is_none_or(|(shown, _)| *shown != token) {
+                    l.leave_shown = Some((token, crate::clock::now()));
+                }
+                ("UNSAVED CHANGES MAY BE LOST", action, "STAY")
+            } else {
+                let s = l.pane.tab.shared.borrow();
+                let dismiss = if s.dialog.is_none() && s.external.is_none() && !s.print_asked && s.permission.is_none() { "CLOSE" } else { "DISMISS" };
+                (text, "OPEN IN NUS", dismiss)
+            };
+            let mut right = bar.right() - 8.0 * scale;
+            let mut button = |word: &str| {
+                let width = self.fonts.measure(style, word) + 18.0 * scale;
+                let hit = Rect::new(right - width, bar.y + 4.0 * scale, width, head - 8.0 * scale);
+                l.scene.outline(hit, scale, t.paper);
+                self.fonts.draw(&mut l.scene, style, hit.x + 9.0 * scale, by, word);
+                right = hit.x - 8.0 * scale;
+                hit
+            };
+            let cancel = button(dismiss);
+            let accept = button(primary);
+            if let Some((_, at)) = &l.leave_shown {
+                let ready = crate::clock::since(*at).as_secs_f32() / crate::page_dialog::HOLD.as_secs_f32();
+                if ready < 1.0 { l.scene.hline(accept.x, accept.bottom() - 3.0 * scale, accept.w * ready, scale, t.paper); }
+            }
+            l.prompt = Some((accept, cancel));
+            let shown = self.fit(style, text, (right - 12.0 * scale).max(0.0));
+            self.fonts.draw(&mut l.scene, style, 12.0 * scale, by, &shown);
+        } else if l.pane.perm_hits.is_empty() {
+            self.draw_little_menu(&mut l);
+        } else {
+            l.menu.close();
         }
         if l.focused {
             let th = (m::FLOATING * scale).round();
@@ -359,23 +583,47 @@ impl App {
 
     /// Keep: the page becomes a tab in the main window.
     pub fn keep_little(&mut self) {
-        let Some(l) = self.little.take() else { return };
-        let url = l.pane.tab.shared.borrow().url.clone();
-        drop(l);
-        if !url.is_empty() {
-            self.open_url(&url, true);
+        let Some(mut l) = self.little.take() else { return };
+        if l.leave_action().is_some() { l.dismiss_request(); }
+        l.reset_input();
+        let moved = l.pane.tab.shared.borrow_mut().native.as_mut().is_none_or(|n| n.rehome(&self.window));
+        if !moved {
+            self.little = Some(l);
+            return;
         }
-        self.window.focus_window();
+        self.show_little_tab(l.pane);
+    }
+
+    fn show_little_tab(&mut self, pane: WebPane) {
+        if let Ok(p) = self.window.outer_position() {
+            pane.tab.shared.borrow_mut().window_pos = (p.x, p.y);
+        }
+        let tab = self.make_tab(Pane::Web(pane), None);
+        let at = self.add_tab(tab);
+        self.activate(at);
+        self.hatch_state.main_hidden = false;
+        crate::background_check::show(&self.window);
+        crate::background_check::restore(&self.window);
+        crate::background_check::focus(&self.window);
+        self.dirty = true;
     }
 
     pub fn close_little(&mut self) {
-        self.little = None;
+        let Some(l) = self.little.as_mut() else { return };
+        if l.leave_action().is_some() { return; }
+        l.reset_input();
+        if l.pane.tab.shared.borrow().dialog.is_some() { l.dismiss_request(); }
+        // Keep the live browser for an asynchronous leave question. On
+        // approval little_frame sees gone, and on Stay the next close can retry.
+        let gone = l.pane.tab.shared.borrow().gone;
+        if gone || l.native() || l.pane.tab.ask_to_close() { self.little = None; }
     }
 
     // Events from the little window.
 
     pub fn little_resized(&mut self, w: u32, h: u32) {
         let Some(mut l) = self.little.take() else { return };
+        l.menu.close();
         l.target.resize(&self.gpu.device, w, h);
         self.little_layout(&mut l);
         self.little = Some(l);
@@ -390,7 +638,8 @@ impl App {
     pub fn little_focus(&mut self, f: bool) {
         if let Some(l) = self.little.as_mut() {
             l.focused = f;
-            l.pane.tab.focus(f);
+            if !f { l.reset_input(); }
+            l.pane.tab.focus(f && !l.native());
         }
     }
 
@@ -400,27 +649,84 @@ impl App {
         }
     }
 
-    pub fn little_key(&mut self, ev: &KeyEvent) {
+    pub fn little_ime(&mut self, text: &str) {
+        use cef::ImplBrowserHost;
         let Some(l) = self.little.as_ref() else { return };
+        if text.is_empty() || !l.focused || l.menu.is_open() || l.native() || l.request().is_some() { return; }
+        if let Some(host) = l.pane.tab.host() {
+            // CEF requires a range pointer even for the current selection.
+            // A null pointer drops the commit in the C API wrapper.
+            let selection = cef::Range { from: u32::MAX, to: u32::MAX };
+            host.ime_commit_text(Some(&text.into()), Some(&selection), 0);
+        }
+    }
+
+    pub fn little_key(&mut self, ev: &KeyIn) {
+        use crate::application_menu::Command;
+        let Some(l) = self.little.as_mut() else { return };
         let pressed = ev.state == ElementState::Pressed;
-        let (ctrl, shift, sup) = (l.mods.control_key(), l.mods.shift_key(), l.mods.super_key());
-        let app = if cfg!(target_os = "macos") { sup } else { ctrl && shift };
+        // Esc/Enter can dismiss a prompt on keydown. Its keyup must not
+        // also clear a draft or submit the page that has just reappeared.
+        let page_key = if pressed {
+            !ev.repeat || l.page_keys.contains(&ev.physical_key)
+        } else {
+            l.page_keys.remove(&ev.physical_key)
+        };
+        if l.menu.key(ev, l.mods) { return; }
+        let command = crate::field::command(l.mods) && !l.mods.alt_key();
+        let shift = l.mods.shift_key();
         if pressed {
-            if ev.logical_key == WKey::Named(NamedKey::Escape) {
+            if ev.logical_key == WKey::Named(NamedKey::Escape) && !l.pane.tab.shared.borrow().select.shown {
+                if ev.repeat || l.request().is_some() && l.dismiss_request() { return; }
+                if l.pane.tab.shared.borrow().permission.is_some() {
+                    l.pane.tab.answer_permission(false);
+                    return;
+                }
                 return self.close_little();
             }
-            if app && ev.physical_key == PhysicalKey::Code(KeyCode::KeyO) {
+            if command && (cfg!(target_os = "macos") || shift) && ev.physical_key == PhysicalKey::Code(KeyCode::KeyO) {
                 return self.keep_little();
             }
+            if command && ev.physical_key == PhysicalKey::Code(KeyCode::KeyW) {
+                return self.close_little();
+            }
+            if ev.logical_key == WKey::Named(NamedKey::Enter) && l.leave_action().is_some() {
+                if !ev.repeat {
+                    if command { l.confirm_leave(); } else { l.dismiss_request(); }
+                }
+                return;
+            }
+            if l.request().is_some() { return; }
+            let f5 = ev.logical_key == WKey::Named(NamedKey::F5);
+            if f5 || command && ev.physical_key == PhysicalKey::Code(KeyCode::KeyR) {
+                return self.little_command(if shift || f5 && command { Command::HardReload } else { Command::Reload });
+            }
+            if let Some(step) = crate::zoom::shortcut(ev, l.mods) {
+                return self.little_command(match step { 1 => Command::ZoomIn, -1 => Command::ZoomOut, _ => Command::ZoomReset });
+            }
+            if l.mods.alt_key() && !l.mods.control_key() && !l.mods.super_key() {
+                match ev.physical_key {
+                    PhysicalKey::Code(KeyCode::ArrowLeft) => return l.pane.tab.back(),
+                    PhysicalKey::Code(KeyCode::ArrowRight) => return l.pane.tab.forward(),
+                    _ => {}
+                }
+            }
         }
-        crate::app::forward_key(&l.pane.tab, &ev.into(), l.mods);
+        if page_key && !l.native() && l.request().is_none() {
+            if pressed { l.page_keys.insert(ev.physical_key); }
+            crate::app::forward_key(&l.pane.tab, ev, l.mods);
+        }
     }
 
     pub fn little_mouse(&mut self, button: MouseButton, state: ElementState, pos: (f32, f32)) {
-        let Some(l) = self.little.as_ref() else { return };
+        let Some(l) = self.little.as_mut() else { return };
         let pressed = state == ElementState::Pressed;
         let (x, y) = pos;
-        if pressed && button == MouseButton::Left && y < l.pane.rect.y {
+        if l.menu.mouse(button, state, pos) {
+            if !pressed { let _ = page_button(&mut l.buttons, button, false); }
+            return;
+        }
+        if pressed && button == MouseButton::Left && y >= 0.0 && y < l.pane.rect.y {
             if l.keep.contains(x, y) {
                 return self.keep_little();
             }
@@ -430,38 +736,89 @@ impl App {
             let _ = l.window.drag_window();
             return;
         }
-        if l.pane.page.contains(x, y) || !pressed {
-            let scale = l.window.scale_factor() as f32;
-            let (lx, ly) = ((x - l.pane.page.x) / scale, (y - l.pane.page.y) / scale);
-            let b = match button {
-                MouseButton::Left => cef::MouseButtonType::LEFT,
-                MouseButton::Right => cef::MouseButtonType::RIGHT,
-                MouseButton::Middle => cef::MouseButtonType::MIDDLE,
-                _ => return,
-            };
-            let mut counter = l.clicks.get();
-            let n = counter.count(crate::clicks::id(button), pressed, x, y, 4.0 * scale, crate::window_resize::double_click_interval());
-            l.clicks.set(counter);
-            l.pane.tab.mouse_click(lx as i32, ly as i32, crate::app::cef_mods(l.mods), b, !pressed, n);
+        if let Some((accept, cancel)) = l.prompt {
+            if pressed && button == MouseButton::Left {
+                if accept.contains(x, y) {
+                    if l.leave_shown.is_some() { return l.confirm_leave(); }
+                    return self.keep_little();
+                }
+                if cancel.contains(x, y) && !l.dismiss_request() { return self.close_little(); }
+            }
+            return;
         }
+        if l.native() || l.request().is_some() { return; }
+        let scale = l.window.scale_factor() as f32;
+        if pressed {
+            if !l.pane.page.contains(x, y) { return; }
+            if l.on_permission_band(pos) {
+                if button == MouseButton::Left { l.pane.permission_click(x, y); }
+                return;
+            }
+            if button == MouseButton::Back { return l.pane.tab.back(); }
+            if button == MouseButton::Forward { return l.pane.tab.forward(); }
+        }
+        let Some(b) = page_button(&mut l.buttons, button, pressed) else { return };
+        if pressed { l.pane.tab.focus(true); }
+        let (lx, ly) = page_point(l.pane.page, scale, pos);
+        let n = l.clicks.count(crate::clicks::id(button), pressed, x, y, 4.0 * scale, crate::window_resize::double_click_interval());
+        l.pane.tab.mouse_click(lx, ly, crate::app::cef_mods(l.mods) | l.buttons, b, !pressed, n);
+        if l.buttons == 0 && !l.pane.page.contains(x, y) { l.leave_page(); }
     }
 
     pub fn little_cursor(&mut self, pos: (f32, f32)) {
-        let Some(l) = self.little.as_ref() else { return };
-        let scale = l.window.scale_factor() as f32;
-        let (lx, ly) = ((pos.0 - l.pane.page.x) / scale, (pos.1 - l.pane.page.y) / scale);
-        l.pane.tab.mouse_move(lx as i32, ly as i32, crate::app::cef_mods(l.mods), false);
+        let Some(l) = self.little.as_mut() else { return };
+        if l.menu.motion(pos) || l.native() || l.request().is_some()
+            || l.buttons == 0 && (l.on_permission_band(pos) || !l.pane.page.contains(pos.0, pos.1)) {
+            return l.leave_page();
+        }
+        let (x, y) = page_point(l.pane.page, l.window.scale_factor() as f32, pos);
+        l.hovering = true;
+        l.pane.tab.mouse_move(x, y, crate::app::cef_mods(l.mods) | l.buttons, false);
+    }
+
+    pub fn little_cursor_left(&mut self) {
+        let Some(l) = self.little.as_mut() else { return };
+        self.little_pos = (-1.0, -1.0);
+        if l.buttons == 0 { l.leave_page(); }
     }
 
     pub fn little_wheel(&mut self, delta: MouseScrollDelta, pos: (f32, f32)) {
-        let Some(l) = self.little.as_ref() else { return };
-        let (dx, dy) = match delta {
-            MouseScrollDelta::LineDelta(x, y) => ((x * 40.0) as i32, (y * 40.0) as i32),
-            MouseScrollDelta::PixelDelta(p) => (p.x as i32, p.y as i32),
-        };
+        let Some(l) = self.little.as_mut() else { return };
         let scale = l.window.scale_factor() as f32;
-        let (lx, ly) = ((pos.0 - l.pane.page.x) / scale, (pos.1 - l.pane.page.y) / scale);
-        l.pane.tab.wheel(lx as i32, ly as i32, crate::app::cef_mods(l.mods), dx, dy);
+        if l.menu.wheel(delta, pos, scale) || l.native() || l.request().is_some()
+            || l.on_permission_band(pos) || !l.pane.page.contains(pos.0, pos.1) { return; }
+        let (dx, dy) = crate::scrolling::page_wheel_units(delta, &mut l.pane.wheel_carry, scale, self.behavior.wheel_px);
+        let (x, y) = page_point(l.pane.page, scale, pos);
+        l.pane.tab.wheel(x, y, crate::app::cef_mods(l.mods) | l.buttons, dx, dy);
+    }
+}
+
+#[cfg(test)]
+mod little_tests {
+    use super::*;
+
+    #[test]
+    fn page_input_uses_its_own_origin_and_display_scale() {
+        let page = Rect::new(0.0, 76.0, 1120.0, 1364.0);
+        assert_eq!(page_point(page, 2.0, (240.0, 120.0)), (120, 22));
+        assert_eq!(page_point(page, 2.0, (12.0, 75.5)), (6, -1));
+        assert_eq!(page_point(page, 2.0, (1119.0, 1439.0)), (559, 681));
+    }
+
+    #[test]
+    fn only_page_presses_drag_and_their_releases_are_paired() {
+        use MouseButton::*;
+        let mut buttons = 0;
+        assert!(page_button(&mut buttons, Left, false).is_none());
+        assert!(page_button(&mut buttons, Left, true).is_some());
+        assert_eq!(buttons, 16);
+        assert!(page_button(&mut buttons, Right, true).is_some());
+        assert_eq!(buttons, 16 | 64);
+        assert!(page_button(&mut buttons, Right, false).is_some());
+        assert_eq!(buttons, 16);
+        assert!(page_button(&mut buttons, Left, false).is_some());
+        assert_eq!(buttons, 0);
+        assert!(page_button(&mut buttons, Left, false).is_none());
     }
 }
 

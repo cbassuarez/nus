@@ -9,6 +9,15 @@ native timeout/crash/hang recovery before publication.
 ## Channels
 
 - Preview tags are `vX.Y.Z-preview.N`; GitHub marks them prereleases.
+- Release-candidate tags are `vX.Y.Z-rc.N`. A candidate ships on the preview
+  channel (the same update feed, profile, Windows folder, apt package,
+  `nus@preview` cask and `cbassuarez.nus.Preview` winget ID, and a GitHub
+  prerelease), so preview installs move onto it; it is held to stable's gates:
+  all three platforms, notarized Mac and signed Windows packages, and the
+  Windows installer. Versions order `X.Y.Z-preview.N` < `X.Y.Z-rc.N` < `X.Y.Z`
+  (Debian: `X.Y.Z~preview.N` < `X.Y.Z~rc.N` < `X.Y.Z`), so a later
+  `X.Y.Z-preview.N` never reaches an installed candidate: after a candidate,
+  previews continue at the next version.
 - Stable tags are `vX.Y.Z`; they become GitHub's latest release and require
   notarized Mac packages and signed Windows packages.
 - `X.Y.Z` must match both Cargo package versions. Increment the preview number
@@ -19,8 +28,9 @@ native timeout/crash/hang recovery before publication.
   that keeps credential access limited to publication runs.
 - A manual preview can select Linux, Windows or macOS independently. All selected
   jobs must pass; its notes explicitly list omitted platforms. This lets Linux
-  previews ship while Apple's account or signing is pending. Stable still requires
-  the complete three-platform matrix. Published previews remain immutable.
+  previews ship while Apple's account or signing is pending. Release candidates
+  and stable still require the complete three-platform matrix. Published
+  previews remain immutable.
 
 The publication job verifies every archive's size and SHA-256, creates a draft,
 uploads the selected packages, `SHA256SUMS.txt` and `release.json`, then publishes.

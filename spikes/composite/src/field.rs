@@ -200,9 +200,13 @@ impl Cursor {
     }
     /// Select the word around `at` (a double click).
     pub fn select_word(&mut self, line: &str, at: usize) {
+        self.select_word_by(line, at, Words::Spaces);
+    }
+    /// `select_word` by a given rule for what a word is.
+    pub fn select_word_by(&mut self, line: &str, at: usize, words: Words) {
         let chars: Vec<char> = line.chars().collect();
         let at = at.min(chars.len());
-        let word = |c: char| !c.is_whitespace();
+        let word = |c: char| words.inside(c);
         let mut a = at;
         while a > 0 && word(chars[a - 1]) {
             a -= 1;
@@ -221,22 +225,45 @@ pub fn byte_at(line: &str, i: usize) -> usize {
     line.char_indices().nth(i).map(|(b, _)| b).unwrap_or(line.len())
 }
 
-/// The next word boundary from `at`, left or right, as ⌥←/⌥→ go.
-fn word_step(line: &str, at: usize, right: bool) -> usize {
+/// What a word is, for ⌥/Ctrl with the arrows, Backspace and Delete, and
+/// for a double click.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Words {
+    /// Runs between spaces: the shell's words (`git commit -m`).
+    #[default]
+    Spaces,
+    /// Runs of letters and digits, as in any macOS or Windows text field.
+    /// An address has no spaces, so by Spaces one ⌥← went to its start and
+    /// one ⌥⌫ took all of it. By this rule they stop at `/ . ? & = - :`.
+    Url,
+}
+
+impl Words {
+    fn inside(self, c: char) -> bool {
+        match self {
+            Words::Spaces => !c.is_whitespace(),
+            Words::Url => c.is_alphanumeric(),
+        }
+    }
+}
+
+/// The next word boundary from `at`, left or right, as ⌥←/⌥→ go, by a
+/// given rule for what a word is.
+pub fn word_step_by(line: &str, at: usize, right: bool, words: Words) -> usize {
     let chars: Vec<char> = line.chars().collect();
     let mut i = at.min(chars.len());
     if right {
-        while i < chars.len() && chars[i].is_whitespace() {
+        while i < chars.len() && !words.inside(chars[i]) {
             i += 1;
         }
-        while i < chars.len() && !chars[i].is_whitespace() {
+        while i < chars.len() && words.inside(chars[i]) {
             i += 1;
         }
     } else {
-        while i > 0 && chars[i - 1].is_whitespace() {
+        while i > 0 && !words.inside(chars[i - 1]) {
             i -= 1;
         }
-        while i > 0 && !chars[i - 1].is_whitespace() {
+        while i > 0 && words.inside(chars[i - 1]) {
             i -= 1;
         }
     }
@@ -245,6 +272,13 @@ fn word_step(line: &str, at: usize, right: bool) -> usize {
 
 /// `edit` with a caret and a selection (see the module note).
 pub fn edit_at(line: &mut String, cur: &mut Cursor, ev: &KeyIn, mods: ModifiersState, room: usize) -> Took {
+    edit_at_with(line, cur, ev, mods, room, Words::Spaces)
+}
+
+/// `edit_at`, with `words` deciding where ⌥/Ctrl stops. By `Words::Url`,
+/// ⌥⌫ and ⌥⌦ take one word either side of the caret, and ⌘⌫ on macOS
+/// takes everything before it, as in any native field.
+pub fn edit_at_with(line: &mut String, cur: &mut Cursor, ev: &KeyIn, mods: ModifiersState, room: usize, words: Words) -> Took {
     if ev.state != ElementState::Pressed {
         return Took::No;
     }
@@ -257,10 +291,10 @@ pub fn edit_at(line: &mut String, cur: &mut Cursor, ev: &KeyIn, mods: ModifiersS
     let moved = match &ev.logical_key {
         Key::Named(NamedKey::ArrowLeft) | Key::Named(NamedKey::ArrowRight) => {
             let right = matches!(ev.logical_key, Key::Named(NamedKey::ArrowRight));
-            Some(if cmd {
+            Some(if cfg!(target_os = "macos") && cmd {
                 if right { n } else { 0 }
             } else if by_word(mods) {
-                word_step(line, at, right)
+                word_step_by(line, at, right, words)
             } else if let (Some((a, b)), false) = (range, shift) {
                 if right { b } else { a }
             } else if right {
@@ -308,6 +342,22 @@ pub fn edit_at(line: &mut String, cur: &mut Cursor, ev: &KeyIn, mods: ModifiersS
             edit_tail(line, cur, ev, mods, room);
         }
         return Took::Changed;
+    }
+    if words == Words::Url {
+        let erase = |line: &mut String, cur: &mut Cursor, a: usize, b: usize| {
+            if a >= b {
+                return Took::Same;
+            }
+            line.replace_range(byte_at(line, a)..byte_at(line, b), "");
+            cur.move_to(line, a, false);
+            Took::Changed
+        };
+        match ev.logical_key {
+            Key::Named(NamedKey::Backspace) if cfg!(target_os = "macos") && mods.super_key() && !shift => return erase(line, cur, 0, at),
+            Key::Named(NamedKey::Backspace) if by_word(mods) => return erase(line, cur, word_step_by(line, at, false, words), at),
+            Key::Named(NamedKey::Delete) if by_word(mods) => return erase(line, cur, at, word_step_by(line, at, true, words)),
+            _ => {}
+        }
     }
     if matches!(ev.logical_key, Key::Named(NamedKey::Delete)) {
         if at >= n {
@@ -416,6 +466,47 @@ mod tests {
         let mut w = "a  ".to_string();
         pop_word(&mut w);
         assert!(w.is_empty());
+    }
+
+    #[test]
+    fn an_address_moves_and_erases_by_its_parts() {
+        let word = if cfg!(target_os = "macos") { ALT } else { CTRL };
+        let mut l = "https://github.com/cbassuarez/nus".to_string();
+        let mut c = Cursor::default();
+        // ⌥← from the end: the last step, not the whole address.
+        edit_at_with(&mut l, &mut c, &named(NamedKey::ArrowLeft), word, 400, Words::Url);
+        assert_eq!(c.at(&l), "https://github.com/cbassuarez/".chars().count());
+        // ⌥⌫ at the end takes one step.
+        let mut c = Cursor::default();
+        assert_eq!(edit_at_with(&mut l, &mut c, &named(NamedKey::Backspace), word, 400, Words::Url), Took::Changed);
+        assert_eq!(l, "https://github.com/cbassuarez/");
+        assert_eq!(edit_at_with(&mut l, &mut c, &named(NamedKey::Backspace), word, 400, Words::Url), Took::Changed);
+        assert_eq!(l, "https://github.com/");
+        // ⌥⌦ from the host's start takes the label.
+        c.move_to(&l, "https://".chars().count(), false);
+        edit_at_with(&mut l, &mut c, &named(NamedKey::Delete), word, 400, Words::Url);
+        assert_eq!(l, "https://.com/");
+        // A double click picks a label, not the address.
+        let l = "https://docs.rs/winit/latest".to_string();
+        let mut c = Cursor::default();
+        c.select_word_by(&l, 10, Words::Url);
+        assert_eq!(c.range(&l), Some((8, 12)));
+        // The shell's words are unchanged.
+        let mut s = "git commit -m".to_string();
+        let mut c = Cursor::default();
+        edit_at(&mut s, &mut c, &named(NamedKey::Backspace), word, 40);
+        assert_eq!(s, "git commit ");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn command_backspace_clears_before_the_caret_in_an_address() {
+        let mut l = "example.com/a/b".to_string();
+        let mut c = Cursor::default();
+        c.move_to(&l, 11, false);
+        assert_eq!(edit_at_with(&mut l, &mut c, &named(NamedKey::Backspace), ModifiersState::SUPER, 400, Words::Url), Took::Changed);
+        assert_eq!(l, "/a/b");
+        assert_eq!(c.at(&l), 0);
     }
 
     #[test]

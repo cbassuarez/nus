@@ -1,0 +1,15 @@
+newshell
+wait 1400
+shell sleep 14
+wait 450
+tab {fixture}/little-draft.html
+wait 1800
+pane join 1
+wait 650
+assertlayout tabs=2 active=1 split=yes left=term right=web
+key cmd+w
+wait 1000
+assertlayout tabs=2 active=1 split=yes left=term right=web
+key esc
+wait 350
+assertlayout tabs=2 active=1 split=yes

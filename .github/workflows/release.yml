@@ -5,7 +5,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Version: v0.0.1-preview.1 or v0.0.1'
+        description: 'Version: v0.0.1-preview.1, v0.0.1-rc.1 or v0.0.1'
         required: true
         default: v0.0.1-preview.1
       publish:
@@ -13,7 +13,7 @@ on:
         type: boolean
         default: false
       platforms:
-        description: 'Preview platforms (stable always requires all)'
+        description: 'Preview platforms (a release candidate or stable always requires all)'
         type: choice
         options: [all, linux, windows, macos]
         default: all
@@ -55,13 +55,15 @@ jobs:
           python3 - <<'PY'
           import os,re,tomllib,json
           tag=os.environ['RELEASE_TAG']
-          m=re.fullmatch(r'v(\d+\.\d+\.\d+)(?:-preview\.\d+)?',tag)
-          if not m: raise SystemExit('Expected vX.Y.Z or vX.Y.Z-preview.N')
+          m=re.fullmatch(r'v(\d+\.\d+\.\d+)(?:-(?:preview|rc)\.\d+)?',tag)
+          if not m: raise SystemExit('Expected vX.Y.Z, vX.Y.Z-rc.N or vX.Y.Z-preview.N')
           root=tomllib.load(open('Cargo.toml','rb'))['workspace']['package']['version']
           app=tomllib.load(open('spikes/composite/Cargo.toml','rb'))['package']['version']
           if m[1] != root or app != root: raise SystemExit('Tag, app and workspace versions must match')
           selected=os.environ['RELEASE_PLATFORMS']
-          if '-preview.' not in tag and selected!='all': raise SystemExit('Stable requires every platform')
+          # A release candidate ships on the preview channel but is held to
+          # stable's gates: every platform, notarized and Authenticode-signed.
+          if '-preview.' not in tag and selected!='all': raise SystemExit('A release candidate or stable requires every platform')
           targets=[('macos-15','macos-arm64'),('windows-2025','windows-x86_64'),('ubuntu-22.04','linux-x86_64')]
           targets=[(runner,target) for runner,target in targets if selected=='all' or target.startswith(selected)]
           if not targets: raise SystemExit('No selected platforms')
@@ -121,12 +123,12 @@ jobs:
         env:
           RELEASE_TAG: ${{ needs.version.outputs.tag }}
           RELEASE_TARGET: ${{ matrix.target }}
-          MACOS_CERTIFICATE: ${{ (github.event_name == 'push' || inputs.publish) && secrets.MACOS_CERTIFICATE || '' }}
-          MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
-          MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
-          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
-          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
-          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          MACOS_CERTIFICATE: ${{ runner.os == 'macOS' && (github.event_name == 'push' || inputs.publish) && secrets.MACOS_CERTIFICATE || '' }}
+          MACOS_CERTIFICATE_PASSWORD: ${{ runner.os == 'macOS' && (github.event_name == 'push' || inputs.publish) && secrets.MACOS_CERTIFICATE_PASSWORD || '' }}
+          MACOS_SIGN_IDENTITY: ${{ runner.os == 'macOS' && (github.event_name == 'push' || inputs.publish) && secrets.MACOS_SIGN_IDENTITY || '' }}
+          APPLE_API_KEY: ${{ runner.os == 'macOS' && (github.event_name == 'push' || inputs.publish) && secrets.APPLE_API_KEY || '' }}
+          APPLE_API_KEY_ID: ${{ runner.os == 'macOS' && (github.event_name == 'push' || inputs.publish) && secrets.APPLE_API_KEY_ID || '' }}
+          APPLE_API_ISSUER: ${{ runner.os == 'macOS' && (github.event_name == 'push' || inputs.publish) && secrets.APPLE_API_ISSUER || '' }}
           # With the apt repository's public key, the .deb adds that repository
           # and key, so apt keeps nus updated (docs/RELEASING.md).
           NUS_APT_PUBLIC_KEY: ${{ vars.NUS_APT_PUBLIC_KEY }}
@@ -294,7 +296,7 @@ jobs:
         shell: pwsh
         run: |
           $setup = Get-ChildItem dist/release/*-setup.exe | Select-Object -First 1
-          $channel = if ($setup.Name -like '*-preview.*') { 'preview' } else { 'release' }
+          $channel = if ($setup.Name -like '*-preview.*' -or $setup.Name -like '*-rc.*') { 'preview' } else { 'release' }
           $app = Join-Path $env:LOCALAPPDATA "Programs\nus\$channel"
           $browser = if ($channel -eq 'preview') { 'nus-preview' } else { 'nus' }
           $client = "HKCU:\Software\Clients\StartMenuInternet\$browser"

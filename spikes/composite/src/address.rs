@@ -172,7 +172,20 @@ pub struct Address {
     pub hits: Vec<Rect>,
     /// Characters scrolled off the field's left edge.
     pub scroll: usize,
+    /// The last press on the field and its count: a word on the second,
+    /// the whole address on the third.
+    pub clicked: Option<(std::time::Instant, u8)>,
+    /// A press on the field is held: moving extends the selection.
+    pub dragging: bool,
+    /// Earlier lines for ⌘Z / Ctrl+Z, and the ones undone for ⇧⌘Z / Ctrl+Y.
+    pub undo: Vec<(String, Cursor)>,
+    pub redo: Vec<(String, Cursor)>,
+    /// The last change typed a letter or digit: the next one joins its undo step.
+    pub typing: bool,
 }
+
+/// How many edits ⌘Z can walk back.
+const UNDO: usize = 200;
 
 impl App {
     /// ⌘L, Ctrl+L or a click on a page's address: edit it in place. `right`
@@ -197,7 +210,7 @@ impl App {
             .collect();
         let mut cur = Cursor::default();
         cur.select_all(&url);
-        let mut a = Address { shared, line: url.clone(), cur, original: url, part: None, sel: 0, rows: Vec::new(), field: Rect::new(0.0, 0.0, 0.0, 0.0), hits: Vec::new(), scroll: 0 };
+        let mut a = Address { shared, line: url.clone(), cur, original: url, part: None, sel: 0, rows: Vec::new(), field: Rect::new(0.0, 0.0, 0.0, 0.0), hits: Vec::new(), scroll: 0, clicked: None, dragging: false, undo: Vec::new(), redo: Vec::new(), typing: false };
         a.rows = self.address_rows(&a);
         self.address = Some(a);
         if let Some(tab) = self.tabs.get_mut(self.active) {
@@ -427,8 +440,39 @@ impl App {
             _ => {}
         }
         let Some(mut a) = self.address.take() else { return true };
-        let took = crate::field::edit_at(&mut a.line, &mut a.cur, ev, mods, ROOM);
+        // ⌘Z / ⇧⌘Z here (Ctrl+Z / Ctrl+Y / Ctrl+Shift+Z elsewhere): the
+        // address's own edits, never the page's.
+        let chord = |k: &str| crate::field::command(mods) && matches!(&ev.logical_key, WKey::Character(c) if c.eq_ignore_ascii_case(k));
+        let undo = chord("z") && !shift;
+        let redo = (chord("z") && shift) || (!cfg!(target_os = "macos") && chord("y"));
+        if undo || redo {
+            let (from, to) = if undo { (&mut a.undo, &mut a.redo) } else { (&mut a.redo, &mut a.undo) };
+            if let Some((line, cur)) = from.pop() {
+                to.push((std::mem::replace(&mut a.line, line), std::mem::replace(&mut a.cur, cur)));
+                a.typing = false;
+                a.part = None;
+                a.sel = 0;
+                a.rows = self.address_rows(&a);
+            }
+            self.address = Some(a);
+            self.dirty = true;
+            return true;
+        }
+        let before = (a.line.clone(), a.cur);
+        let took = crate::field::edit_at_with(&mut a.line, &mut a.cur, ev, mods, ROOM, crate::field::Words::Url);
         if took.changed() {
+            // A run of letters and digits typed together undoes as one
+            // step; each other change (paste, cut, erase, punctuation) is
+            // its own, and moving the caret ends the run.
+            let typing = ev.text.as_deref().is_some_and(|t| !t.is_empty() && t.chars().all(char::is_alphanumeric)) && !crate::field::command(mods);
+            if !(typing && a.typing) {
+                a.undo.push(before);
+                if a.undo.len() > UNDO {
+                    a.undo.remove(0);
+                }
+            }
+            a.typing = typing;
+            a.redo.clear();
             // Typing in a part keeps to the part: it is still the one at the caret.
             if a.part.is_some() {
                 let at = a.cur.at(&a.line);
@@ -436,6 +480,9 @@ impl App {
             }
             a.sel = 0;
             a.rows = self.address_rows(&a);
+        }
+        if !took.changed() {
+            a.typing = false;
         }
         self.address = Some(a);
         self.dirty = true;
@@ -459,29 +506,70 @@ impl App {
             return true;
         }
         if a.field.contains(x, y) {
-            let style = self.address_style();
-            let pad = self.px(9.0);
+            let at = self.address_index(x).unwrap_or(0);
             let Some(a) = self.address.as_mut() else { return true };
-            let from = x - a.field.x - pad;
-            let chars: Vec<char> = a.line.chars().collect();
-            let mut at = a.scroll;
-            let mut width = 0.0;
-            while at < chars.len() {
-                let w = self.fonts.measure(style, &chars[at].to_string());
-                if width + w / 2.0 > from {
-                    break;
-                }
-                width += w;
-                at += 1;
-            }
             let line = a.line.clone();
-            a.cur.move_to(&line, at, self.mods.shift_key());
+            // Again quickly: the word (a host label, a path step), then the
+            // whole address; a held press drags a selection.
+            let now = std::time::Instant::now();
+            let n = match a.clicked { Some((t, n)) if now.duration_since(t).as_millis() < 450 => n % 3 + 1, _ => 1 };
+            a.clicked = Some((now, n));
+            match n {
+                2 => a.cur.select_word_by(&line, at, crate::field::Words::Url),
+                3 => a.cur.select_all(&line),
+                _ => a.cur.move_to(&line, at, self.mods.shift_key()),
+            }
+            a.dragging = n == 1;
             a.part = None;
             self.dirty = true;
             return true;
         }
         self.close_address();
         false
+    }
+
+    /// The character under `x` in the field as last drawn.
+    fn address_index(&self, x: f32) -> Option<usize> {
+        let a = self.address.as_ref()?;
+        let style = self.address_style();
+        let from = x - a.field.x - self.px(9.0);
+        let chars: Vec<char> = a.line.chars().collect();
+        let mut at = a.scroll;
+        let mut width = 0.0;
+        while at < chars.len() {
+            let w = self.fonts.measure(style, &chars[at].to_string());
+            if width + w / 2.0 > from {
+                break;
+            }
+            width += w;
+            at += 1;
+        }
+        Some(at)
+    }
+
+    /// The pointer moved with the field pressed: the selection follows it,
+    /// and past either end the field scrolls toward it.
+    pub(crate) fn address_drag(&mut self, x: f32) {
+        if !self.address.as_ref().is_some_and(|a| a.dragging) {
+            return;
+        }
+        let Some(mut at) = self.address_index(x) else { return };
+        let Some(a) = self.address.as_mut() else { return };
+        if x < a.field.x {
+            at = a.scroll.saturating_sub(1);
+        }
+        let line = a.line.clone();
+        if at != a.cur.at(&line) {
+            a.cur.move_to(&line, at, true);
+            self.dirty = true;
+        }
+    }
+
+    /// The press on the field let go.
+    pub(crate) fn address_release(&mut self) {
+        if let Some(a) = self.address.as_mut() {
+            a.dragging = false;
+        }
     }
 
     fn address_style(&self) -> Style {

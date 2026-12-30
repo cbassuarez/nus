@@ -40,7 +40,8 @@ DEPENDS = [
 RECOMMENDS = ['mesa-vulkan-drivers', 'fonts-liberation']
 
 def channel(tag):
-    return 'release' if '-preview.' not in tag else 'preview'
+    """A release candidate rides the preview channel."""
+    return 'release' if '-' not in tag else 'preview'
 
 def package_name(tag):
     return 'nus' if channel(tag) == 'release' else 'nus-preview'
@@ -49,9 +50,10 @@ def app_id(tag):
     return 'dev.nus.app' if channel(tag) == 'release' else 'dev.nus.app.preview'
 
 def deb_version(tag):
-    """v0.0.2-preview.9 -> 0.0.2~preview.9, which sorts before 0.0.2."""
-    m = re.fullmatch(r'v(\d+\.\d+\.\d+)(?:-(preview\.\d+))?', tag)
-    if not m: raise ValueError('Expected vX.Y.Z or vX.Y.Z-preview.N')
+    """v0.0.2-preview.9 -> 0.0.2~preview.9, which sorts before 0.0.2;
+    v0.0.3-rc.1 -> 0.0.3~rc.1, after every 0.0.3 preview and before 0.0.3."""
+    m = re.fullmatch(r'v(\d+\.\d+\.\d+)(?:-((?:preview|rc)\.\d+))?', tag)
+    if not m: raise ValueError('Expected vX.Y.Z, vX.Y.Z-rc.N or vX.Y.Z-preview.N')
     return m[1] + (f'~{m[2]}' if m[2] else '')
 
 def desktop_entry(tag):
@@ -228,7 +230,7 @@ def main():
     source = p.add_mutually_exclusive_group(required=True)
     source.add_argument('--stage', type=Path, help='a staged payload folder (dist/nus-<version>-linux-x86_64)')
     source.add_argument('--archive', type=Path, help='a released nus-<version>-linux-x86_64.tar.gz')
-    p.add_argument('--tag', help='vX.Y.Z[-preview.N]; read from nus-package.json when omitted')
+    p.add_argument('--tag', help='vX.Y.Z[-preview.N|-rc.N]; read from nus-package.json when omitted')
     p.add_argument('--out', type=Path, default=Path('dist/release'))
     p.add_argument('--keyring', type=Path, default=os.environ.get('NUS_APT_KEYRING'), help='public keyring (binary .gpg) of the apt repository; adds it as an update source')
     args = p.parse_args()

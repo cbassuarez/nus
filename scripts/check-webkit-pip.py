@@ -2,8 +2,8 @@
 """WebKit PiP regression using only loopback media and a disposable profile.
 
 Usage: python3 scripts/check-webkit-pip.py /path/to/nus.app
-Requires macOS desktop access and ffmpeg with libx264. Input is synthesized
-through nus's application handlers, not macOS event delivery. The saved PNGs
+Requires macOS desktop access and ffmpeg with libx264. Reload chords are
+posted locally through AppKit. Other steps use nus's application handlers. The saved PNGs
 prove the app's control overlay rendered; they do not capture WKWebView's
 separate native video layer or prove first-click/first-responder delivery.
 """
@@ -105,11 +105,17 @@ def main():
                      'splash': 'None', 'pip_skip_seconds': 17},
         'motion': {'register': 0.5, 'reduce': True},
     }))
-    steps = ['wait 1600', 'foreground', 'wait 150']
+    steps = ['wait 1600', 'foreground', 'wait 150',
+             f'little {address}/player', 'wait 3500', 'assertkeywindow little', 'assertlittle native',
+             'littlekeep', 'wait 1200', 'assertlittle closed', 'assertkeywindow main',
+             'assertnativevisible on', 'assertnativevideo', 'assertvideotime 30']
     for name in ['player', 'nested']:
         steps += [f'tab {address}/{name}', 'wait 9000', 'assertnativevideo',
                   'videostart', 'wait 800', 'assertvideotime 30',
                   'assertvideostate paused', 'assertvideostate muted',
+                  'assertnativevisible on', 'headerclick settings', 'wait 300',
+                  'assertpane settings', 'assertnativevisible off', f'shot webkit-{name}-settings',
+                  'headerclick settings', 'wait 300', 'assertpane web', 'assertnativevisible on', 'assertvideotime 30',
                   'videocommand __nus.toggle()', 'wait 600', 'assertvideostate playing',
                   'assertautopip ineligible',
                   'toastfixture info|Playing Here|Silent previews stay on the page|tab',
@@ -122,6 +128,10 @@ def main():
                   'pipclick play', 'wait 200', 'pipskipburst', 'wait 800', 'assertvideostate playing',
                   'videostart', 'wait 500', 'assertvideostate paused', 'assertvideotime 30',
                   'pipclick forward', 'wait 500', 'assertvideotime 47',
+                  'pipforeground', 'wait 350', 'assertkeywindow pip',
+                  'nativewindow key r cmd', 'wait 250', 'nativewindow key r cmdshift', 'wait 350',
+                  'appmenu Reload', 'wait 400', 'appmenu HardReload', 'wait 600',
+                  'assertnativepip on', 'assertvideotime 47',
                   'pipclick back', 'wait 500', 'assertvideotime 30',
                   'pipkeys right', 'wait 500', 'assertvideotime 47',
                   'pipkeys left', 'wait 500', 'assertvideotime 30',
@@ -134,6 +144,7 @@ def main():
                   'pipclick return', 'wait 600', 'pipassert closed',
                   'assertnativepip off', 'assertnativevideo', 'assertvideotime 30',
                   'pip', 'wait 600', 'assertnativepip on', 'piptransportcheck',
+                  'pagepoint 20 20', 'wait 200', 'assertnativepip on',
                   'pipnoticeclick', 'wait 600', 'pipassert closed', 'assertnativepip off', 'assertvideotime 30']
     script = directory / 'check.shot'
     script.write_text('\n'.join(steps) + '\n')
@@ -182,6 +193,10 @@ def main():
         (root / 'page-info.json').write_text(json.dumps(info, indent=2) + '\n')
     text = log.read_text()
     assert process.returncode == 0 and 'panicked' not in text, f'{log}\n{text[-6000:]}'
+    # Little, the top-level player, and the player inside the frame.
+    # Neither Keep nor a PiP accelerator may cause another navigation.
+    paths = [r['path'] for r in requests]
+    assert paths.count('/player') == 3 and paths.count('/nested') == 1, paths
     screenshots = sorted((directory / 'screens').glob('webkit-*-controls-*.png'))
     assert len(screenshots) == 2, f'Missing overlay images: {screenshots}'
     for shot in screenshots:
@@ -193,14 +208,15 @@ def main():
         'status': 'passed',
         'engine': 'WebKit (assertnativevideo)',
         'fixtures': ['top document', 'same-origin nested frame'],
-        'asserted': ['native PiP attachment/return', 'control geometry and rendered overlay',
+        'asserted': ['Little WebKit visibility and Keep', 'Settings hides/restores native view',
+                     'PiP menu reload isolation', 'native PiP attachment/return', 'control geometry and rendered overlay',
                      'muted playback excluded from automatic PiP', 'toast inside page viewport',
                      'source pane PiP notice captured and clicked to return',
                      '40 rapid skip presses preserve playing and paused states', 'play/pause', '17-second click/key seeks', 'scrub', 'mute/unmute',
                      'reopen/close preserving playback position'],
         'screenshots': [str(path) for path in screenshots],
-        'scope': 'Application-level synthetic input and GPU control-overlay capture. '
-                 'Does not verify macOS first-click/key delivery, WK native layer composition, '
+        'scope': 'AppKit reload events, application-level synthetic input and GPU overlay capture. '
+                 'Does not verify physical input, WK native layer composition, '
                  'cross-origin frames, DRM, or any streaming service.',
     }
     (root / 'validation.json').write_text(json.dumps(report, indent=2) + '\n')

@@ -3,12 +3,13 @@ set -euo pipefail
 app="$1"
 channel="$2"
 # Signing and notarization are one step: all six or none. A preview with an
-# incomplete set keeps its ad-hoc signature and says so; a stable refuses.
+# incomplete set keeps its ad-hoc signature and says so; a stable or a release
+# candidate (rc) refuses.
 required=(MACOS_CERTIFICATE MACOS_CERTIFICATE_PASSWORD MACOS_SIGN_IDENTITY APPLE_API_KEY APPLE_API_KEY_ID APPLE_API_ISSUER)
 missing=()
 for v in "${required[@]}"; do [[ -n "${!v:-}" ]] || missing+=("$v"); done
 if (( ${#missing[@]} )); then
-  [[ "$channel" != stable ]] || { echo "Stable releases require Developer ID signing and notarization; not set: ${missing[*]}" >&2; exit 1; }
+  [[ "$channel" != stable && "$channel" != rc ]] || { echo "Stable releases and release candidates require Developer ID signing and notarization; not set: ${missing[*]}" >&2; exit 1; }
   echo "Preview retains its ad-hoc signature (not set: ${missing[*]})."
   exit 0
 fi

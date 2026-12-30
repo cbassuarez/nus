@@ -2095,6 +2095,8 @@ impl App {
     }
 
     pub(crate) fn apply_setting(&mut self, hit: Hit, x: f32) {
+        // Choosing another control ends capture before any navigation or search.
+        if hit != Hit::HatchRecord { self.hotkey_recording = false; }
         match hit {
             Hit::Workspace(h) => self.apply_workspace_setting(h),
             Hit::Egg(e, on) => self.behavior.eggs.set(e, on),
@@ -2591,7 +2593,6 @@ impl App {
             Hit::MenuRecent(b)=>self.behavior.menu_drawer.recent=b,
             Hit::MenuPreview=>self.toggle_menu_drawer(None),
             Hit::HatchHotkey(c) => {
-                self.hotkey_recording = false;
                 self.behavior.hatch_hotkey = c;
                 self.hatch_settings_changed();
             }
@@ -4031,7 +4032,7 @@ impl App {
                             ("THE LAST PAGE".into(), "reopen your most recent web page".into(), Pic::StartLast, Hit::Then(Then::LastPage), b.then == Then::LastPage),
                         ]),
                     ),
-                    ("".into(), Info(format!("Opens at launch and with {new_tab} or New tab. A custom layout adds its saved tabs and panes. With no saved page or usable layout, the prompt palette opens."))),
+                    ("".into(), Info(format!("{new_tab} and launch open {} now. Change it here, or type new tab home, palette, shell, last, layout or an address at the prompt. A custom layout adds its saved tabs and panes; with no saved page or usable layout, Home opens.", crate::prompt::start_words(b)))),
                     ("HOME ADDRESS".into(), Buttons(vec![("EDIT ADDRESS".into(), icons::PENCIL, Hit::EditHomeUrl)])),
                     ("".into(), Info(b.home_url.clone())),
                     (
@@ -4986,6 +4987,7 @@ impl App {
             + GROUPS.len() as f32 * self.px(24.0) + self.px(40.0);
         let tiles = r.w / self.scale < crate::app::NARROW || r.h < nav_min;
         if tiles && !p.drill {
+            self.hotkey_recording = false;
             self.settings_reach=0.0;
             self.draw_tiles(scene, r, p.scroll);
             scene.layer(None);
@@ -5650,6 +5652,10 @@ impl App {
             *hr = hr.intersect(&content);
         }
         self.settings_hits.retain(|(hr, _)| hr.w > 0.0 && hr.h > 0.0);
+        // Scrolling or resizing can hide the recorder without a click.
+        if self.hotkey_recording && !self.settings_hits.iter().any(|(_, h)| *h == Hit::HatchRecord) {
+            self.hotkey_recording = false;
+        }
         if let Some(lr) = live_rect {
             self.live_mark = None;
             scene.layer(Some(lr));
@@ -5926,7 +5932,7 @@ impl App {
     fn draw_update_status(&mut self, scene:&mut Scene, rect:Rect, view:&crate::updates::Presentation) {
         let ink=self.theme.ink;
         let label=self.label();let ui=self.ui();
-        self.fonts.draw(scene,Style{color:self.theme.dim,..label},rect.x,rect.y+self.px(16.0),if crate::updates::CURRENT.contains("dev") {"DEVELOPMENT BUILD"} else if crate::updates::CURRENT.contains('-') {"PREVIEW CHANNEL"} else {"STABLE CHANNEL"});
+        self.fonts.draw(scene,Style{color:self.theme.dim,..label},rect.x,rect.y+self.px(16.0),if crate::updates::CURRENT.contains("dev") {"DEVELOPMENT BUILD"} else if crate::updates::CURRENT.contains("-rc.") {"RELEASE CANDIDATE · PREVIEW CHANNEL"} else if crate::updates::CURRENT.contains('-') {"PREVIEW CHANNEL"} else {"STABLE CHANNEL"});
         let title=Style{font:self.f.serif,px:self.px(30.0),color:ink,tracking:0.0};
         let mut y=rect.y+self.px(52.0);
         for line in crate::reader::wrap(&self.fonts,title,&view.title,rect.w){self.fonts.draw(scene,title,rect.x,y,&line);y+=self.px(32.0);}

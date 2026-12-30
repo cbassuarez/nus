@@ -196,11 +196,17 @@ pub fn ensure() -> bool {
         no_sandbox: test_unsandboxed() as i32,
         windowless_rendering_enabled: 1,
         external_message_pump: 1,
-        // Where a page paints no background, white, as in Chrome. CEF's
-        // default (alpha 0) makes an off-screen browser paint nothing there,
-        // so pages that assume the white canvas (Google's sign-in) showed
-        // the pane, or the desktop, through. Every browser inherits it.
-        background_color: 0xFFFF_FFFF,
+        // Where a page paints no background, white, as in Chrome. This
+        // global value covers windowed browsers (DevTools). Off-screen
+        // browsers read only their own BrowserSettings, so every page and
+        // popup also sets browser::PAGE_CANVAS.
+        background_color: crate::browser::PAGE_CANVAS,
+        // A sign-in kept in a session cookie survives quitting, as with
+        // Chrome's "continue where you left off". Otherwise Chromium keeps
+        // those cookies only when the last exit was unclean: a normal quit
+        // signed people out and a crash did not. Private windows have no
+        // cache path, so this does not apply to them.
+        persist_session_cookies: i32::from(!crate::private::enabled()),
         user_agent_product: format!("Chrome/{}", crate::chromium_version())
             .as_str()
             .into(),
@@ -226,7 +232,8 @@ pub fn ensure() -> bool {
     if ok {
         READY.store(true, Ordering::Release);
         // Streaming sites need the Widevine CDM, which Chromium installs on
-        // its own schedule minutes after launch; ask for it now.
+        // its own schedule minutes after launch; ask for it now (and again
+        // until Chromium has registered the component: widevine.rs).
         crate::widevine::fetch();
         crate::perf::startup(crate::perf::StartupMark::CefReady);
         crate::perf::record(

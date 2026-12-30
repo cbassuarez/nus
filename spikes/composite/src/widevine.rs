@@ -9,7 +9,15 @@
 //! A module being installed is not proof of provider compatibility: codecs,
 //! the service's client requirements, and its DRM policy also apply. On
 //! macOS our streaming-site route uses the system's WebKit instead.
+//!
+//! Chromium registers the Widevine component a moment after CEF starts,
+//! off the UI thread. An update asked for before then fails with
+//! INVALID_ARGUMENT (the updater does not know the id yet). nus asked once
+//! at start, so every launch lost that race, and the module was never
+//! refreshed after it was first installed. Now each refusal of that kind,
+//! and each "retry later", asks again after a short, growing wait.
 use cef::*;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Mutex;
 
 /// Chromium's component id for the Widevine CDM.
@@ -18,35 +26,71 @@ pub const ID: &str = "oimompecagnajdejgnnjijobebaeigek";
 /// The last on-demand update's outcome, in words.
 static LAST: Mutex<String> = Mutex::new(String::new());
 
+/// Waits before asking again, in ms, by attempt: the component is
+/// usually registered within a few seconds; a busy updater takes longer.
+const RETRY_MS: [i64; 6] = [1_500, 4_000, 10_000, 30_000, 90_000, 300_000];
+
+/// Attempts made this run, for the retry schedule and the log.
+static ATTEMPTS: AtomicU32 = AtomicU32::new(0);
+
+/// Whether this outcome is worth another try later in this run.
+fn retryable(error: ComponentUpdateError) -> bool {
+    error == ComponentUpdateError::INVALID_ARGUMENT || error == ComponentUpdateError::RETRY_LATER || error == ComponentUpdateError::UPDATE_IN_PROGRESS
+}
+
+fn words(error: ComponentUpdateError) -> &'static str {
+    if error == ComponentUpdateError::NONE {
+        ""
+    } else if error == ComponentUpdateError::UPDATE_IN_PROGRESS {
+        "already downloading"
+    } else if error == ComponentUpdateError::RETRY_LATER {
+        "the update service asked to retry later"
+    } else if error == ComponentUpdateError::CRX_NOT_FOUND {
+        "not offered for this system"
+    } else if error == ComponentUpdateError::INVALID_ARGUMENT {
+        "waiting for the browser to register it"
+    } else {
+        "could not be fetched"
+    }
+}
+
 wrap_component_update_callback! {
     struct Done;
 
     impl ComponentUpdateCallback {
         fn on_complete(&self, _component_id: Option<&CefString>, error: ComponentUpdateError) {
-            let words = if error == ComponentUpdateError::NONE {
-                ""
-            } else if error == ComponentUpdateError::UPDATE_IN_PROGRESS {
-                "already downloading"
-            } else if error == ComponentUpdateError::RETRY_LATER {
-                "the update service asked to retry later"
-            } else if error == ComponentUpdateError::CRX_NOT_FOUND {
-                "not offered for this system"
-            } else {
-                "could not be fetched"
-            };
-            tracing::info!("widevine: update finished ({})", error.get_raw());
+            let attempt = ATTEMPTS.load(Ordering::Relaxed);
+            tracing::info!("widevine: update finished ({}) after attempt {attempt}", error.get_raw());
             if let Ok(mut last) = LAST.lock() {
-                *last = words.into();
+                *last = words(error).into();
+            }
+            if retryable(error) {
+                if let Some(delay) = RETRY_MS.get(attempt.saturating_sub(1) as usize) {
+                    let mut again = Again::new();
+                    post_delayed_task(ThreadId::UI, Some(&mut again), *delay);
+                }
             }
         }
     }
 }
 
-/// Ask Chromium to install or refresh the CDM now. UI thread, after CEF is up.
+wrap_task! {
+    struct Again;
+
+    impl Task {
+        fn execute(&self) {
+            fetch();
+        }
+    }
+}
+
+/// Ask Chromium to install or refresh the CDM now. UI thread, after CEF is
+/// up. A refusal because the component is not registered yet is retried.
 pub fn fetch() {
-    if crate::private::enabled() {
+    if crate::private::enabled() || !crate::browser_runtime::ready() {
         return;
     }
+    ATTEMPTS.fetch_add(1, Ordering::Relaxed);
     let Some(updater) = component_updater_get() else { return };
     let mut done = Done::new();
     updater.update(Some(&ID.into()), ComponentUpdatePriority::FOREGROUND, Some(&mut done));
@@ -59,7 +103,13 @@ pub fn status() -> String {
     }
     let Some(updater) = component_updater_get() else { return "component updater unavailable".into() };
     let Some(cdm) = updater.component_by_id(Some(&ID.into())) else {
-        return "not part of this build of Chromium".into();
+        // Registration lags CEF's start by a moment; after that, a build
+        // that still does not know the id does not include Widevine.
+        return if ATTEMPTS.load(Ordering::Relaxed) <= RETRY_MS.len() as u32 {
+            "Widevine · starting".into()
+        } else {
+            "not part of this build of Chromium".into()
+        };
     };
     let version = CefString::from(&cdm.version()).to_string();
     let state = cdm.state();

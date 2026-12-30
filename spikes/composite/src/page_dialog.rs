@@ -253,6 +253,15 @@ fn dialog_of(w: &WebPane) -> Option<Page> {
 }
 
 impl App {
+    /// Whether the pane in front has a page's question up (alert, confirm,
+    /// prompt): its keys are the dialog's, not the page's.
+    pub(crate) fn page_dialog_up(&self) -> bool {
+        if self.settings_view.is_some() { return false; }
+        let Some(tab) = self.tabs.get(self.active) else { return false };
+        let pane = if tab.focus_right { tab.right.as_ref() } else { Some(&tab.left) };
+        matches!(pane, Some(Pane::Web(w)) if dialog_of(w).is_some())
+    }
+
     fn dialog_pane(&mut self, id: u64, right: bool) -> Option<&mut WebPane> {
         let tab = self.tabs.iter_mut().find(|t| t.id == id)?;
         match if right { tab.right.as_mut()? } else { &mut tab.left } {
@@ -263,6 +272,9 @@ impl App {
 
     /// The visible pane with a question: the focused one first.
     fn asking_pane(&self) -> Option<(u64, bool, Rect)> {
+        // A question waits with the covered page. Keep its field values
+        // and resume the sheet when the window returns to the page.
+        if self.settings_view.is_some() { return None; }
         let tab = self.tabs.get(self.active)?;
         let order = if tab.focus_right { [true, false] } else { [false, true] };
         order.into_iter().find_map(|right| {
@@ -280,7 +292,10 @@ impl App {
     }
 
     fn held(&self, key: (u64, bool)) -> bool {
-        self.page_dialog.shown.get(&key).is_some_and(|(_, at)| crate::clock::since(*at) < HOLD)
+        // A request can arrive between frames. No command may accept a
+        // sheet until it has actually been painted for the full hold.
+        self.page_dialog.drawn != Some(key) ||
+            self.page_dialog.shown.get(&key).is_none_or(|(_, at)| crate::clock::since(*at) < HOLD)
     }
 
     /// Instead of `draw_overlay` for a question: the page held faint. The
@@ -308,7 +323,7 @@ impl App {
         let waiting = self.waiting_tabs();
         let Some((id, right, page_rect)) = asking else {
             secure_input(&mut self.page_dialog.secure, false);
-            if !waiting.is_empty() {
+            if self.settings_view.is_none() && !waiting.is_empty() {
                 self.draw_dialog_strip(scene, None, &waiting);
             }
             return;
@@ -574,6 +589,7 @@ impl App {
         let chord = if cfg!(target_os = "macos") { mods.super_key() } else { mods.control_key() };
         let held = self.held(key);
         let run = |app: &mut App, verb: &str| {
+            app.page_menu_keys.insert(ev.physical_key);
             app.page_dialog_act(id, right, verb);
             app.dirty = true;
             Some(true)
@@ -697,6 +713,16 @@ impl App {
             wipe(&mut f.value);
         }
         drop(secrets);
+        // A split can have two outstanding beforeunload questions. Keep
+        // the keys on the sheet that becomes visible after the first answer.
+        self.page_dialog.hits.clear();
+        self.page_dialog.drawn = None;
+        if let Some((next,side,_)) = self.asking_pane() {
+            if next == id && side != right {
+                self.tabs[self.active].focus_right = side;
+                self.layout();
+            }
+        }
         secure_input(&mut self.page_dialog.secure, false);
         self.dirty = true;
     }
@@ -704,6 +730,7 @@ impl App {
     /// A screen reader pressed one of the sheet's commands.
     pub(crate) fn page_dialog_access_act(&mut self, i: usize) {
         let Some((id, right, _)) = self.asking_pane() else { return };
+        if self.held((id,right)) {return;}
         let verb = self.dialog_pane(id, right).and_then(|w| dialog_of(w)).and_then(|p| p.acts.get(i).map(|a| a.verb.clone()));
         if let Some(v) = verb {
             self.page_dialog_act(id, right, &v);

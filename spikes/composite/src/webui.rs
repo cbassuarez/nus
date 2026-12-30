@@ -10,22 +10,60 @@ use nus_render::{Rect, Scene};
 use crate::app::{Caps, hover_key, App, IconMotion, Pane, WebPane};
 use nus_render::theme::metric as m;
 
+impl WebPane {
+    // During resize keep the last paint at its actual size, including overscroll.
+    pub(crate) fn painted_rect(&self, painted: (u32, u32)) -> Rect {
+        let (w, h) = (painted.0 as f32, painted.1 as f32);
+        let page = self.page;
+        let snapped = w == 0.0 || h == 0.0 || ((w - page.w).abs() <= 1.0 && (h - page.h).abs() <= 1.0);
+        let (w, h) = if snapped { (page.w, page.h) } else { (w, h) };
+        Rect::new(page.x, page.y - self.bounce_y, w, h)
+    }
+
+    /// Paint and hit testing must use the same bounds. WebKit lends the
+    /// entire view, so its return button is centered in the vacant pane.
+    pub(crate) fn pip_notice_rect(&self, scale: f32) -> Option<Rect> {
+        if self.reader.is_some() || self.still.is_some() { return None; }
+        let s = self.tab.shared.borrow();
+        if !s.pip_source { return None; }
+        let area = if let Some(native) = &s.native {
+            if !native.in_pip() { return None; }
+            self.page
+        } else {
+            let v = s.video.as_ref()?;
+            let drawn = self.painted_rect(s.paint_size);
+            video_rect(self.page, drawn, v)?
+        };
+        let w = area.w.min(232.0 * scale);
+        let h = area.h.min(44.0 * scale);
+        if w < 36.0 * scale || h < 28.0 * scale { return None; }
+        Some(Rect::new(area.x + (area.w - w) * 0.5, area.y + (area.h - h) * 0.5, w, h))
+    }
+}
+
+fn video_rect(page: Rect, drawn: Rect, v: &crate::browser::Video) -> Option<Rect> {
+    if !(v.vw > 0.0 && v.vh > 0.0 && v.w > 0.0 && v.h > 0.0) { return None; }
+    let (sx, sy) = (drawn.w / v.vw, drawn.h / v.vh);
+    let rect = Rect::new(drawn.x + v.x * sx, drawn.y + v.y * sy, v.w * sx, v.h * sy);
+    if ![rect.x, rect.y, rect.w, rect.h].into_iter().all(f32::is_finite) { return None; }
+    let visible = rect.intersect(&page).intersect(&drawn);
+    (visible.w > 0.0 && visible.h > 0.0).then_some(visible)
+}
+
 impl App {
-    pub(crate) fn draw_pip_notice(&mut self, scene: &mut Scene, page: Rect) {
-        scene.layer(Some(page));
-        scene.rect(page, self.theme.page);
-        let icon = self.px(32.0);
-        let cy = page.y + page.h * 0.5;
-        self.fonts.draw_icon(scene, nus_render::text::icons::PIP, icon,
-            page.x + (page.w - icon) * 0.5, cy - self.px(56.0), self.theme.dim);
-        for (text, style, y) in [
-            ("Playing in picture in picture", self.ui_strong(), cy),
-            ("Click here to return the video to this page.", self.ui(), cy + self.px(28.0)),
-        ] {
-            let text = self.fit_as_is(style, text, (page.w - self.px(32.0)).max(0.0));
-            let width = self.fonts.measure_as_is(style, &text);
-            self.fonts.draw_as_is(scene, style, page.x + (page.w - width) * 0.5, y, &text);
-        }
+    pub(crate) fn draw_pip_notice(&mut self, scene: &mut Scene, button: Rect) {
+        scene.layer(Some(button));
+        let ink = self.theme.ink;
+        scene.rect(button, self.theme.page);
+        scene.outline(button, self.px(m::STRUCTURE), ink);
+        let icon = self.px(18.0);
+        let style = self.ui_strong();
+        let text = self.fit_as_is(style, "Return video to page", (button.w - self.px(48.0)).max(0.0));
+        let width = self.fonts.measure_as_is(style, &text);
+        let x = button.x + (button.w - width - icon - self.px(8.0)) * 0.5;
+        let cy = button.y + button.h * 0.5;
+        self.fonts.draw_icon(scene, nus_render::text::icons::PIP, icon, x, cy - icon * 0.5, ink);
+        self.fonts.draw_as_is(scene, style, x + icon + self.px(8.0), cy + style.px * 0.35, &text);
         scene.layer(None);
     }
 
@@ -40,6 +78,13 @@ impl App {
         self.draw_swipe(scene, w);
         self.draw_overlay(scene, w);
         self.draw_site_panel(scene, w);
+        self.draw_page_popups(scene, w);
+        self.draw_hands(scene, w);
+        self.draw_dedupe_band(scene, w);
+    }
+
+    /// Browser widgets shared by the main and Little windows.
+    pub(crate) fn draw_page_popups(&mut self, scene: &mut Scene, w: &mut WebPane) {
         let t = self.theme.clone();
         let ink = t.ink;
         let label = self.label();
@@ -87,7 +132,13 @@ impl App {
                 x += ww + self.px(8.0);
             }
         }
-        self.draw_hands(scene, w);
+    }
+
+    fn draw_dedupe_band(&mut self, scene: &mut Scene, w: &mut WebPane) {
+        let t = self.theme.clone();
+        let ink = t.ink;
+        let strong = self.label_strong();
+        let page = w.page;
         // Dedupe band: this page is open in another tab. Two icon chips.
         w.dedupe_hits.clear();
         if let Some((here, _)) = w.dedupe {
@@ -140,15 +191,7 @@ impl App {
         let Some(tab) = self.tabs.get_mut(self.active) else { return false };
         for p in std::iter::once(&mut tab.left).chain(tab.right.as_mut()) {
             let Pane::Web(w) = p else { continue };
-            if let Some(&(_, allow)) = w.perm_hits.iter().find(|(r, _)| r.contains(x, y)) {
-                // Notifications are nus's own, kept as the site's mode
-                // (answer_permission), not as a Chromium grant.
-                if let Some(ask) = w.tab.shared.borrow().permission.as_ref().filter(|a| !matches!(a.kind, crate::browser::AskKind::Notices)) {
-                    for word in ask.what.split(" and ") {
-                        crate::sites::remember(&ask.origin, word.trim(), allow);
-                    }
-                }
-                w.tab.answer_permission(allow);
+            if w.permission_click(x, y) {
                 self.play_event("toggle");
                 self.dirty = true;
                 return true;
@@ -156,7 +199,25 @@ impl App {
         }
         false
     }
+}
 
+impl WebPane {
+    pub(crate) fn permission_click(&mut self, x: f32, y: f32) -> bool {
+        let Some(&(_, allow)) = self.perm_hits.iter().find(|(r, _)| r.contains(x, y)) else { return false };
+        self.perm_hits.clear();
+        // Notifications are nus's own, kept as the site's mode
+        // (answer_permission), not as a Chromium grant.
+        if let Some(ask) = self.tab.shared.borrow().permission.as_ref().filter(|a| !matches!(a.kind, crate::browser::AskKind::Notices)) {
+            for word in ask.what.split(" and ") {
+                crate::sites::remember(&ask.origin, word.trim(), allow);
+            }
+        }
+        self.tab.answer_permission(allow);
+        true
+    }
+}
+
+impl App {
     /// Playing, or showing elsewhere: a tab whose page plays video or
     /// sound (as Chromium's tracker reports it, or WebKit's for a protected
     /// service) or whose video is up in picture in picture or pinned to a
@@ -352,5 +413,25 @@ pub fn human_bytes(n: i64) -> String {
         format!("{:.1} MB", n / 1024.0 / 1024.0)
     } else {
         format!("{:.2} GB", n / 1024.0 / 1024.0 / 1024.0)
+    }
+}
+
+#[cfg(test)]
+mod pip_notice_tests {
+    use super::*;
+    #[test]
+    fn maps_to_the_visible_video_in_a_scrolled_resizing_pane() {
+        let page = Rect::new(120.0, 70.0, 800.0, 600.0);
+        let drawn = Rect::new(120.0, 60.0, 1000.0, 600.0);
+        let mut video = crate::browser::Video {
+            x: 300.0, y: -20.0, w: 180.0, h: 100.0, vw: 500.0, vh: 300.0, ..Default::default()
+        };
+        assert_eq!(video_rect(page, drawn, &video), Some(Rect::new(720.0, 70.0, 200.0, 150.0)));
+        video.y = 400.0;
+        assert_eq!(video_rect(page, drawn, &video), None);
+        video.y = f32::NAN;
+        assert_eq!(video_rect(page, drawn, &video), None);
+        video.vw = 0.0;
+        assert_eq!(video_rect(page, drawn, &video), None);
     }
 }

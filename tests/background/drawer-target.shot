@@ -1,0 +1,20 @@
+agentping request First request. Reveal this older job.
+agentping request Second request.
+agentping request Third request.
+agentping request Fourth request.
+agentping request Fifth request.
+agentping request Sixth request.
+agentping request Seventh request.
+agentping request Eighth request.
+agentping request Ninth request.
+wait 600
+hatchwork
+wait 450
+hatchopen Codex
+wait 600
+menuassert visible
+menushot drawer-reveal
+menuhover AllowOnce(1)
+menushot drawer-reveal-hover
+menurelease AllowOnce(1)
+menuassert visible

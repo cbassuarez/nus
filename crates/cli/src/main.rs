@@ -15,6 +15,7 @@
 //!   nus ask <question…>             the assistant, beside this shell
 //!   nus notify <words…> [--title T] [--to-you] [--open URL] [--source NAME]
 //!                                   a notice: to this shell's row, or the window
+//!   nus ping [--agent NAME] [--timeout SECS] send|run|request|list
 //!   nus raise                       bring the window up
 //!   nus hook claude|codex           an assistant's hook, reporting to its pane (hook.rs)
 //!   nus hook install claude|codex   add those hooks to the assistant's config
@@ -188,6 +189,12 @@ fn connect() -> Result<(TcpStream, String), String> {
 
 fn call(cmd: &str, args: Value) -> Result<Value, String> {
     let (mut s, token) = connect()?;
+    // An unresponsive app must not strand an approval waiter or its child.
+    if cmd == "ping" {
+        let limit = Some(std::time::Duration::from_secs(2));
+        s.set_read_timeout(limit).map_err(|e| e.to_string())?;
+        s.set_write_timeout(limit).map_err(|e| e.to_string())?;
+    }
     let req =
         json!({ "token": token, "cmd": cmd, "args": args, "protocol": nus_compat::CLI_PROTOCOL });
     writeln!(s, "{req}").map_err(|e| e.to_string())?;
@@ -301,6 +308,7 @@ fn print_ls(v: &Value) {
 mod account;
 mod lifecycle;
 mod mcp;
+mod ping;
 mod ui;
 
 mod hook;
@@ -402,6 +410,10 @@ fn find(args: &[String]) -> ExitCode {
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // Keep everything after -- intact, including the child's own flags.
+    if args.first().is_some_and(|a| a == "ping") {
+        return ping::run(&args[1..]);
+    }
     // The almanac needs no running nus: sky, moon and tonight are computed here.
     if let Some(which) = args
         .first()
@@ -740,6 +752,7 @@ const USAGE: &str = "usage: nus [<command> [args] [--json]]
   theme [<name>] · look [ink|paper] [--signal #rrggbb] · ports · hatch [toggle|show|hide|work|list|open --window ID --tab-id ID [--right]|hoist|land|quit]
   block [last|all] [--tab N] · ask <question> · raise
   notify <words> [--title T] [--to-you] [--open URL] [--source NAME] · to this shell's row, or the window in front
+  ping [--agent NAME] [--timeout SECS] send|run|request|list · see nus ping --help
   layout · layout save <name> · open <file>.nus.luau · ssh <host> [--split]
   sync [now] · sync key [--paper] · sync join <key|24 words> · sync status · sync folder <path> · sync git <remote>
   sync pair [<code>] [--to ADDR] [--discover] [--qr] · sync devices · sync rotate · sync forge github [--gh]

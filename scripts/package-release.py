@@ -97,16 +97,25 @@ def main():
     mode.add_argument('--finalize-staged', action='store_true', help='Windows: verify the signed stage and installer, then archive them')
     mode.add_argument('--unsigned-preview', action='store_true', help='Windows: local preview package without signing')
     args = p.parse_args()
-    if not re.fullmatch(r'v\d+\.\d+\.\d+(?:-preview\.\d+)?', args.tag):
-        p.error('Expected vX.Y.Z or vX.Y.Z-preview.N')
-    stable = '-preview.' not in args.tag
+    if not re.fullmatch(r'v\d+\.\d+\.\d+(?:-(?:preview|rc)\.\d+)?', args.tag):
+        p.error('Expected vX.Y.Z, vX.Y.Z-rc.N or vX.Y.Z-preview.N')
+    # `stable` names the channel; a release candidate rides the preview one.
+    # `strict`: signed and notarized or nothing, as stable is.
+    stable = '-' not in args.tag
+    strict = '-preview.' not in args.tag
     windows = args.target.startswith('windows')
     if windows and not (args.stage_only or args.build_installer or args.finalize_staged or args.unsigned_preview):
         p.error('Windows packages are staged, signed, then finalized: pass --stage-only, --build-installer, --finalize-staged or --unsigned-preview')
     if not windows and (args.stage_only or args.build_installer or args.finalize_staged or args.unsigned_preview):
         p.error('Staging and signing modes apply only to Windows')
-    if args.unsigned_preview and stable:
-        p.error('Stable Windows releases must be signed')
+    if args.unsigned_preview and strict:
+        p.error('Stable and release-candidate Windows releases must be signed')
+    if strict and args.target == 'macos-arm64':
+        # Fail before the bundler replaces dist/nus.app. The signing script
+        # independently requires the complete set when invoked on its own.
+        missing = [key for key in MAC_SIGNING if not os.environ.get(key)]
+        if missing:
+            raise ValueError('Developer ID signing and notarization require: ' + ', '.join(missing))
     out = ROOT / 'dist/release'
     out.mkdir(parents=True, exist_ok=True)
     name = f'nus-{args.tag[1:]}-{args.target}'
@@ -115,7 +124,7 @@ def main():
         app = ROOT / 'dist/nus.app'
         env = dict(os.environ, NUS_BUNDLE_OUT=str(app), NUS_BUNDLE_SKIP_BUILD='1')
         subprocess.run(['bash', str(ROOT/'scripts/bundle-mac.sh')], env=env, check=True)
-        subprocess.run(['bash', str(ROOT/'scripts/sign-mac-release.sh'), str(app), 'stable' if stable else 'preview'], check=True)
+        subprocess.run(['bash', str(ROOT/'scripts/sign-mac-release.sh'), str(app), 'stable' if stable else 'rc' if strict else 'preview'], check=True)
         signing = 'notarized' if configured(MAC_SIGNING) else 'ad-hoc'
         archive = out / f'{name}.zip'
         subprocess.run(['ditto', '-c', '-k', '--sequesterRsrc', '--keepParent', str(app), str(archive)], check=True)

@@ -15,7 +15,7 @@ def evaluate(policy, tag, now=None):
     now = now or datetime.now(timezone.utc)
     if policy.get('schema') != 1 or policy.get('transition_days') != 30:
         raise ValueError('Unsupported release support policy')
-    match = re.fullmatch(r'v(\d+)\.(\d+)\.(\d+)(-preview\.\d+)?', tag)
+    match = re.fullmatch(r'v(\d+)\.(\d+)\.(\d+)(-(?:preview|rc)\.\d+)?', tag)
     if not match:
         raise ValueError('Invalid release version')
     if match[4]:

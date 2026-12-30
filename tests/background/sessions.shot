@@ -1,0 +1,24 @@
+agentping request Test the window for this session
+wait 450
+menudrawer
+wait 400
+menurelease AllowSession
+pingstate waiting
+menuclick AllowSession
+wait 250
+pingstate allowed
+pingexit 0
+wait 300
+agentping request Check the same window again
+wait 300
+pingstate allowed
+pingexit 0
+wait 400
+menushot session
+menuclick EndSession
+agentping request Check after revocation
+wait 400
+pingstate waiting
+menuclick Decline
+wait 300
+pingstate denied

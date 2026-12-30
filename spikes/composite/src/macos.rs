@@ -53,15 +53,9 @@ impl App {
         let _=index;
     }
 
-    pub(crate) fn traffic_hovered(&self) -> bool {
-        #[cfg(target_os = "macos")]
-        {
-            native::hovered(self)
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            false
-        }
+    #[cfg(target_os = "macos")]
+    pub(crate) fn check_traffic_hover(&self) {
+        native::check_hover(self);
     }
 
     pub(crate) fn sync_traffic_lights(&self) {
@@ -71,6 +65,7 @@ impl App {
 
     /// Native green-button/menu actions do not pass through our keyboard handler.
     pub(crate) fn sync_native_fullscreen(&mut self) {
+    if crate::background_check::enabled() { return; }
         #[cfg(target_os = "macos")]
         {
             let fullscreen = self.window.fullscreen().is_some();
@@ -115,11 +110,15 @@ mod native {
     };
     use objc2_foundation::NSPoint;
     use objc2_foundation::{MainThreadMarker, NSArray, NSObjectProtocol};
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
+    use objc2::AnyThread;
+    use objc2_app_kit::{NSTrackingArea, NSTrackingAreaOptions as Tracking};
+    use objc2_foundation::NSRect;
     use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
     struct GroupState {
         hovered: Cell<bool>,
+        tracking: RefCell<Option<Retained<NSTrackingArea>>>,
         proxy: winit::event_loop::EventLoopProxy<crate::UserEvent>,
         window: winit::window::WindowId,
     }
@@ -138,6 +137,16 @@ mod native {
             // Also used by Chromium's CustomWindowControlsView.
             #[unsafe(method(_mouseInGroup:))]
             fn mouse_in_group(&self, _button: &NSButton) -> bool { self.ivars().hovered.get() }
+
+            #[unsafe(method(mouseEntered:))]
+            fn entered(&self, event: &NSEvent) {
+                self.tracking_event(event.trackingArea().as_deref(), true);
+            }
+
+            #[unsafe(method(mouseExited:))]
+            fn exited(&self, event: &NSEvent) {
+                self.tracking_event(event.trackingArea().as_deref(), false);
+            }
 
             #[unsafe(method(nusToggleFullscreen:))]
             fn toggle_fullscreen(&self, sender: &NSButton) {
@@ -169,6 +178,66 @@ mod native {
         }
     );
 
+    fn inside_rect(r: NSRect, p: NSPoint) -> bool {
+        p.x >= r.origin.x && p.x < r.origin.x + r.size.width &&
+        p.y >= r.origin.y && p.y < r.origin.y + r.size.height
+    }
+
+    impl Group {
+        fn set_hovered(&self, inside: bool) {
+            if self.ivars().hovered.replace(inside) == inside { return; }
+            // The standard controls cache their glyphs. Invalidating just
+            // the view can redraw a stale cell after a cold enter or exit.
+            for child in self.subviews().iter() {
+                if let Some(button) = child.downcast_ref::<NSButton>() {
+                    if let Some(cell) = button.cell() {
+                        button.updateCell(&cell);
+                    }
+                    NSView::setNeedsDisplay(button, true);
+                }
+            }
+        }
+
+        fn tracking_event(&self, area: Option<&NSTrackingArea>, inside: bool) {
+            // Ignore a delayed exit from a replaced area, and events from
+            // the green button's own system tiling menu.
+            let Some(area) = area else { return };
+            if self.ivars().tracking.borrow().as_deref().is_some_and(|own| std::ptr::eq(own, area)) {
+                self.set_hovered(inside);
+            }
+        }
+
+        fn track(&self, rect: Option<NSRect>) {
+            let tracking = &self.ivars().tracking;
+            if tracking.borrow().as_ref().map(|area| area.rect()) == rect { return; }
+            let old = tracking.borrow_mut().take();
+            if let Some(old) = old { self.removeTrackingArea(&old); }
+            let Some(rect) = rect else {
+                self.set_hovered(false);
+                return;
+            };
+            // The host spans the header. Track only the widgets and gaps
+            // between them, without enlarging the clickable area.
+            let mut flags = Tracking::MouseEnteredAndExited | Tracking::ActiveAlways;
+            let inside = self.window().is_some_and(|w| {
+                if !w.isVisible() { return false; }
+                let p = self.convertPoint_fromView(w.mouseLocationOutsideOfEventStream(), None);
+                inside_rect(rect, p)
+            });
+            if inside { flags |= Tracking::AssumeInside; }
+            // SAFETY: this NSView implements both owner selectors. AppKit
+            // keeps the view and its tracking area together on the main thread.
+            let area = unsafe {
+                NSTrackingArea::initWithRect_options_owner_userInfo(
+                    NSTrackingArea::alloc(), rect, flags, Some(self), None,
+                )
+            };
+            tracking.replace(Some(area.clone()));
+            self.addTrackingArea(&area);
+            self.set_hovered(inside);
+        }
+    }
+
     pub(super) struct Controls {
         titlebar: Retained<Group>,
         buttons: Vec<Retained<NSButton>>,
@@ -195,7 +264,7 @@ mod native {
             if buttons.len() != 3 {
                 return None;
             }
-            let allocated = Group::alloc(MainThreadMarker::new()?).set_ivars(GroupState { hovered: Cell::new(false), proxy: proxy.clone(), window: window.id() });
+            let allocated = Group::alloc(MainThreadMarker::new()?).set_ivars(GroupState { hovered: Cell::new(false), tracking: RefCell::new(None), proxy: proxy.clone(), window: window.id() });
             let titlebar: Retained<Group> = unsafe { msg_send![super(allocated), init] };
             for button in &buttons {
                 titlebar.addSubview(button);
@@ -226,35 +295,37 @@ mod native {
         }
     }
 
-    pub(super) fn hovered(app: &App) -> bool {
-        let Ok(handle) = app.window.window_handle() else {
-            return false;
-        };
-        let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
-            return false;
-        };
-        let view = unsafe { &*handle.ns_view.as_ptr().cast::<NSView>() };
-        let Some(window) = view.window() else {
-            return false;
-        };
-        let Some(controls) = &app.traffic_lights.native else {
-            return false;
-        };
-        let (Some(first), Some(last)) = (controls.buttons.first(), controls.buttons.last()) else {
-            return false;
-        };
-        if first.isHidden() {
-            return false;
+    /// Read back AppKit's own button rendering with the window hidden.
+    /// Each button must be reachable directly from outside the group.
+    pub(super) fn check_hover(app: &App) {
+        assert!(crate::background_check::enabled());
+        let controls = app.traffic_lights.native.as_ref().expect("traffic lights");
+        let group = &controls.titlebar;
+        let area = group.ivars().tracking.borrow().clone().expect("group tracking");
+        assert!(group.trackingAreas().iter().any(|a| std::ptr::eq(&*a, &*area)));
+        assert!(area.options().contains(Tracking::MouseEnteredAndExited | Tracking::ActiveAlways));
+        assert!(area.rect().size.width < group.bounds().size.width);
+        let render = || controls.buttons.iter().map(|b| {
+            let bounds = b.bounds();
+            let pixels = b.bitmapImageRepForCachingDisplayInRect(bounds).unwrap();
+            b.cacheDisplayInRect_toBitmapImageRep(bounds, &pixels);
+            pixels.TIFFRepresentation().unwrap().to_vec()
+        }).collect::<Vec<_>>();
+        group.tracking_event(Some(&area), false);
+        let rest = render();
+        for (i, button) in controls.buttons.iter().enumerate() {
+            let r = button.frame();
+            let center = NSPoint::new(r.origin.x+r.size.width/2.0, r.origin.y+r.size.height/2.0);
+            assert!(inside_rect(area.rect(), center), "button {i} outside group");
+            group.tracking_event(Some(&area), true);
+            let hot = render();
+            for (j, (a, b)) in rest.iter().zip(&hot).enumerate() {
+                assert!(a != b, "enter {i} did not redraw native button {j}");
+            }
+            group.tracking_event(Some(&area), false);
+            assert!(render() == rest, "stale hover after leaving button {i}");
         }
-        // Crossing from winit into an AppKit button sends CursorLeft. Keep a
-        // compact header open while the pointer is inside the native group.
-        let first = first.convertRect_toView(first.bounds(), None);
-        let last = last.convertRect_toView(last.bounds(), None);
-        let point = window.mouseLocationOutsideOfEventStream();
-        point.x >= first.origin.x - 2.0
-            && point.x <= last.origin.x + last.size.width + 2.0
-            && point.y >= first.origin.y - 2.0
-            && point.y <= first.origin.y + first.size.height + 2.0
+        eprintln!("TRAFFIC HOVER PASSED");
     }
 
     pub(super) fn check(app: &App) {
@@ -377,12 +448,6 @@ mod native {
         };
         let buttons = &controls.buttons;
         let titlebar = &controls.titlebar;
-        let hovered = hovered(app);
-        if titlebar.ivars().hovered.replace(hovered) != hovered {
-            for button in buttons {
-                NSView::setNeedsDisplay(button, true);
-            }
-        }
         // Match the shell's appearance without changing application-wide appearance.
         let name = unsafe {
             if app.theme.mode == nus_render::Mode::Ink {
@@ -417,7 +482,8 @@ mod native {
         if titlebar.isHidden() == visible {
             titlebar.setHidden(!visible);
         }
-        if fullscreen {
+        if !visible {
+            titlebar.track(None);
             return;
         }
 
@@ -458,6 +524,20 @@ mod native {
                 button.setFrameOrigin(origin);
             }
         }
+        let mut bounds = buttons[0].frame();
+        for button in &buttons[1..] {
+            let frame = button.frame();
+            let x = frame.origin.x.min(bounds.origin.x);
+            let y = frame.origin.y.min(bounds.origin.y);
+            bounds.size.width = (bounds.origin.x + bounds.size.width).max(frame.origin.x + frame.size.width) - x;
+            bounds.size.height = (bounds.origin.y + bounds.size.height).max(frame.origin.y + frame.size.height) - y;
+            bounds.origin = NSPoint::new(x, y);
+        }
+        bounds.origin.x -= 2.0;
+        bounds.origin.y -= 2.0;
+        bounds.size.width += 4.0;
+        bounds.size.height += 4.0;
+        titlebar.track(Some(bounds));
     }
 }
 

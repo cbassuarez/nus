@@ -43,6 +43,7 @@ impl Dock {
     /// Install the correct, pre-rendered icon before PATH, CEF and GPU setup.
     /// Launch Services uses the same artwork from the bundle before main runs.
     pub fn bootstrap() -> Self {
+        if crate::background_check::enabled() { return Self::default(); }
         let mut dock = Self::default();
         #[cfg(target_os = "macos")]
         if objc2::MainThreadMarker::new().is_some() {
@@ -55,6 +56,7 @@ impl Dock {
     }
 
     pub fn begin_launch(&mut self, reduced: bool) {
+        if crate::background_check::enabled() { return; }
         #[cfg(target_os = "macos")]
         if crate::app_icon::mercury() {
             self.launch = None;
@@ -73,6 +75,7 @@ impl Dock {
     /// The window is ready; finish the current font cycle without delaying it
     /// or requesting another native bounce.
     pub fn finish_launch(&mut self) {
+        if crate::background_check::enabled() { return; }
         #[cfg(target_os = "macos")]
         if let Some(launch) = &mut self.launch {
             launch.ready();
@@ -84,6 +87,7 @@ impl Dock {
     /// it installed until process teardown can expose the Dock's cached fallback.
     /// `None` restores the signed bundle's canonical, multi-resolution artwork.
     pub fn prepare_quit(&mut self) {
+        if crate::background_check::enabled() { return; }
         if std::mem::replace(&mut self.quitting, true) {
             return;
         }
@@ -110,6 +114,7 @@ impl Dock {
 
     /// Called on the event-loop thread. No new icon work while idle.
     pub fn tick(&mut self, signal: nus_render::Color, reduced: bool, focused: bool) {
+        if crate::background_check::enabled() { return; }
         if self.quitting {
             return;
         }
@@ -204,6 +209,7 @@ impl Dock {
         reduced: bool,
         focused: bool,
     ) {
+        if crate::background_check::enabled() { return; }
         if self.quitting {
             return;
         }

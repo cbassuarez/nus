@@ -19,6 +19,7 @@ impl Foreground {
         { Self::default() }
     }
     pub fn restore(&self) {
+    if crate::background_check::enabled() { return; }
         #[cfg(target_os = "macos")]
         if let Some(app) = &self.app {
             #[allow(deprecated)]
@@ -52,6 +53,7 @@ pub fn configure(window: &Window) {
 /// Winit's set_visible(true) makes an AppKit window key. Passive status and
 /// backdrop windows must be ordered forward without taking keyboard focus.
 pub fn show_passive(window: &Window) {
+    if crate::background_check::enabled() { return; }
     #[cfg(target_os="macos")]
     {
         use objc2_app_kit::NSView;
@@ -184,5 +186,6 @@ pub fn can_hide() -> bool { !wayland() }
 /// Scripted captures normally avoid changing focus. Native QA can opt in
 /// while retaining its isolated profile and bounded scripted lifetime.
 pub fn interactive() -> bool {
+    if crate::background_check::enabled() { return false; }
     std::env::var_os("NUS_SHOT").is_none() || std::env::var_os("NUS_SHOT_INTERACTIVE").is_some()
 }

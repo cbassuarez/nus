@@ -174,8 +174,8 @@ impl App {
         h.hiding = false;
         h.visible = true;
         h.slide.go(1.0, d);
-        h.window.set_visible(true);
-        if crate::hatch_native::interactive() { h.window.focus_window(); }
+        crate::background_check::show(&h.window);
+        if crate::hatch_native::interactive() { crate::background_check::focus(&h.window); }
         self.hatch_shade();
         self.hatch_layout();
         self.dirty = true;
@@ -412,8 +412,8 @@ impl App {
         self.hide_hatch_inner(false);
         self.activate(i);
         self.hatch_state.main_hidden = false;
-        self.window.set_visible(true);
-        if crate::hatch_native::interactive() { self.window.focus_window(); }
+        crate::background_check::show(&self.window);
+        if crate::hatch_native::interactive() { crate::background_check::focus(&self.window); }
         self.play_event("toggle");
         self.layout();
         self.dirty = true;
@@ -476,7 +476,7 @@ impl App {
         // the summons settling, not the user leaving: take focus back.
         let settling = self.hatch_state.summoned.is_some_and(|t| crate::clock::since(t) < std::time::Duration::from_millis(700));
         if !f && settling && h.visible && !h.hiding {
-            if crate::hatch_native::interactive() { h.window.focus_window(); }
+            if crate::hatch_native::interactive() { crate::background_check::focus(&h.window); }
         } else if !f && autohide && !h.pinned && h.visible && !h.hiding && h.lip_drag.is_none() && h.frame_drag.is_none() {
             self.hide_hatch_inner(false);
         }
@@ -733,7 +733,7 @@ impl App {
             self.hatch_shade();
         }
         let chord = self.behavior.hatch_hotkey;
-        if (self.ordinal == 0 || self.hotkey.is_some()) && self.hotkey.as_ref().is_none_or(|k| k.chord != chord) {
+        if !crate::background_check::enabled() && (self.ordinal == 0 || self.hotkey.is_some()) && self.hotkey.as_ref().is_none_or(|k| k.chord != chord) {
             self.hotkey = None;
             self.hotkey = Some(crate::hotkey::Hotkey::register(chord, self.proxy.clone()));
         }

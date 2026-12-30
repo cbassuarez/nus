@@ -177,9 +177,11 @@ let isolated=null,marks=[];
 const mark=(node,name)=>{if(!node.classList.contains(name)){node.classList.add(name);marks.push([node,name])}};
 const restore=()=>{for(const [node,name]of marks)node.classList.remove(name);marks=[];isolated=null};
 window.__nusPip=on=>{
+ if(on)n.pin?.(true);
  const v=on?n.selectedVideo():null;
  if(on&&v===isolated&&v?.isConnected&&marks.every(([node,name])=>node.classList.contains(name)))return;
- restore();if(!v)return;
+ restore();if(!on)n.pin?.(false);
+ if(!v)return;
  let node=v,doc=v.ownerDocument;
  mark(v,'__nus-pip-video');
  while(doc){
@@ -220,6 +222,8 @@ const POLL_AT_HOME: &str = concat!("(()=>{const d=document.documentElement;if(d&
 pub struct Poll {
     pub report: String,
     pub pip: bool,
+    /// The document that produced this media report, even without a usable icon.
+    pub document: Option<String>,
     pub icon: Option<PageIcon>,
 }
 
@@ -234,12 +238,13 @@ pub struct PageIcon {
 pub fn read_poll(answer: &str) -> Option<Poll> {
     let v: serde_json::Value = serde_json::from_str(answer).ok()?;
     let report = v.get("r")?.as_str()?.to_string();
+    let document = v.get("document").and_then(|v| v.as_str())
+        .filter(|id| !id.is_empty() && id.len() <= 128);
     let icon = (|| {
         let page = v.get("url")?.as_str()?;
         let parsed = url::Url::parse(page).ok()?;
         if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() { return None; }
-        let document = v.get("document")?.as_str()?;
-        if document.is_empty() || document.len() > 128 { return None; }
+        let document = document?;
         let declared = v.get("icon").and_then(|i| i.as_str()).unwrap_or("");
         // WebKit resolves the link against document.baseURI. Resolve again
         // for older reports, and use the browser convention when absent.
@@ -250,7 +255,7 @@ pub fn read_poll(answer: &str) -> Option<Poll> {
         if icon.as_str().len() > 256 * 1024 { return None; }
         Some(PageIcon { page: page.into(), document: document.into(), url: icon.into() })
     })();
-    Some(Poll { report, pip: v.get("pip").and_then(|p| p.as_bool()).unwrap_or(false), icon })
+    Some(Poll { report, pip: v.get("pip").and_then(|p| p.as_bool()).unwrap_or(false), document: document.map(str::to_owned), icon })
 }
 
 pub use imp::*;
@@ -537,6 +542,45 @@ mod imp {
             }
         }
 
+        pub fn visible_at_home(&self) -> bool {
+            self.at_home().is_some() && !self.clip.isHidden() && self.clip.window().is_some()
+        }
+
+        /// Keep the live WKWebView (including its history and form values)
+        /// when a little window becomes a normal tab. WebKit owns the view
+        /// in element fullscreen, so wait until it has handed it back.
+        pub fn rehome(&mut self, window: &winit::window::Window) -> bool {
+            let Some(host) = view_of(window) else { return false };
+            if self.at_home().is_none() { return false; }
+            self.show(false);
+            self.clip.removeFromSuperview();
+            host.addSubview(&self.clip);
+            self.home = host;
+            true
+        }
+
+        /// WebKit has its own responder. Never send Edit to a different
+        /// pane, the blank Chromium document, or a picture-in-picture view.
+        pub fn edit(&self, command: crate::application_menu::Command) -> bool {
+            use crate::application_menu::Command::*;
+            if !self.visible_at_home() { return false; }
+            let Some(responder) = self.view.window().and_then(|w| w.firstResponder()) else { return false };
+            if !responder.downcast_ref::<NSView>().is_some_and(|v| v.isDescendantOf(&self.clip)) {
+                return false;
+            }
+            let action = match command {
+                Undo => objc2::sel!(undo:),
+                Redo => objc2::sel!(redo:),
+                Cut => objc2::sel!(cut:),
+                Copy => objc2::sel!(copy:),
+                Paste => objc2::sel!(paste:),
+                SelectAll => objc2::sel!(selectAll:),
+                _ => return false,
+            };
+            // SAFETY: these standard AppKit actions take an optional sender.
+            unsafe { responder.tryToPerform_with(action, None) }
+        }
+
         /// Ask the tracker what it saw, a few times a second; the answer
         /// arrives on a later tick, for `take_report`.
         pub fn poll(&self) {
@@ -709,8 +753,18 @@ mod imp {
         pub fn forward(&self) {
             unsafe { self.view.goForward() };
         }
-        pub fn reload(&self) {
-            unsafe { self.view.reload() };
+        pub fn zoom_percent(&self) -> u32 {
+            (unsafe { self.view.pageZoom() } * 100.0).round() as u32
+        }
+        pub fn set_zoom(&self, percent: u32) {
+            if !self.in_pip() {
+                unsafe { self.view.setPageZoom(percent.clamp(25, 500) as f64 / 100.0) };
+            }
+        }
+        pub fn reload(&self, ignore_cache: bool) {
+            unsafe {
+                if ignore_cache { self.view.reloadFromOrigin(); } else { self.view.reload(); }
+            }
         }
     }
 
@@ -743,6 +797,9 @@ mod imp {
         pub fn load(&self, _url: &str) {}
         pub fn place(&self, _page: nus_render::Rect, _shown: nus_render::Rect) {}
         pub fn show(&self, _on: bool) {}
+        pub fn visible_at_home(&self) -> bool { false }
+        pub fn rehome(&mut self, _window: &winit::window::Window) -> bool { false }
+        pub fn edit(&self, _command: crate::application_menu::Command) -> bool { false }
         pub fn poll(&self) {}
         pub fn take_report(&self) -> Option<String> { None }
         pub fn eval(&self, _js: &str) {}
@@ -758,7 +815,9 @@ mod imp {
         pub fn can_go_forward(&self) -> bool { false }
         pub fn back(&self) {}
         pub fn forward(&self) {}
-        pub fn reload(&self) {}
+        pub fn zoom_percent(&self) -> u32 { 100 }
+        pub fn set_zoom(&self, _percent: u32) {}
+        pub fn reload(&self, _ignore_cache: bool) {}
     }
 }
 
@@ -810,9 +869,19 @@ mod tests {
         let poll = read_poll(r#"{"r":"{\"v\":null,\"top\":true}","pip":true}"#).unwrap();
         assert_eq!(poll.report, r#"{"v":null,"top":true}"#);
         assert!(poll.pip);
-        assert_eq!(read_poll(r#"{"r":"","pip":false}"#), Some(Poll { report: String::new(), pip: false, icon: None }));
+        assert_eq!(read_poll(r#"{"r":"","pip":false}"#), Some(Poll { report: String::new(), pip: false, document: None, icon: None }));
         assert_eq!(read_poll("not json"), None);
         assert_eq!(read_poll(r#"{"pip":true}"#), None);
+    }
+
+    #[test]
+    fn media_can_detect_a_reload_even_if_webkit_rejects_the_favicon() {
+        let poll = |id| read_poll(&serde_json::json!({"r":"", "url":"https://watch.example/",
+            "document":id, "icon":"blob:https://watch.example/icon"}).to_string()).unwrap();
+        let first = poll("1234.5");
+        assert!(first.icon.is_none());
+        assert_eq!(first.document.as_deref(), Some("1234.5"));
+        assert_ne!(first.document, poll("5678.9").document);
     }
 
     #[test]

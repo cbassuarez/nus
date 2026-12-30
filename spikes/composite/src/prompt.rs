@@ -439,15 +439,21 @@ impl App {
         if let Some(url) = q.strip_prefix("pin ").map(str::trim).filter(|s| pinnable(s)) {
             return Some(row(format!("Pin to sidebar · {url}"), Action::PinUrl(url.into())));
         }
-        if let Some(url) = q
+        if let Some(choice) = new_tab_choice(q) {
+            return Some(row(choice.describe(&self.behavior), Action::SetStart(choice)));
+        }
+        if let Some(typed) = q
             .strip_prefix("home ")
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            return Some(row(
-                format!("Set startup website · {url}"),
-                Action::SetHome(url.into()),
-            ));
+            return Some(match crate::links::home_address(typed) {
+                Some(url) => row(format!("Set startup website · {url}"), Action::SetHome(url)),
+                None => row(
+                    format!("“{typed}” is not a web address · try home example.com, or new tab home"),
+                    Action::SettingsAt(crate::settings::SEC_STARTUP, None),
+                ),
+            });
         }
         // `search https://example.com/?q=%s`: a search engine of your own.
         if let Some(template) = q
@@ -874,6 +880,101 @@ mod tests {
         for cmd in ["./build.sh", "~/bin/x", "/usr/bin/env", "ls -la", "cat a | grep b", "make && make install", "FOO=1 cargo run", "$EDITOR notes"] {
             assert!(shell_syntax(cmd), "{cmd}");
         }
+    }
+}
+
+/// What ⌘T (New Tab) opens, as typed at the prompt: `new tab home`,
+/// `new tab palette`, `new tab shell`, `new tab last`, `new tab layout
+/// [name]` or `new tab <address>`. This is the START PAGE setting, which
+/// launch shares, in one line.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum StartChoice {
+    Then(crate::settings::Then),
+    /// A saved layout by name; empty for the first one saved.
+    Layout(String),
+    /// A website, already checked (`links::home_address`).
+    Website(String),
+    /// `new tab` alone, or something it does not know: show the choices.
+    Help(String),
+}
+
+impl StartChoice {
+    pub(crate) fn describe(&self, b: &crate::settings::Behavior) -> String {
+        use crate::settings::Then;
+        match self {
+            StartChoice::Then(Then::Prompt) => "New tab opens Home · the prompt".into(),
+            StartChoice::Then(Then::Palette) => "New tab opens the command palette only".into(),
+            StartChoice::Then(Then::Shell) => "New tab opens a shell".into(),
+            StartChoice::Then(Then::LastPage) => "New tab reopens your last web page".into(),
+            StartChoice::Then(other) => format!("New tab opens {other:?}"),
+            StartChoice::Layout(name) if name.is_empty() => "New tab opens your saved layout".into(),
+            StartChoice::Layout(name) => format!("New tab opens the layout {name}"),
+            StartChoice::Website(url) => format!("New tab opens {url}"),
+            StartChoice::Help(typed) if typed.is_empty() => format!("New tab opens {} now · type new tab home, palette, shell, last, layout or an address", start_words(b)),
+            StartChoice::Help(typed) => format!("“{typed}” is not a new-tab choice · home, palette, shell, last, layout or an address"),
+        }
+    }
+}
+
+/// What New Tab opens now, in words for the prompt and Settings.
+pub(crate) fn start_words(b: &crate::settings::Behavior) -> String {
+    use crate::settings::Then;
+    match b.then {
+        Then::Prompt | Then::Restore => "Home · the prompt".into(),
+        Then::Palette => "the command palette".into(),
+        Then::Shell => "a shell".into(),
+        Then::LastPage => "your last web page".into(),
+        Then::Layout if b.then_layout.is_empty() => "your first saved layout".into(),
+        Then::Layout => format!("the layout {}", b.then_layout),
+        Then::HomePage => match crate::links::home_address(&b.home_url) {
+            Some(url) => url,
+            None => "Home · the prompt (the saved address is not a web address)".into(),
+        },
+    }
+}
+
+pub(crate) fn new_tab_choice(q: &str) -> Option<StartChoice> {
+    use crate::settings::Then;
+    let q = q.trim();
+    let lower = q.to_lowercase();
+    let rest = ["new tab", "newtab", "cmd t", "cmd+t", "⌘t"].iter().find_map(|verb| {
+        let tail = lower.strip_prefix(verb)?;
+        (tail.is_empty() || tail.starts_with(' ')).then(|| q[q.len() - tail.len()..].trim())
+    })?;
+    let word = rest.to_lowercase();
+    Some(match word.as_str() {
+        "" => StartChoice::Help(String::new()),
+        "home" | "prompt" | "home prompt" => StartChoice::Then(Then::Prompt),
+        "palette" | "palette only" | "command palette" => StartChoice::Then(Then::Palette),
+        "shell" | "terminal" => StartChoice::Then(Then::Shell),
+        "last" | "last page" => StartChoice::Then(Then::LastPage),
+        "layout" => StartChoice::Layout(String::new()),
+        _ if word.starts_with("layout ") => StartChoice::Layout(rest["layout ".len()..].trim().to_string()),
+        _ => match crate::links::home_address(rest) {
+            Some(url) => StartChoice::Website(url),
+            None => StartChoice::Help(rest.to_string()),
+        },
+    })
+}
+
+#[cfg(test)]
+mod start_choice_tests {
+    use super::{new_tab_choice, StartChoice};
+    use crate::settings::Then;
+
+    #[test]
+    fn new_tab_choices_parse() {
+        assert_eq!(new_tab_choice("new tab home"), Some(StartChoice::Then(Then::Prompt)));
+        assert_eq!(new_tab_choice("New Tab Palette"), Some(StartChoice::Then(Then::Palette)));
+        assert_eq!(new_tab_choice("newtab shell"), Some(StartChoice::Then(Then::Shell)));
+        assert_eq!(new_tab_choice("cmd+t last"), Some(StartChoice::Then(Then::LastPage)));
+        assert_eq!(new_tab_choice("new tab layout Work Stuff"), Some(StartChoice::Layout("Work Stuff".into())));
+        assert_eq!(new_tab_choice("new tab layout"), Some(StartChoice::Layout(String::new())));
+        assert_eq!(new_tab_choice("new tab example.com"), Some(StartChoice::Website("https://example.com".into())));
+        assert_eq!(new_tab_choice("new tab"), Some(StartChoice::Help(String::new())));
+        assert_eq!(new_tab_choice("new tab set home"), Some(StartChoice::Help("set home".into())));
+        assert_eq!(new_tab_choice("new tabs are great"), None);
+        assert_eq!(new_tab_choice("github.com"), None);
     }
 }
 

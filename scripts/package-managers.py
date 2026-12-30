@@ -42,7 +42,7 @@ def homebrew(manifest):
     version = manifest['version'].removeprefix('v')
     token = 'nus@preview' if preview(manifest) else 'nus'
     other = 'nus' if preview(manifest) else 'nus@preview'
-    pattern = r'^v?(\d+(?:\.\d+)+-preview\.\d+)$' if preview(manifest) else r'^v?(\d+(?:\.\d+)+)$'
+    pattern = r'^v?(\d+(?:\.\d+)+-(?:preview|rc)\.\d+)$' if preview(manifest) else r'^v?(\d+(?:\.\d+)+)$'
     # Gatekeeper refuses an ad-hoc signed app that carries Homebrew's quarantine
     # flag ("damaged"). Notarized builds keep it; only ad-hoc previews drop it.
     quarantine = '' if mac['signing'] == 'notarized' else f'''

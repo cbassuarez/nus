@@ -61,6 +61,31 @@ videos=[v,active];transport.report();assert.equal(transport.selectedVideo(),acti
 active.style={visibility:'hidden'};transport.report();assert.equal(transport.selectedVideo(),v,'hidden videos do not steal the player');
 console.log('PASS controls: absolute DVR gap seeks, bounded frame steps, immediate mute, invalid volume, visible active selection');
 
+{
+  const movie=video({paused:false,currentTime:11,getBoundingClientRect:()=>({left:20,top:10,width:320,height:180})});
+  const preview=video({mediaKeys:{}}); // A larger player, even using the same URL.
+  videos=[movie,preview];transport.report();transport.pin(true);
+  transport.toggle();preview.paused=false;listeners.play();
+  assert.equal(transport.selectedVideo(),movie,'pause must not transfer PiP to a playing preview');
+  const state=reports.at(-1);
+  assert.deepEqual([state.v.paused,state.v.x,state.v.w,state.v.t],[true,20,320,11]);
+  assert.equal(state.playing,true,'page playback still includes the preview');
+  assert.equal(state.drm,true,'all videos still contribute to the document protection flag');
+  transport.seek(6);assert.equal(movie.currentTime,17);assert.equal(preview.currentTime,30);
+  movie.readyState=0;listeners.emptied();transport.pin(true);
+  assert.equal(transport.selectedVideo(),null,'repeated pin during a metadata gap cannot select another video');
+  movie.readyState=4;listeners.loadedmetadata();assert.equal(transport.selectedVideo(),movie);
+  movie.isConnected=false;videos=[preview];transport.seek(8); // Before the next polling tick.
+  transport.pin(true);transport.report();
+  assert.equal(transport.selectedVideo(),null);assert.equal(reports.at(-1).v,null);
+  assert.equal(preview.currentTime,30,'a replacement with the same URL never receives a pinned command');
+  transport.pin(false);
+  assert.equal(transport.selectedVideo(),preview);assert.equal(reports.at(-1).v.t,30);
+  assert.equal(reports.at(-1).controlError,null,'unpin clears unavailable state');
+  transport.seek(4);assert.equal(preview.currentTime,34);
+}
+console.log('PASS PiP pins the player across pause, other playback, metadata gaps and removal, then releases it');
+
 // The main tracker also serves WebKit, where injection is main-frame only.
 // It must reach same-origin child media and report top-page crop coordinates.
 const top=context.window;top.innerWidth=960;top.innerHeight=540;
@@ -78,7 +103,15 @@ assert.equal(transport.selectedVideo(),nested);assert.deepEqual([report.x,report
 transport.seek(7);assert.equal(nested.currentTime,37,'main-world command reaches selected nested video');
 outer.getBoundingClientRect=()=>({left:100,top:50,width:1280,height:800});transport.report();report=reports.at(-1).v;
 assert.deepEqual([report.x,report.y,report.w,report.h],[184,104,400,200],'frame borders and CSS scaling compose');
-videos=[video()];assert.notEqual(transport.selectedVideo(),nested,'detached iframe cannot keep a still-connected child document selected');
+transport.pin(true);videos=[video()];
+assert.equal(transport.selectedVideo(),null,'a detached iframe does not transfer PiP to the parent player');
+videos=[outer];transport.report();assert.equal(transport.selectedVideo(),nested,'reattaching the pinned element restores it');
+transport.pin(false);videos=[video()];assert.notEqual(transport.selectedVideo(),nested,'detached iframe cannot keep a still-connected child document selected');
+const visible=video({getBoundingClientRect:()=>({left:20,top:10,width:160,height:90})});
+nested.getBoundingClientRect=()=>({left:310,top:5,width:200,height:100});
+videos=[outer,visible];transport.report();
+assert.equal(transport.selectedVideo(),visible,'a larger video wholly clipped by its iframe cannot hide the available player');
+assert.equal(reports.at(-1).v.w,160);
 const inaccessible={tagName:'IFRAME',get contentDocument(){throw new Error('cross origin');}};
 videos=[inaccessible];assert.doesNotThrow(()=>transport.report());assert.equal(reports.at(-1).v,null);
 v=video({ownerDocument:{defaultView:{top,parent:top,frameElement:null}},paused:false,mediaKeys:{}});videos=[v];transport.report();
@@ -96,6 +129,37 @@ v.webkitAudioDecodedByteCount=0;transport.report();assert.equal(reports.at(-1).v
 v.webkitAudioDecodedByteCount=1024;transport.report();assert.equal(reports.at(-1).v.audible,true);
 console.log('PASS automatic PiP excludes muted, zero-volume and known audio-free previews');
 
+// Drive the debounced skip directly. Resolve/reject the old player operation
+// between key presses, with no dependency on real time or a streaming site.
+(async()=>{
+  let id=0;
+  const timers=new Map(), events={}, reports=[];
+  const window={nusVideo:s=>reports.push(JSON.parse(s))};window.top=window;
+  const v=video({currentSrc:'',srcObject:{},addEventListener:(name,f)=>events[name]=f,
+    removeEventListener:(name,f)=>{if(events[name]===f)delete events[name]}});
+  const document={querySelectorAll:()=>[v],querySelector:()=>v,addEventListener(){}};
+  vm.runInNewContext(source,{...context,window,document,addEventListener(){},
+    setTimeout(f,delay){timers.set(++id,{f,delay});return id},clearTimeout:id=>timers.delete(id)});
+  const flush=()=>{for(const [key,{f,delay}] of timers)if(delay<=100){timers.delete(key);f();}};
+  const n=window.__nus;
+  n.pin(true);n.skip(10);v.srcObject={};flush();
+  assert.equal(v.currentTime,30,'a replacement MediaStream must not receive a queued skip');
+  n.skip(10);events.emptied?.();flush();
+  assert.equal(v.currentTime,30,'reloading the same URL cancels the old seek');
+  let reject;
+  const seeks=[];
+  n.skipPlayer=()=>({key:v,time:()=>30,paused:()=>true,valid:()=>true,clamp:t=>t,
+    seek(t){seeks.push(t);return new Promise((_,no)=>{reject=no;});}});
+  n.skip(10);flush();
+  n.skip(10);reject(new Error('interrupted by next seek'));
+  await Promise.resolve();await Promise.resolve();
+  flush();
+  assert.deepEqual(seeks,[40,50],'a late rejection cannot cancel the next skip');
+  assert.equal(reports.at(-1).controlError,null);
+  n.pin(false);
+  console.log('PASS interrupted skips: same-element stream replacement, reload, superseded seek rejection');
+})().catch(error=>{console.error(error);process.exitCode=1;});
+
 (async()=>{
   v=video({play(){return Promise.reject(Object.assign(new Error('denied'),{name:'NotAllowedError'}));}});videos=[v];transport.report();
   transport.toggle();await Promise.resolve();assert.equal(reports.at(-1).controlError,'play-blocked','play rejection reaches native UI');
@@ -109,6 +173,14 @@ console.log('PASS automatic PiP excludes muted, zero-volume and known audio-free
   v=video({get currentTime(){return 10},set currentTime(_){throw new Error('metadata changing')}});videos=[v];transport.report();
   assert.doesNotThrow(()=>transport.seekTo(.5));assert.equal(reports.at(-1).controlError,'seek-failed');
   assert.doesNotThrow(()=>transport.step(1));assert.equal(reports.at(-1).controlError,'seek-failed');
+  const old=video({play(){return new Promise((_,no)=>{reject=no;});}});
+  videos=[old];transport.report();
+  assert.equal(reports.at(-1).controlError,null,'a replacement player does not inherit the old seek error');
+  transport.toggle();
+  videos.push(video({paused:false,currentTime:85}));transport.report();
+  reject(new Error('old player blocked'));await Promise.resolve();
+  assert.equal(reports.at(-1).v.t,85);
+  assert.equal(reports.at(-1).controlError,null,'a pending error belongs only to the player that issued it');
   console.log('PASS failure reporting: blocked/synchronous play, recovery, superseded promises, seek/step metadata races');
 
   const diagnosticReports=[],configurations=[{secretLicenseHint:'never serialize me'}];let received,resolveAccess,rejectAccess;
@@ -152,7 +224,7 @@ console.log('PASS automatic PiP excludes muted, zero-volume and known audio-free
   const topDoc=doc(), wrapper=new Element(topDoc,topDoc.body), first=new NativeVideo(topDoc,wrapper), second=new NativeVideo(topDoc,wrapper);
   wrapper.classList.add('__nus-pip-branch');
   let selected=second, reports=0, delegated=[],fallbacks=[],failures=[];
-  const native={selectedVideo:()=>selected,report:()=>reports++,cancelSkip(){},command(action,failure){delegated.push(failure);try{return action(selected)}catch(_){failures.push(failure)}}};
+  const native={selectedVideo:()=>selected,pin(){},report:()=>reports++,cancelSkip(){},command(action,failure){delegated.push(failure);try{return action(selected)}catch(_){failures.push(failure)}}};
   for(const name of ['toggle','seek','seekTo','step']) native[name]=(...args)=>fallbacks.push([name,...args]);
   const window={__nus:native};
   vm.runInNewContext(nativeSource,{window,document:topDoc,HTMLVideoElement:NativeVideo,DOMException});

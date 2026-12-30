@@ -1,0 +1,15 @@
+tab {fixture}/media.html?left
+wait 1450
+tab {fixture}/media.html?right
+wait 1650
+pane join 1
+wait 600
+assertlayout active=1 split=yes focus=right
+eval document.querySelector('input').onclick=()=>v.requestFullscreen();'ready'
+awaitreply ready
+pagepoint 60 40
+wait 1350
+assertlayout solo=yes
+pane kill right
+wait 1200
+assertlayout solo=no

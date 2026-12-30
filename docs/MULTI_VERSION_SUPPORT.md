@@ -6,9 +6,8 @@ line receives security, data-loss and major regression fixes for 30 days from
 the successor's promotion. Another feature promotion must wait out that overlap.
 Archived downloads are not a promise of ongoing maintenance.
 
-`release-support.json` is the reviewed promotion ledger. It deliberately starts
-without invented stable release dates. Register the first stable line when it
-actually ships. `scripts/release-support.py` rejects stable publication outside
+`release-support.json` is the reviewed promotion ledger. The first stable line
+is 0.0, beginning with v0.0.3. `scripts/release-support.py` rejects stable publication outside
 the maintained lines, overlapping promotions, and future promotion dates.
 Previous-line patches never become GitHub's `latest` release. Preview remains
 opt-in through a separately installed Preview build and profile.
@@ -176,8 +175,7 @@ shell. Run composite tests separately with the repository CEF environment.
 Run `python3 scripts/test-release.py` and
 `python3 -m unittest discover -s scripts/tests -p test_release_support.py`.
 
-The release-support ledger needs its first real promotion entry before stable
-publication. LTS, percentage rollout, automatic rollback, cross-machine recovery,
+LTS, percentage rollout, automatic rollback, cross-machine recovery,
 and a signed independently verified Linux update manifest remain separate work.
 
 ### Implementation verification, 2026-09-23

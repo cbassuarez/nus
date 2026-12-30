@@ -1,0 +1,22 @@
+tab {fixture}/media.html?left
+wait 1450
+tab {fixture}/media.html?right
+wait 1600
+pane join 1
+wait 520
+assertlayout tabs=2 active=1 split=yes focus=right
+pagepoint 60 40
+key x
+wait 350
+eval input.value
+awaitreply x
+focus left
+wait 150
+key cmd+w
+wait 900
+assertdialog Leave
+key esc
+wait 450
+assertnodialog
+eval input.value
+awaitreply x

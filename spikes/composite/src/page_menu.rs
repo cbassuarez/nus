@@ -7,7 +7,7 @@ use crate::app::{App, Pane};
 use crate::browser::{self, Media};
 use cef::ImplRunContextMenuCallback;
 use std::{sync::atomic::{AtomicU64, Ordering}, time::Instant};
-use winit::{event::{ElementState, MouseButton, MouseScrollDelta}, keyboard::{Key, NamedKey}};
+use winit::{event::{ElementState, MouseButton, MouseScrollDelta}, keyboard::{Key, ModifiersState, NamedKey, PhysicalKey}};
 
 #[path = "context_menu_model.rs"]
 mod model;
@@ -80,11 +80,123 @@ impl PageMenu {
     fn cancel(self) {
         if let Source::Page(cb) = self.source { cb.cancel(); }
     }
+
+    fn hit_at(&self, x: f32, y: f32) -> Option<i32> {
+        self.hits.iter().find(|(rect, _)| rect.contains(x, y)).map(|(_, id)| *id)
+    }
+
+    fn scroll_by(&mut self, dy: f32) {
+        self.scroll = (self.scroll - dy).clamp(0.0, self.scroll_max);
+        self.keyboard = false; self.selected = None; self.reveal = false;
+        // Hits describe the last frame, not the new scroll offset.
+        self.hits.clear();
+    }
+
+    // The ordinary menu's keyboard behavior is identical in both windows.
+    fn navigate(&mut self, ev: &crate::app::KeyIn, mods: ModifiersState) -> (bool, Option<i32>) {
+        self.keyboard = true;
+        self.reveal = true;
+        let mut pick = None;
+        let mut close = false;
+        match &ev.logical_key {
+            Key::Named(NamedKey::Escape | NamedKey::Tab) => close = true,
+            Key::Named(NamedKey::ArrowDown) => self.selected = model::step(&self.items, self.selected, false),
+            Key::Named(NamedKey::ArrowUp) => self.selected = model::step(&self.items, self.selected, true),
+            Key::Named(NamedKey::Home) => self.selected = model::edge(&self.items, false),
+            Key::Named(NamedKey::End) => self.selected = model::edge(&self.items, true),
+            Key::Named(NamedKey::Enter | NamedKey::Space) if !ev.repeat => pick = self.selected,
+            Key::Character(text) if !mods.control_key() && !mods.super_key() && !mods.alt_key() => {
+                let now = crate::clock::now();
+                if now.saturating_duration_since(self.typed).as_millis() >= 700 { self.query.clear(); }
+                let remaining = 64 - self.query.chars().count().min(64);
+                self.query.extend(text.chars().filter(|c| !c.is_control()).take(remaining));
+                self.typed = now;
+                self.selected = model::prefix(&self.items, self.selected, &self.query);
+            },
+            _ => {},
+        }
+        (close, pick)
+    }
+}
+
+/// Little owns its callback and matching releases even while a menu is
+/// open in the main window. Its page does not have a main-window tab id.
+#[derive(Default)]
+pub struct LittleMenu {
+    menu: Option<PageMenu>,
+    buttons: std::collections::HashSet<MouseButton>,
+    keys: std::collections::HashSet<PhysicalKey>,
+}
+
+impl Drop for LittleMenu {
+    fn drop(&mut self) { self.close(); }
+}
+
+impl LittleMenu {
+    pub(crate) fn is_open(&self) -> bool { self.menu.is_some() }
+
+    pub(crate) fn close(&mut self) {
+        if let Some(menu) = self.menu.take() { menu.cancel(); }
+        self.buttons.clear();
+        self.keys.clear();
+    }
+
+    fn finish(&mut self, pick: Option<i32>) {
+        let Some(menu) = self.menu.take() else { return };
+        if let Source::Page(cb) = menu.source {
+            if let Some(id) = pick.filter(|id| model::enabled(&menu.items, *id)) {
+                cb.cont(id, cef::EventFlags::default());
+            } else {
+                cb.cancel();
+            }
+        }
+    }
+
+    pub(crate) fn mouse(&mut self, button: MouseButton, state: ElementState, (x, y): (f32, f32)) -> bool {
+        if state == ElementState::Released { return self.buttons.remove(&button) || self.is_open(); }
+        let Some(menu) = &self.menu else { return false };
+        self.buttons.insert(button);
+        let pick = if button == MouseButton::Left { menu.hit_at(x, y) } else { None };
+        self.finish(pick);
+        true
+    }
+
+    pub(crate) fn motion(&mut self, (x, y): (f32, f32)) -> bool {
+        let Some(menu) = &mut self.menu else { return false };
+        menu.selected = menu.hit_at(x, y);
+        menu.keyboard = false;
+        true
+    }
+
+    pub(crate) fn wheel(&mut self, delta: MouseScrollDelta, (x, y): (f32, f32), scale: f32) -> bool {
+        let Some(menu) = &mut self.menu else { return false };
+        if menu.panel.is_some_and(|r| r.contains(x, y)) {
+            let dy = match delta {
+                MouseScrollDelta::LineDelta(_, y) => y * (30.0 * scale).round(),
+                MouseScrollDelta::PixelDelta(p) => p.y as f32,
+            };
+            if dy.is_finite() { menu.scroll_by(dy); }
+        } else {
+            self.finish(None);
+        }
+        true
+    }
+
+    pub(crate) fn key(&mut self, ev: &crate::app::KeyIn, mods: ModifiersState) -> bool {
+        if ev.state == ElementState::Released { return self.keys.remove(&ev.physical_key) || self.is_open(); }
+        let Some(menu) = &mut self.menu else { return ev.repeat && self.keys.contains(&ev.physical_key) };
+        self.keys.insert(ev.physical_key);
+        let (close, pick) = menu.navigate(ev, mods);
+        if close || pick.is_some() { self.finish(pick); }
+        true
+    }
 }
 
 impl App {
     fn show_context_menu(&mut self, mut menu: PageMenu) {
+        // Page and autofill callbacks can arrive after Settings took focus.
         if self.palette.is_some() || self.start.is_some() || self.me_card.open
+            || (self.settings_view.is_some() && !matches!(menu.source, Source::Choose { .. }))
             || self.timeline.is_some() || self.splash.is_some() || self.board.open {
             menu.cancel();
             return;
@@ -216,7 +328,7 @@ impl App {
                 if let Some((url, quote)) = shared.note_capture.take() {
                     notes.push((tab.id, right, url, shared.title.clone(), quote, w.container.clone()));
                 }
-                if let Some(word) = shared.said.take() { said.push(word); }
+                if let Some(word) = shared.said.take() { said.push((tab.id, right, word)); }
                 if let Some(req) = shared.menu.take() {
                     if Some(tab.id) != active || w.reader.is_some() {
                         req.callback.cancel();
@@ -239,9 +351,14 @@ impl App {
                 self.capture_page_selection(url, title, quote, container);
             }
         }
-        for (words, detail) in said {
-            if words == "PIP" { self.run(crate::app::Action::Pip); }
-            else { self.toast(nus_render::text::icons::COPY, words, detail, None); }
+        for (id, right, (words, detail)) in said {
+            if words == "PIP" {
+                // A right click need not focus its pane. Use the page that
+                // requested the picture, even if another tab opened since.
+                if let Some(tab) = self.tabs.iter().position(|t| t.id == id) {
+                    self.request_pip(tab, right);
+                }
+            } else { self.toast(nus_render::text::icons::COPY, words, detail, None); }
         }
         if let Some(menu) = menu { self.show_context_menu(menu); }
     }
@@ -340,7 +457,7 @@ impl App {
 
     pub(crate) fn page_menu_click(&mut self, x: f32, y: f32) -> bool {
         let Some(menu) = self.page_menu.as_ref() else { return false; };
-        let hit = menu.hits.iter().find(|(r, _)| r.contains(x, y)).map(|(_, id)| *id);
+        let hit = menu.hit_at(x, y);
         if let Some(id) = hit { self.page_menu_pick(id); }
         else { self.close_page_menu(); }
         true
@@ -367,7 +484,7 @@ impl App {
 
     pub(crate) fn page_menu_motion(&mut self, x: f32, y: f32) -> bool {
         let Some(menu) = self.page_menu.as_mut() else { return false; };
-        let selected = menu.hits.iter().find(|(r, _)| r.contains(x, y)).map(|(_, id)| *id);
+        let selected = menu.hit_at(x, y);
         let autofill = matches!(menu.source, Source::Autofill { .. });
         let inside = menu.panel.is_some_and(|r| r.contains(x, y));
         // Over the page, the autofill list keeps its keyboard choice and
@@ -390,10 +507,7 @@ impl App {
         if !inside && self.autofill_open() { self.close_page_menu(); return false; }
         if inside {
             if let Some(menu) = self.page_menu.as_mut() {
-                menu.scroll = (menu.scroll - dy).clamp(0.0, menu.scroll_max);
-                menu.keyboard = false; menu.selected = None; menu.reveal = false;
-                // Hits describe the last frame, not the new scroll offset.
-                menu.hits.clear();
+                menu.scroll_by(dy);
             }
             self.dirty = true;
         } else { self.close_page_menu(); }
@@ -428,27 +542,7 @@ impl App {
             return true;
         }
         self.page_menu_keys.insert(ev.physical_key);
-        menu.keyboard = true;
-        menu.reveal = true;
-        let mut pick = None;
-        let mut close = false;
-        match &ev.logical_key {
-            Key::Named(NamedKey::Escape | NamedKey::Tab) => close = true,
-            Key::Named(NamedKey::ArrowDown) => menu.selected = model::step(&menu.items, menu.selected, false),
-            Key::Named(NamedKey::ArrowUp) => menu.selected = model::step(&menu.items, menu.selected, true),
-            Key::Named(NamedKey::Home) => menu.selected = model::edge(&menu.items, false),
-            Key::Named(NamedKey::End) => menu.selected = model::edge(&menu.items, true),
-            Key::Named(NamedKey::Enter | NamedKey::Space) if !ev.repeat => pick = menu.selected,
-            Key::Character(text) if !self.mods.control_key() && !self.mods.super_key() && !self.mods.alt_key() => {
-                let now = crate::clock::now();
-                if now.saturating_duration_since(menu.typed).as_millis() >= 700 { menu.query.clear(); }
-                let remaining = 64 - menu.query.chars().count().min(64);
-                menu.query.extend(text.chars().filter(|c| !c.is_control()).take(remaining));
-                menu.typed = now;
-                menu.selected = model::prefix(&menu.items, menu.selected, &menu.query);
-            },
-            _ => {},
-        }
+        let (close, pick) = menu.navigate(ev, self.mods);
         if close { self.close_page_menu(); }
         else if let Some(id) = pick { self.page_menu_pick(id); }
         self.dirty = true;
@@ -472,7 +566,35 @@ impl App {
     pub(crate) fn draw_page_menu(&mut self, scene: &mut Scene) {
         if self.page_menu.is_none() { return; }
         if !self.context_menu_owner_exists() { self.close_page_menu(); return; }
-        let menu = self.page_menu.as_ref().unwrap();
+        let mut menu = self.page_menu.take().unwrap();
+        if self.paint_context_menu(scene, &mut menu, self.target.size, self.scale, self.mouse) {
+            self.page_menu = Some(menu);
+        } else {
+            menu.cancel();
+            self.dismiss_tip();
+            self.dirty = true;
+        }
+    }
+
+    pub(crate) fn draw_little_menu(&mut self, l: &mut crate::little::Little) {
+        let scale = l.window.scale_factor() as f32;
+        let request = l.pane.tab.shared.borrow_mut().menu.take();
+        if let Some(mut req) = request {
+            l.menu.close();
+            // Split, PiP, Edit source, Reading and Notes require a real tab.
+            req.items.retain(|(id, _, _)| !matches!(*id, browser::CMD_OPEN_LINK_BESIDE | browser::CMD_PIP | 29001..=29003));
+            let at = (l.pane.page.x + req.x * scale, l.pane.page.y + req.y * scale);
+            let mut menu = PageMenu::new(0, false, at, req.items, Source::Page(req.callback));
+            menu.rise.replay(0.0, 1.0, self.motion.dur(120.0));
+            l.menu.menu = Some(menu);
+        }
+        let Some(menu) = &mut l.menu.menu else { return };
+        if !l.focused || !self.paint_context_menu(&mut l.scene, menu, l.target.size, scale, self.little_pos) {
+            l.menu.close();
+        }
+    }
+
+    fn paint_context_menu(&mut self, scene: &mut Scene, menu: &mut PageMenu, size: (u32, u32), scale: f32, mouse: (f32, f32)) -> bool {
         let items = menu.items.clone();
         let (at, mut scroll, selected, keyboard, reveal, k) =
             (menu.at, menu.scroll, menu.selected, menu.keyboard, menu.reveal, menu.rise.value());
@@ -533,18 +655,20 @@ impl App {
             }
         }).collect();
         let t = self.theme.clone();
-        let label = self.label();
-        let row = self.px(30.0).max(label.px * 1.8);
-        let separator = self.px(9.0);
-        let pad = self.px(12.0);
-        let margin = self.px(8.0);
-        let (win_w, win_h) = (self.target.size.0 as f32, self.target.size.1 as f32);
-        if win_w <= margin * 2.0 || win_h <= margin * 2.0 { self.close_page_menu(); return; }
-        let icon_size = self.px(12.0);
-        let icon_slot = icon_size + self.px(6.0);
+        let px = |v: f32| (v * scale).round();
+        let label = Style { px: px(m::LABEL_PX) * self.behavior.typography.ui_scale,
+            tracking: px(m::LABEL_PX) * m::LABEL_TRACKING, ..self.label() };
+        let row = px(30.0).max(label.px * 1.8);
+        let separator = px(9.0);
+        let pad = px(12.0);
+        let margin = px(8.0);
+        let (win_w, win_h) = (size.0 as f32, size.1 as f32);
+        if win_w <= margin * 2.0 || win_h <= margin * 2.0 { return false; }
+        let icon_size = px(12.0);
+        let icon_slot = icon_size + px(6.0);
         let measured = labels.iter().zip(&shortcuts).map(|(text, key)| self.fonts.measure(label, text)
-            + if key.is_empty() { 0.0 } else { self.fonts.measure(label, key) + pad }).fold(self.px(244.0), f32::max);
-        let width = (measured.min(self.px(520.0)) + 2.0 * pad + icon_slot).min(win_w - 2.0 * margin);
+            + if key.is_empty() { 0.0 } else { self.fonts.measure(label, key) + pad }).fold(px(244.0), f32::max);
+        let width = (measured.min(px(520.0)) + 2.0 * pad + icon_slot).min(win_w - 2.0 * margin);
         let total = items.iter().map(|(_, text, _)| if text.is_empty() { separator } else { row }).sum::<f32>();
         let height = (total + 2.0).min(win_h - 2.0 * margin);
         let max_scroll = (total - (height - 2.0).max(0.0)).max(0.0);
@@ -572,12 +696,12 @@ impl App {
         let mut yy = y + 1.0 - scroll;
         for (i, (id, text, enabled)) in items.iter().enumerate() {
             if text.is_empty() {
-                scene.hline(x + pad, yy + separator * 0.5, (width - 2.0 * pad).max(0.0), self.px(m::HAIRLINE), Theme::with_alpha(t.ink, 0.25));
+                scene.hline(x + pad, yy + separator * 0.5, (width - 2.0 * pad).max(0.0), px(m::HAIRLINE), Theme::with_alpha(t.ink, 0.25));
                 yy += separator; continue;
             }
             let cell = Rect::new(x, yy, width, row);
             let clipped = cell.intersect(&shown);
-            let hot = *enabled && if keyboard { selected == Some(*id) } else { clipped.w > 0.0 && clipped.h > 0.0 && clipped.contains(self.mouse.0, self.mouse.1) };
+            let hot = *enabled && if keyboard { selected == Some(*id) } else { clipped.w > 0.0 && clipped.h > 0.0 && clipped.contains(mouse.0, mouse.1) };
             if hot { scene.rect(cell, t.tint); }
             let ink = if *enabled { t.ink } else { t.dim };
             let kw = self.fonts.measure(label, &shortcuts[i]);
@@ -586,26 +710,25 @@ impl App {
                 self.fonts.draw_icon(scene, icon, icon_size, x + pad, yy + (row - icon_size) * 0.5, ink);
             }
             let text = self.fit(label, &labels[i], available);
-            self.fonts.draw(scene, Style { color: ink, ..label }, x + pad + icon_slot, yy + (row + label.px) * 0.5 - self.px(2.0), &text);
+            self.fonts.draw(scene, Style { color: ink, ..label }, x + pad + icon_slot, yy + (row + label.px) * 0.5 - px(2.0), &text);
             if kw > 0.0 {
-                self.fonts.draw(scene, Style { color: t.dim, ..label }, x + width - pad - kw, yy + (row + label.px) * 0.5 - self.px(2.0), &shortcuts[i]);
+                self.fonts.draw(scene, Style { color: t.dim, ..label }, x + width - pad - kw, yy + (row + label.px) * 0.5 - px(2.0), &shortcuts[i]);
             }
             if *enabled && clipped.w > 0.0 && clipped.h > 0.0 { hits.push((clipped, *id)); }
             yy += row;
         }
         if max_scroll > 0.0 {
             let track = (height - 4.0).max(1.0);
-            let thumb = (track * (height / (total + 2.0))).max(self.px(12.0)).min(track);
-            scene.rect(Rect::new(x + width - self.px(4.0), y + 2.0 + (track - thumb) * scroll / max_scroll,
-                self.px(2.0), thumb), t.dim);
+            let thumb = (track * (height / (total + 2.0))).max(px(12.0)).min(track);
+            scene.rect(Rect::new(x + width - px(4.0), y + 2.0 + (track - thumb) * scroll / max_scroll,
+                px(2.0), thumb), t.dim);
         }
-        scene.outline(shown, self.px(m::HAIRLINE), t.ink);
+        scene.outline(shown, px(m::HAIRLINE), t.ink);
         scene.layer(outer);
-        if let Some(menu) = self.page_menu.as_mut() {
-            menu.panel = Some(panel); menu.hits = hits; menu.scroll = scroll;
-            menu.scroll_max = max_scroll; menu.reveal = false;
-        }
+        menu.panel = Some(panel); menu.hits = hits; menu.scroll = scroll;
+        menu.scroll_max = max_scroll; menu.reveal = false;
         if k < 1.0 { self.dirty = true; }
+        true
     }
 
     pub(crate) fn page_menu_access_tree(&self) -> Option<accesskit::TreeUpdate> {
@@ -647,5 +770,55 @@ impl App {
             },
             _ => {},
         }
+    }
+}
+
+#[cfg(test)]
+mod little_menu_tests {
+    use super::*;
+
+    fn opened() -> LittleMenu {
+        let mut state = LittleMenu::default();
+        // These tests exercise release ownership without needing a CEF client.
+        let mut menu = PageMenu::new(0, false, (0.0, 0.0),
+            vec![(1, "Back".into(), true), (2, "Forward".into(), true)], Source::Media(Vec::new()));
+        menu.panel = Some(Rect::new(0.0, 0.0, 100.0, 30.0));
+        menu.hits.push((menu.panel.unwrap(), 1));
+        menu.scroll_max = 24.0;
+        state.menu = Some(menu);
+        state
+    }
+
+    #[test]
+    fn escape_dismisses_only_the_menu_until_the_key_is_released() {
+        let mut state = opened();
+        let mut ev = crate::app::KeyIn {
+            logical_key: Key::Named(NamedKey::Escape),
+            physical_key: PhysicalKey::Code(winit::keyboard::KeyCode::Escape),
+            text: None, state: ElementState::Pressed, repeat: false,
+        };
+        let mods = ModifiersState::empty();
+        assert!(state.key(&ev, mods));
+        assert!(!state.is_open());
+        ev.repeat = true;
+        assert!(state.key(&ev, mods));
+        ev.state = ElementState::Released;
+        ev.repeat = false;
+        assert!(state.key(&ev, mods));
+        ev.state = ElementState::Pressed;
+        assert!(!state.key(&ev, mods));
+    }
+
+    #[test]
+    fn scroll_invalidates_old_hits_and_outside_click_does_not_reach_the_page() {
+        let mut state = opened();
+        assert!(state.wheel(MouseScrollDelta::LineDelta(0.0, -1.0), (5.0, 5.0), 2.0));
+        assert_eq!(state.menu.as_ref().unwrap().scroll, 24.0);
+        assert!(state.menu.as_ref().unwrap().hits.is_empty());
+        let outside = (120.0, 150.0);
+        assert!(state.mouse(MouseButton::Left, ElementState::Pressed, outside));
+        assert!(!state.is_open());
+        assert!(state.mouse(MouseButton::Left, ElementState::Released, outside));
+        assert!(!state.mouse(MouseButton::Left, ElementState::Pressed, outside));
     }
 }

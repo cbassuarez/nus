@@ -125,6 +125,8 @@ mod swipe;
 mod store;
 mod storage;
 mod zoom;
+mod agent_pings;
+mod background_check;
 mod application_menu;
 #[path = "loop_.rs"]
 mod loop_;
@@ -249,6 +251,8 @@ pub enum UserEvent {
     HatchMain,
     HatchQuit,
     MenuDrawer(Option<menu_drawer::Anchor>),
+    #[cfg(target_os="macos")]
+    TrayShortcuts,
     MenuSelect(hatch_work::Target),
     HatchResize(WindowId, u32, u32),
 }
@@ -310,12 +314,31 @@ impl Host {
         }).or(if self.apps.is_empty(){None}else{Some(0)})
     }
 
+    fn menu_target(&self) -> Option<(usize, application_menu::Target)> {
+        use application_menu::Target;
+        // The last main window may own neither the key window nor its page.
+        // Query the actual key window also for programmatic focus changes.
+        for (i, a) in self.apps.iter().enumerate() {
+            if a.pip.as_ref().is_some_and(|p| p.window.has_focus()) { return Some((i, Target::Pip)); }
+            if a.little.as_ref().is_some_and(|l| l.window.has_focus()) { return Some((i, Target::Little)); }
+            if a.hatch.as_ref().is_some_and(|h| h.window.has_focus()) { return Some((i, Target::Hatch)); }
+            if a.window.has_focus() { return Some((i, Target::Main)); }
+        }
+        let i = self.focused.and_then(|id| self.app_index(id)).unwrap_or(0);
+        self.apps.get(i).map(|_| (i, Target::Main))
+    }
+
     fn any_window_focused(&self)->bool {
         self.apps.iter().any(|a|a.window.has_focus()
             ||a.hatch.as_ref().is_some_and(|h|h.window.has_focus())
             ||a.pip.as_ref().is_some_and(|p|p.window.has_focus())
             ||a.little.as_ref().is_some_and(|l|l.window.has_focus())
             ||a.menu_drawer.window.as_ref().is_some_and(|d|d.window.has_focus()))
+    }
+
+    fn drawer_index(&self) -> usize {
+        self.apps.iter().position(|a|a.menu_drawer.window.as_ref().is_some_and(|d|d.visible))
+            .or_else(||self.focused.and_then(|id|self.apps.iter().position(|a|a.window.id()==id))).unwrap_or(0)
     }
 
     fn refresh_hatch_work(&mut self) {
@@ -337,6 +360,9 @@ impl Host {
         self.hatch_owner=owner;
         self.work_at=Some(std::time::Instant::now());
         let mut work:Vec<_>=self.apps.iter().flat_map(hatch_work::collect).collect();
+        let pings=agent_pings::snapshot();
+        let names=self.apps.first().is_some_and(|a|a.behavior.menu_drawer.names);
+        work.extend(pings.iter().map(|p|p.work(names)));
         hatch_work::sort(&mut work);
         let newest=self.apps.iter().enumerate().filter(|(_,a)|a.hatch.as_ref().is_some_and(|h|h.visible&&!h.hiding)).max_by_key(|(_,a)|a.hatch_state.summoned).map(|(i,_)|i);
         let island_open=newest.and_then(|i|self.apps[i].hatch.as_ref()).filter(|h|h.notch.is_some()).map(|h|h.mon);
@@ -344,11 +370,21 @@ impl Host {
             if let Some(d)=a.menu_drawer.window.as_ref().filter(|d|d.visible){d.window.request_redraw();}
             a.hatch_state.island_open=island_open;
             if newest.is_some_and(|n|n!=i){a.hide_hatch_inner(false);}
+            // Dismissed or answered pings must not linger in the badge.
+            // Refresh names as well when the user changes privacy settings.
+            if let Some((item, at)) = &a.hatch_state.completion {
+                if item.target.window == 0 {
+                    a.hatch_state.completion = item.current_notice(&work).map(|live| (live.clone(), *at));
+                }
+            }
             // NUS WILL WAIT (skyview.rs): while an eclipse is total here, a finished command
             // notice holds off, and comes the moment it is over.
             let waiting = i == 0 && a.sky_waiting();
             if i == 0 && a.behavior.hatch_notify {
-                if let Some(item) = hatch_work::completion(&a.hatch_state.work, &work) {
+                // A short job can both start and finish between two samples.
+                let fresh = work.iter().find(|w| w.target.window==0 && w.unread
+                    && !a.hatch_state.work.iter().any(|old|old.target==w.target && old.status==w.status));
+                if let Some(item) = fresh.or_else(||hatch_work::completion(&a.hatch_state.work, &work)) {
                     if waiting {
                         a.sky_defer(skyview::Deferred::Completion(item.clone()));
                     } else {
@@ -367,7 +403,8 @@ impl Host {
                 for held in a.sky_released() {
                     match held {
                         skyview::Deferred::Completion(item) => {
-                            a.hatch_state.completion = Some((item, std::time::Instant::now()));
+                            let Some(live) = item.current_notice(&work) else { continue };
+                            a.hatch_state.completion = Some((live.clone(), std::time::Instant::now()));
                             self.dock.attention(&a.window,a.motion.reduced(),app_focused);
                         }
                         skyview::Deferred::Attention => self.dock.attention(&a.window,a.motion.reduced(),app_focused),
@@ -395,7 +432,7 @@ impl Host {
         }
         if let Some(tray)=&mut self.tray {
             if let Some(a)=self.focused.and_then(|id|self.apps.iter().find(|a|a.window.id()==id)).or_else(||self.apps.first()) {
-                tray.update(menu_drawer::Signal::collect(&work,&downloads::list()),&a.behavior.menu_drawer);
+                tray.update(menu_drawer::Signal::collect(&work,&downloads::list()).include_pings(&pings),&a.behavior.menu_drawer);
             }
         }
     }
@@ -501,7 +538,7 @@ impl Host {
                     #[cfg(target_os = "linux")]
                     dock_motion::ready();
                 }
-                window.set_visible(true);
+                crate::background_check::show(&window);
                 a.dirty=true;
                 window.request_redraw();
                 self.access.push((window.id(), adapter, 0));
@@ -542,7 +579,7 @@ impl Host {
             Dest::Window(w) => match self.apps.iter().position(|a| u64::from(a.window.id()) == w) {
                 Some(j) => {
                     self.apps[j].receive_tab(tab);
-                    self.apps[j].window.focus_window();
+                    crate::background_check::focus(&self.apps[j].window);
                 }
                 None => self.apps[i].receive_tab(tab),
             },
@@ -612,7 +649,7 @@ impl ApplicationHandler<UserEvent> for Host {
     }
 
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        if self.application_menu.is_none() {
+        if !background_check::enabled() && self.application_menu.is_none() {
             self.application_menu = Some(application_menu::NativeMenu::new(self.proxy.clone()));
             #[cfg(target_os = "macos")] application_menu::watch_window_chords(self.proxy.clone());
         }
@@ -649,10 +686,8 @@ impl ApplicationHandler<UserEvent> for Host {
             UserEvent::ApplicationCommand(command) => {
                 if command == application_menu::Command::Quit { if !self.notes_hold_quit() { _el.exit(); } return; }
                 if self.apps.is_empty() { self.spawn_window(_el, None); }
-                let i=self.focused.and_then(|id|self.app_index(id)).unwrap_or(0);
-                if let Some(a)=self.apps.get_mut(i) {
-                    if a.hatch.as_ref().is_some_and(|h|h.window.has_focus()) { a.in_hatch(|a|a.application_command(command)); }
-                    else {a.application_command(command);}
+                if let Some((i, target)) = self.menu_target() {
+                    target.dispatch(&mut self.apps[i], command);
                 }
             }
             UserEvent::DockAttention => {
@@ -667,9 +702,16 @@ impl ApplicationHandler<UserEvent> for Host {
                 }
             }
             UserEvent::HatchQuit => if !self.notes_hold_quit() { _el.exit() },
+            #[cfg(target_os="macos")]
+            UserEvent::TrayShortcuts => {
+                for a in &mut self.apps {
+                    if a.menu_drawer.window.as_ref().is_some_and(|d|d.visible) { a.hide_menu_drawer(false); }
+                }
+                if let Some(tray)=&self.tray {tray.show_shortcuts();}
+            }
             UserEvent::MenuDrawer(anchor) => {
                 let anchor=anchor.or_else(||self.tray.as_ref().and_then(|t|t.anchor()));
-                let i=self.apps.iter().position(|a|a.menu_drawer.window.as_ref().is_some_and(|d|d.visible)).or_else(||self.focused.and_then(|id|self.apps.iter().position(|a|a.window.id()==id))).unwrap_or(0);
+                let i=self.drawer_index();
                 if let Some(a)=self.apps.get_mut(i){a.toggle_menu_drawer(anchor);}
             }
             UserEvent::MenuSelect(target) => {
@@ -677,7 +719,7 @@ impl ApplicationHandler<UserEvent> for Host {
                     if let Some(i)=a.tabs.iter().position(|t|t.id==target.tab&&(!target.right||t.right.is_some())) {
                         if a.tabs[i].hatch {a.hide_hatch_inner(false);a.tabs[i].hatch=false;}
                         a.tabs[i].focus_right=target.right;a.activate(i);a.hatch_state.main_hidden=false;
-                        a.window.set_visible(true);a.window.set_minimized(false);if hatch_native::interactive(){a.window.focus_window();}a.layout();a.dirty=true;self.focused=Some(a.window.id());
+                        crate::background_check::show(&a.window);crate::background_check::restore(&a.window);if hatch_native::interactive(){crate::background_check::focus(&a.window);}a.layout();a.dirty=true;self.focused=Some(a.window.id());
                     }
                 }
             }
@@ -692,12 +734,18 @@ impl ApplicationHandler<UserEvent> for Host {
             UserEvent::HatchMain => {
                 let i=self.focused.and_then(|id|self.apps.iter().position(|a|a.window.id()==id)).unwrap_or(0);
                 if let Some(a)=self.apps.get_mut(i) {
-                    a.hatch_state.main_hidden=false;a.window.set_visible(true);a.window.set_minimized(false);a.window.focus_window();a.dirty=true;
+                    a.hatch_state.main_hidden=false;crate::background_check::show(&a.window);crate::background_check::restore(&a.window);crate::background_check::focus(&a.window);a.dirty=true;
                 }
             }
             UserEvent::HatchWork => {
                 let i=self.hatch_index();
                 if let Some(a)=i.and_then(|i|self.apps.get_mut(i)){a.show_hatch_work();}
+            }
+            UserEvent::HatchSelect(target) if target.window == 0 => {
+                for a in &mut self.apps { a.hide_hatch_inner(false); }
+                let anchor=self.tray.as_ref().and_then(|t|t.anchor());
+                let i=self.drawer_index();
+                if let Some(a)=self.apps.get_mut(i){a.reveal_ping(target.tab,anchor);}
             }
             UserEvent::HatchSelect(target) => {
                 if let Some(i)=self.apps.iter().position(|a|u64::from(a.window.id())==target.window) {
@@ -775,7 +823,9 @@ impl ApplicationHandler<UserEvent> for Host {
         self.refresh_hatch_work();
         if let Some(a)=self.apps.first_mut().filter(|a|a.hatch_state.badge_live) {a.hatch_badge_frame();}
         self.refresh_finish_work();
-        if let Some(menu)=&self.application_menu {if let Some(a)=self.focused.and_then(|id|self.app_index(id)).and_then(|i|self.apps.get(i)).or(self.apps.first()){menu.refresh(a);}}
+        if let (Some(menu), Some((i, target))) = (&self.application_menu, self.menu_target()) {
+            menu.refresh(&self.apps[i], target);
+        }
         // Requests the apps can't answer themselves: new windows, fronting.
         let mut spawn_from: Vec<usize> = Vec::new();
         let mut front: Vec<u64> = Vec::new();
@@ -846,16 +896,24 @@ impl ApplicationHandler<UserEvent> for Host {
         for id in front {
             if let Some(a) = self.apps.iter_mut().find(|a| u64::from(a.window.id()) == id) {
                 a.hatch_state.main_hidden=false;
-                a.window.set_visible(true);
-                a.window.focus_window();
+                crate::background_check::show(&a.window);
+                crate::background_check::focus(&a.window);
             }
         }
         // PiP belongs to the process: replace its source, even when requested
         // by another nus window, instead of accumulating floating windows.
-        let request=self.apps.iter_mut().enumerate().filter_map(|(i,a)|a.pip_request.take().map(|(tab,right)|(i,tab,right))).last();
+        let request = self.apps.iter_mut().enumerate().filter_map(|(i, a)| {
+            let (tab, right) = a.pip_request.take()?.locate(a)?;
+            a.pane_video(tab, right).map(|_| (i, tab, right))
+        }).last();
         if let Some((owner,tab,right))=request.filter(|(owner,tab,right)| !self.apps[*owner].retarget_pip(*tab,*right)) {
             let mut existing=None;
-            for a in &mut self.apps {if let Some(p)=a.pip.take(){if existing.is_none(){existing=Some((p.window,p.cur));}}}
+            for a in &mut self.apps {
+                if let Some(p)=a.pip.take() {
+                    a.close_pip(); // restore the old WebKit view and release the video pin
+                    if existing.is_none(){existing=Some((p.window,p.cur));}
+                }
+            }
             let previous=existing.as_ref().map(|(_,r)|*r);
             let window=if let Some((window,_))=existing {Some(window)} else {
                 let mut attrs=Window::default_attributes().with_title("nus · picture in picture")
@@ -903,6 +961,8 @@ impl ApplicationHandler<UserEvent> for Host {
                 .with_window_icon(icon_default())
                 .with_decorations(false)
                 .with_visible(false)
+                .with_min_inner_size(winit::dpi::LogicalSize::new(320.0, 160.0))
+                .with_active(!background_check::enabled())
                 .with_inner_size(winit::dpi::LogicalSize::new(little::LITTLE_W, little::LITTLE_H));
             match event_loop.create_window(attrs) {
                 Ok(w) => {window_placement::keep_inside(&w);a.attach_little(Arc::new(w), &url);},
@@ -1037,7 +1097,13 @@ impl ApplicationHandler<UserEvent> for Host {
                 WindowEvent::Resized(s) => a.little_resized(s.width, s.height),
                 WindowEvent::Moved(p) => a.little_moved(p.x, p.y),
                 WindowEvent::ModifiersChanged(m) => a.little_modifiers(m.state()),
-                WindowEvent::KeyboardInput { event, .. } => a.little_key(&event),
+                WindowEvent::ScaleFactorChanged { .. } => {
+                    let s = a.little.as_ref().unwrap().window.inner_size();
+                    a.little_resized(s.width, s.height);
+                }
+                WindowEvent::CursorLeft { .. } => a.little_cursor_left(),
+                WindowEvent::Ime(winit::event::Ime::Commit(text)) => a.little_ime(&text),
+                WindowEvent::KeyboardInput { event, .. } => a.little_key(&(&event).into()),
                 WindowEvent::CursorMoved { position, .. } => {
                     a.little_pos = (position.x as f32, position.y as f32);
                     a.little_cursor(a.little_pos);
@@ -1287,10 +1353,11 @@ fn run() -> i32 {
         let mut cef_app = browser::AppBuilder::new(browser::AppHandler);
         return execute_process(Some(args.as_main_args()), Some(&mut cef_app), browser_runtime::sandbox_info()).max(0);
     }
+    background_check::prepare();
     let urls = external.unwrap_or_else(little::urls_from_args);
     // Receive cold-launch Apple events before Dock/environment preparation pumps AppKit.
     #[cfg(target_os = "macos")]
-    let _external_receiver = external_open_macos::install();
+    let _external_receiver = (!background_check::enabled()).then(external_open_macos::install);
     perf::start();
     let _private_root = match private::prepare() {
         Ok(root) => root,
@@ -1326,7 +1393,7 @@ fn run() -> i32 {
             return 1;
         }
     }
-    if !child_process && !private::enabled() && little::handoff(&urls) {
+    if !background_check::enabled() && !child_process && !private::enabled() && little::handoff(&urls) {
         return 0;
     }
     let profile_guard = if child_process { None } else {
@@ -1352,42 +1419,52 @@ fn run() -> i32 {
         dock_motion::launch(launch_prefs.surface.as_ref().map(|s| s.signal).unwrap_or(nus_render::theme::signal::RED), reduced);
         prefs::apply_start_switches();
         #[cfg(target_os = "macos")]
-        prepare_app_environment();
+        if !background_check::enabled() { prepare_app_environment(); }
     }
 
     // The profile lock serializes ownership; a racing launch cannot overwrite instance credentials.
-    let (urls_rx, port, inbound_tx) = match if private::enabled() {
+    let (urls_rx, port, inbound_tx) = match if private::enabled() || background_check::enabled() {
         let (tx, rx) = std::sync::mpsc::channel();
         little::Claim::Primary(rx, 0, tx)
     } else { little::claim(&urls) } {
         little::Claim::Primary(rx, port, tx) => (rx, port, tx),
     };
-    mercury::observe_installation();
-    protected_state::migrate(&std::env::current_dir().unwrap_or_default().join("profile"));
+    if !background_check::enabled() {
+        mercury::observe_installation();
+        protected_state::migrate(&std::env::current_dir().unwrap_or_default().join("profile"));
+    }
 
     // Native windows can open before the browser engine is needed.
     perf::startup(perf::StartupMark::CefDeferred);
 
-    let mut event_loop = EventLoop::<UserEvent>::with_user_event().build().unwrap();
+    let mut builder = EventLoop::<UserEvent>::with_user_event();
+    #[cfg(target_os = "macos")]
+    if background_check::enabled() {
+        use winit::platform::macos::{ActivationPolicy, EventLoopBuilderExtMacOS};
+        builder.with_activation_policy(ActivationPolicy::Prohibited)
+            .with_activate_ignoring_other_apps(false).with_default_menu(false);
+    }
+    let mut event_loop = builder.build().unwrap();
     // CEF's windows (native DevTools) ask NSApp about -sendEvent:; winit's
     // application class has to answer before CEF starts (cef_app_mac.rs).
     #[cfg(target_os = "macos")]
     cef_app_mac::install();
     // Documents the system opens in nus reach the app delegate.
     #[cfg(target_os = "macos")]
-    external_open_macos::accept_documents();
+    if !background_check::enabled() { external_open_macos::accept_documents(); }
     perf::startup(perf::StartupMark::EventLoopReady);
     event_loop.set_control_flow(ControlFlow::Poll);
     let proxy = event_loop.create_proxy();
     browser_runtime::set_proxy(proxy.clone());
-    default_browser::init();
+    if !background_check::enabled() { default_browser::init(); }
     let mut host = Host { proxy, apps: Vec::new(), access: Vec::new(), made: 0, focused: None, inbound: inbound_tx, tray: None, application_menu: None, work_at: None, hatch_owner: None, dock, finish: finish_work::FinishWork::new(finish_work_native::native()) };
     let mut urls_rx = Some(urls_rx);
     let _ = port;
     let mut launch_acknowledged = false;
     let code = loop {
         browser_runtime::pump();
-        default_browser::poll();
+        background_check::verify();
+        if !background_check::enabled() { default_browser::poll(); }
         if !host.apps.is_empty() { external_open::pump(&host.inbound); }
         let background=!host.apps.is_empty() && host.apps.iter().all(|a| a.hatch_state.main_hidden && a.hatch.as_ref().is_none_or(|h|!h.visible) && a.little.is_none() && a.pip.is_none());
         // Input, CEF deadlines and worker completions wake idle maintenance.
@@ -1412,6 +1489,10 @@ fn run() -> i32 {
         }
         // A NUS_SHOT script that has run out: leave, the pictures are on disk.
         if host.apps.iter().any(|a| a.shot.as_ref().is_some_and(|s| s.done)) {
+            if background_check::enabled() {
+                background_check::verify();
+                eprintln!("NUS_SHOT_BACKGROUND_V1 passed");
+            }
             break 0;
         }
         let _turn = perf::scope("ui_turn_work");
@@ -1470,6 +1551,12 @@ fn run() -> i32 {
                     }
                     a.dirty = true;
                 }
+            }
+        }
+        // Moving between browsing windows (or their children) stays in nus.
+        if host.apps.len() > 1 && host.apps.iter().any(|a| a.pip_away_pending.is_some()) && host.any_window_focused() {
+            for a in &mut host.apps {
+                if !a.window.is_minimized().unwrap_or(false) { a.pip_away_pending = None; }
             }
         }
         for a in host.apps.iter_mut() {

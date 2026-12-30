@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Native document, reading-form, arrival and PiP focus regressions.
 Uses disposable profiles and local fixtures; no browsing data is touched.
+The PiP cases use ffmpeg to create a local WebM with a silent audio track.
 Build with scripts/bundle-mac.sh --debug, then pass the bundle path.
 """
 from pathlib import Path
@@ -35,10 +36,37 @@ for width in [1200,480]:
  assert len(entries)==2 and any(e['title']=='Updated note' and e['user_notes']=='First paragraph\nSecond paragraph' for e in entries)
 os.environ['NUS_SHOT_SIZE']='1200x850'
 video=root/'video.html'
-video.write_text('''<video autoplay muted playsinline style="width:100%;height:100%"></video><canvas width="960" height="540" hidden></canvas><script>const c=document.querySelector('canvas'),g=c.getContext('2d'),v=document.querySelector('video');let n=0;function draw(){g.fillStyle='#173344';g.fillRect(0,0,960,540);g.fillStyle='#eee';g.font='40px monospace';g.fillText('PiP frame '+n++,80,120);requestAnimationFrame(draw)}draw();v.srcObject=c.captureStream(30);v.play();</script>''')
-run('pip-keep',f'tab {video.as_uri()}\nwait 2000\npipfocus off\nwait 700\npipassert open\npipfocus on\nwait 200\npipassert open\nshotpip away\npipclose\npipassert closed',prefs)
+# A muted canvas stream is intentionally ineligible for automatic PiP.
+only=os.environ.get('NUS_CHECK_ONLY','')
+if not only or any(name.startswith(prefix) for name in ('pip-keep','pip-return') for prefix in only.split(',')):
+ subprocess.run(['ffmpeg','-nostdin','-loglevel','error','-f','lavfi','-i','testsrc2=size=320x180:rate=6',
+                '-f','lavfi','-i','anullsrc','-t','30','-c:v','libvpx','-deadline','realtime','-c:a','libopus',str(root/'auto.webm')],check=True)
+video.write_text('''<video loop muted autoplay playsinline src="auto.webm" onclick="this.muted=false;this.play()"></video>''')
+start=f'''foreground
+tab {video.as_uri()}
+wait 2200
+assertautopip ineligible
+pagepoint 50 50
+wait 1400
+assertvideostate playing
+assertvideostate unmuted
+assertautopip eligible
+foreground
+wait 300
+assertkeywindow main
+pipfocus off
+wait 550
+pipassert closed
+pipfocus on
+background
+pipfocus off
+wait 1500
+pipassert open
+foreground
+wait 850'''
+run('pip-keep',start+'\npipassert open\nshotpip away\npipclose\npipassert closed',prefs)
 closeprefs=copy.deepcopy(prefs);closeprefs['behavior']['pip_policy']={'focus_app':True}
-run('pip-return',f'tab {video.as_uri()}\nwait 1800\npipfocus off\nwait 700\npipassert open\npipfocus on\npipassert closed',closeprefs)
+run('pip-return',start+'\npipfocus on\npipassert closed',closeprefs)
 for face in ['paper','ink']:
  arrival=copy.deepcopy(prefs);arrival['behavior']['splash']='Draw';arrival['motion']['reduce']=False
  run('arrival-'+face,'wait 1000\narrival 0.45\nshot arrival-mark\narrival 1.25\nshot arrival-full\nkey Enter\nwait 100\nassertpane welcome\nshot arrival-complete',arrival,onboarding=True,face=face)

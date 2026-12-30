@@ -7,6 +7,42 @@ use cef::{ImplBrowser, ImplFrame};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Command { Settings, Quit, NewTab, NewShell, NewWindow, NewPrivateWindow, ReportBug, RequestFeature, CloseTab, CloseWindow, Reopen, Undo, Redo, Cut, Copy, Paste, SelectAll, Find, ZoomIn, ZoomOut, ZoomReset, Home, Downloads, Palette, Sidebar, Reload, HardReload, Fullscreen, Split, History, Devtools, Hatch, Minimize, NextTab, PreviousTab, Welcome }
 
+/// AppKit sends accelerators through the process menu, outside winit's
+/// per-window key handler. Use the same destination to enable and run them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Target { Main, Hatch, Little, Pip }
+
+impl Target {
+    fn accepts(self, command: Command) -> bool {
+        use Command::*;
+        match self {
+            Self::Pip => matches!(command, Quit | CloseTab | CloseWindow),
+            Self::Little => matches!(command, Quit | CloseTab | CloseWindow | Minimize |
+                Undo | Redo | Cut | Copy | Paste | SelectAll | Reload | HardReload | ZoomIn | ZoomOut | ZoomReset),
+            Self::Main | Self::Hatch => true,
+        }
+    }
+
+    fn enabled(self, app: &App, command: Command) -> bool {
+        self.accepts(command) && match self {
+            Self::Main | Self::Hatch => app.command_enabled(command),
+            Self::Little => matches!(command, Command::Quit | Command::CloseTab | Command::CloseWindow | Command::Minimize)
+                || app.little.as_ref().is_some_and(|l| !l.document_blocked()),
+            Self::Pip => true,
+        }
+    }
+
+    pub fn dispatch(self, app: &mut App, command: Command) {
+        if !self.accepts(command) { return; }
+        match self {
+            Self::Pip => app.close_pip(),
+            Self::Little => app.little_command(command),
+            Self::Hatch => { app.in_hatch(|a| a.application_command(command)); }
+            Self::Main => app.application_command(command),
+        }
+    }
+}
+
 pub struct Item { pub group: &'static str, pub label: &'static str, pub command: Command, pub key: Option<&'static str> }
 macro_rules! item { ($group:literal,$label:literal,$command:ident,$key:expr) => { Item{group:$group,label:$label,command:Command::$command,key:$key} }; }
 pub const ITEMS: &[Item] = &[
@@ -157,10 +193,10 @@ impl NativeMenu {
         }
         let _=window;
     }
-    pub fn refresh(&self, app: &App) {
+    pub fn refresh(&self, app: &App, target: Target) {
         #[cfg(any(windows,target_os="macos"))]
-        for (native,item) in self.items.iter().zip(ITEMS) { native.set_enabled(app.command_enabled(item.command)); }
-        let _=app;
+        for (native,item) in self.items.iter().zip(ITEMS) { native.set_enabled(target.enabled(app, item.command)); }
+        let _=(app, target);
     }
     pub fn activate_for_check(&self, command:Command) {
         #[cfg(target_os="macos")] {
@@ -233,16 +269,39 @@ impl App {
         self.dirty=true;
     }
 
+    pub(crate) fn little_command(&mut self, command: Command) {
+        use Command::*;
+        let Some(little) = self.little.as_ref() else { return };
+        if !Target::Little.enabled(self, command) { return; }
+        let tab = &little.pane.tab;
+        match command {
+            CloseTab | CloseWindow => self.close_little(),
+            Minimize => little.window.set_minimized(true),
+            Reload => tab.reload(),
+            HardReload => tab.reload_ignore_cache(),
+            ZoomIn | ZoomOut | ZoomReset => {
+                let step = match command { ZoomIn => 1, ZoomOut => -1, _ => 0 };
+                let percent = crate::zoom::next(tab.zoom_percent(), step, crate::sites::default_zoom(), 25, 500);
+                tab.zoom_to(percent, self.motion.dur(160.0));
+            }
+            Undo | Redo | Cut | Copy | Paste | SelectAll => edit_page(tab, command),
+            _ => {}
+        }
+    }
+
     fn menu_edit(&mut self, command:Command) {
         use Command::*;
         // CEF's off-screen view is not AppKit's first responder. Native Edit
-        // items must address its actual focused frame (including iframes).
-        if self.palette.is_none() && command!=Find {
+        // items must address its actual focused frame (including iframes),
+        // unless a field nus draws over the page has the keyboard: its
+        // address being edited, the find bar, a page's own question. Those
+        // get the chord as a key (below). ⌘C/⌘V in the address used to copy
+        // from and paste into the page instead.
+        let field_has_keys = self.settings_view.is_some() || self.address.is_some() || self.find_bar.as_ref().is_some_and(|b| b.focused) || self.page_dialog_up();
+        if self.palette.is_none() && command!=Find && !field_has_keys {
             if let Some(Pane::Web(w))=self.tabs.get(self.active).map(|t|t.focused_ref()) {
                 let target=if w.focus_devtools{w.devtools.as_ref().unwrap_or(&w.tab)}else{&w.tab};
-                if let Some(frame)=target.browser.as_ref().and_then(|b|b.focused_frame().or_else(||b.main_frame())) {
-                    match command {Undo=>frame.undo(),Redo=>frame.redo(),Cut=>frame.cut(),Copy=>frame.copy(),Paste=>frame.paste(),SelectAll=>frame.select_all(),_=>{}}
-                }
+                edit_page(target, command);
                 return;
             }
         }
@@ -253,13 +312,42 @@ impl App {
         if command==Redo || (terminal&&!cfg!(target_os="macos")) {self.mods|=ModifiersState::SHIFT;}
         let ev=KeyIn{physical_key:PhysicalKey::Code(code),logical_key:Key::Character(text.into()),text:None,state:winit::event::ElementState::Pressed,repeat:false};
         // Editors need their standard editing chord before global app chords.
-        if !(self.palette.is_none() && self.editor_key(&ev)) {self.key_in(&ev);}
+        if !(self.settings_view.is_none() && self.palette.is_none() && self.editor_key(&ev)) {self.key_in(&ev);}
         self.mods=saved;
+    }
+}
+
+fn edit_page(tab: &crate::browser::BrowserTab, command: Command) {
+    use Command::*;
+    {
+        let s = tab.shared.borrow();
+        if s.dialog.is_some() { return; }
+        if let Some(native) = &s.native {
+            if native.visible_at_home() { native.edit(command); }
+            return;
+        }
+    }
+    if let Some(frame) = tab.browser.as_ref().and_then(|b| b.focused_frame().or_else(|| b.main_frame())) {
+        match command {
+            Undo => frame.undo(), Redo => frame.redo(), Cut => frame.cut(),
+            Copy => frame.copy(), Paste => frame.paste(), SelectAll => frame.select_all(), _ => {}
+        }
     }
 }
 
 #[cfg(test)] mod tests {
     use super::*;
+    #[test]
+    fn floating_window_commands_never_fall_through_to_a_main_tab() {
+        use Command::*;
+        for item in ITEMS {
+            assert_eq!(Target::Pip.accepts(item.command), matches!(item.command, Quit | CloseTab | CloseWindow));
+        }
+        for command in [Reload, HardReload, Copy, Paste, SelectAll, CloseWindow] {
+            assert!(Target::Little.accepts(command));
+        }
+        assert!(!Target::Little.accepts(NextTab));
+    }
     #[test] fn every_menu_item_has_a_unique_round_tripping_command() {
         for (i,item) in ITEMS.iter().enumerate(){assert_eq!(from_id(&format!("nus-app-{i}")),Some(item.command));assert_eq!(ITEMS.iter().filter(|v|v.command==item.command).count(),1);}
         assert_eq!(from_id("hatch-show"),None);assert_eq!(from_id("nus-app-999999"),None);

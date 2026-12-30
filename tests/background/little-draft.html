@@ -1,0 +1,14 @@
+<!doctype html><title>Little draft</title>
+<style>input,button{position:absolute;left:20px;top:20px;width:200px;height:40px}button{top:90px}</style>
+<input id="draft"><button onclick="alert('Review draft')">Review</button>
+<script>
+const releases = [];
+let leaveRequests = 0;
+addEventListener('keyup', event => {
+  releases.push(event.keyCode);
+  if (event.key === 'Escape' || event.keyCode === 27) draft.value = '';
+});
+addEventListener('beforeunload', event => {
+  if (draft.value) { leaveRequests++; event.preventDefault(); event.returnValue = ''; }
+});
+</script>

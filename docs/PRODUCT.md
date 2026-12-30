@@ -169,8 +169,8 @@ state, rasterized from SVG into the glyph atlas. Text labels in the chrome
 give way to icons; caps labels remain for words that are content (tab titles,
 section names).
 
-**Header.** Platform-native controls (traffic lights left on macOS; — ▢ ✕
-right elsewhere), drag anywhere else. Left: wordmark, then a clickable crumb
+**Header.** AppKit traffic lights on the left on macOS and nus-drawn
+window buttons on the right on Windows and Linux. Drag in open header space. Left: wordmark, then a clickable crumb
 (Space → Space switcher, tab → palette, cwd → open here). When a browser pane
 is focused the crumb becomes an editable URL field. Right: a status cluster —
 waiting count, PiP, assistant, local ports — as icons with counts.
@@ -1666,9 +1666,11 @@ Initial shell rendering happens before the main window becomes visible.
 
 Run `scripts/check-traffic-lights.py` against a review bundle for native hit tests,
 resize/fullscreen transitions, theme changes, hidden headers and custom borders.
-The grouped-hover host uses an isolated AppKit compatibility selector in
-`macos.rs`; native hover/menu behavior and macOS 26 Liquid Glass appearance need
-platform UI verification in addition to these geometry checks.
+A tracking area spans the three AppKit buttons and the gaps between them.
+On entry and exit, nus refreshes each button cell. The group retains its
+AppKit compatibility selector in `macos.rs`. The [background hover check](BACKGROUND_CHECKS.md)
+compares each button’s rendered state. Verify physical hover, the green button’s
+menu and system appearance on a visible window.
 
 Run scripts/check-downloads-sidebar.py for local CEF transfers, naming and
 collision handling, pause/resume/cancel/retry, search, history clearing without

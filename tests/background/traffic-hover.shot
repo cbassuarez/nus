@@ -1,0 +1,17 @@
+wait 1500
+hover 600 400
+wait 350
+trafficcheck
+traffichovercheck
+trafficsize 700 650
+wait 800
+trafficcheck
+traffichovercheck
+appearance ink
+wait 350
+trafficcheck
+traffichovercheck
+trafficsize 1200 800
+wait 800
+trafficcheck
+traffichovercheck

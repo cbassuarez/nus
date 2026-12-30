@@ -3,7 +3,7 @@
 <p align="center"><em>terminus</em>: the endpoint. the last terminal emulator, multiplexer, and browser you’ll install.</p>
 
 <p align="center">
-  <a href="https://github.com/cbassuarez/nus/releases">Download</a> ·
+  <a href="https://github.com/cbassuarez/nus/releases/latest">Download</a> ·
   <a href="docs/PRODUCT.md">Product</a> ·
   <a href="docs/ARCHITECTURE.md">Architecture</a> ·
   <a href="SECURITY.md">Security</a> ·
@@ -11,7 +11,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/cbassuarez/nus/releases"><img alt="Latest preview release" src="https://img.shields.io/github/v/release/cbassuarez/nus?include_prereleases&amp;sort=semver&amp;filter=%2Apreview%2A&amp;label=preview"></a>
+  <a href="https://github.com/cbassuarez/nus/releases/latest"><img alt="Latest stable release" src="https://img.shields.io/github/v/release/cbassuarez/nus?label=stable"></a>
   <a href="https://github.com/cbassuarez/nus/actions/workflows/ci.yml"><img alt="CI on main" src="https://github.com/cbassuarez/nus/actions/workflows/ci.yml/badge.svg?branch=main"></a>
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/github/license/cbassuarez/nus"></a>
 </p>
@@ -110,15 +110,17 @@ macOS app in the Blueprint theme. Click any screenshot for its original pixels.
 
 ## Status
 
-Native preview releases are published for macOS, Windows and Linux. They are previews: expect breakage and no support schedule.
+[Download the latest stable release](https://github.com/cbassuarez/nus/releases/latest) or read [what changed in 0.0.3](docs/releases/v0.0.3.md).
 
-| Platform | Target | Preview |
-| --- | --- | :---: |
-| macOS | Apple silicon | ✓ |
-| Windows 11 | x86-64 | ✓ |
-| Linux | Wayland + X11, x86-64 | ✓ |
+| Platform | Target | Stable installation |
+| --- | --- | --- |
+| macOS | Apple silicon | Unzip the notarized Mac package and move nus.app to Applications. |
+| Windows 11 | x86-64 | Run the signed `-setup.exe` installer. |
+| Linux | Wayland + X11, x86-64 | Install the `.deb` on Debian or Ubuntu, or extract the `.tar.gz` archive. |
 
-### Install
+Check the package against `SHA256SUMS.txt` on the release page. Stable and preview use separate profiles.
+
+### Command line
 
 Every channel installs the same command, `nus`: on its own it opens nus, and
 inside or outside nus it drives the running app (`nus open <url>`, `nus ls`,
@@ -131,6 +133,10 @@ beside this one, settings carried over if asked) and `nus logs [--bundle]`
 (where the logs are; a report with secrets, addresses and home paths
 removed). Syncing between your devices — pairing, the paper key, devices,
 rotation, conflicts, restore — is `nus sync …` (docs/SYNC.md).
+
+### Preview packages
+
+The commands below opt into the preview channel.
 
 macOS (Homebrew):
 
@@ -152,8 +158,11 @@ sudo curl -fsSLo /etc/apt/sources.list.d/nus-preview.sources https://github.com/
 sudo apt update && sudo apt install nus-preview
 ```
 
-Or one line, which checks the download against the release's checksums and
-uses apt where it can (macOS and Linux, then Windows):
+[Browse all releases](https://github.com/cbassuarez/nus/releases) for individual preview downloads.
+
+### Website installers
+
+The website scripts check release hashes and use apt where available. For a specific version and channel, use the GitHub release page above.
 
 ```sh
 curl -fsSL https://cbassuarez.com/nus.dev/install.sh | sh
@@ -162,8 +171,6 @@ curl -fsSL https://cbassuarez.com/nus.dev/install.sh | sh
 ```powershell
 irm https://cbassuarez.com/nus.dev/install.ps1 | iex
 ```
-
-Or [download the latest preview](https://github.com/cbassuarez/nus/releases) directly.
 
 ## What this is, and isn't
 
@@ -181,8 +188,8 @@ That means:
 - **I read bug reports and small fixes.** A crash with a reproduction, a
   platform build fix, a typo, a wrong doc: very much welcome. I’ll try to stamp out bugs as quickly as they come in. See
   [CONTRIBUTING.md](CONTRIBUTING.md) before opening anything, and email contact@cbassuarez.com for secured/responsible disclosure of vulnerabilities. There are limited funds available (I am one person, funding this by themselves, though I am awaiting extra funding to establish an actual program).
-- **Preview releases, no support schedule.** Native previews are published for
-  macOS, Windows and Linux. Expect breakage and expect no answer on a schedule.
+- **Stable and preview channels.** See the [maintenance policy](docs/MULTI_VERSION_SUPPORT.md)
+  for supported stable versions. Preview builds are for early testing.
 
 ## Building
 
@@ -202,6 +209,10 @@ cd spikes/composite && cargo build   # the app (still called the composite spike
 `spikes/composite` is the app; it moves into `crates/app` when the spike is
 done. See [docs/SPIKES.md](docs/SPIKES.md) for what was de-risked and
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the decisions.
+
+On macOS, [run background checks and send agent pings](docs/BACKGROUND_CHECKS.md)
+through Hatch and the menu bar. A window request can wait for approval while you
+keep working in another app.
 
 ## Credits
 

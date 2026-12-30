@@ -1,6 +1,6 @@
 (() => {
   if (window.__nus) return;
-  const st = { best: null, error: null, command: 0, eme: new Map() };
+  const st = { best: null, pinned: undefined, error: null, command: 0, eme: new Map() };
   let edited = false, lastReport = "";
   // Editing is sticky for this document. Re-scanning media on every input
   // adds page-sized work to typing and bulk form updates for no state change.
@@ -26,9 +26,21 @@
     let best = null, area = 0, playing = false;
     for (const v of media) {
       if (v.tagName !== 'VIDEO') continue;
+      // Pausing a movie must not hand its controls or crop to a playing
+      // preview. Keep scanning the whole page for playback and DRM below.
+      if (st.pinned !== undefined && (v !== st.pinned || !v.isConnected)) continue;
       const r = v.getBoundingClientRect();
-      const a = r.width * r.height, active = !v.paused && !v.ended, style = getComputedStyle(v);
+      const active = !v.paused && !v.ended, style = getComputedStyle(v);
       if (v.readyState <= 0 || r.width <= 80 || r.height <= 0 || style.visibility === 'hidden' || style.display === 'none') continue;
+      // A child document may have scrolled its player wholly out of its
+      // frame. Rank the pixels the top page can actually sample.
+      const frame=v.ownerDocument?.defaultView || window;
+      let a = r.width * r.height;
+      if (frame !== frame.top) {
+        const crop=topBounds({x:r.left,y:r.top,w:r.width,h:r.height},frame);
+        if (!crop) continue;
+        a=crop.w*crop.h;
+      }
       if (!best || (active && !playing) || (active === playing && (a > area || (a === area && v === st.best)))) {
         area = a; best = v; playing = active;
       }
@@ -36,7 +48,9 @@
     return best;
   }
   function report() {
-    const elements=mediaElements(), v = pick(elements); st.best = v;
+    const elements=mediaElements(), v = pick(elements);
+    if (v !== st.best) st.error = null;
+    st.best = v;
     let p = null;
     if (v) {
       const r = topBounds(pictureBounds(v),v.ownerDocument?.defaultView || window);
@@ -135,12 +149,24 @@
     const elements=mediaElements();
     return st.best?.isConnected && st.best.readyState > 0 && elements.includes(st.best) ? st.best : (st.best=pick(elements));
   };
+  function pin(on) {
+    if (!!on === (st.pinned !== undefined)) return;
+    // undefined releases selection. A missing player stays missing for
+    // this PiP session, even if the page inserts a new video with its URL.
+    st.pinned = on ? (st.best ?? pick()) : undefined;
+    cancelSkip();
+    ++st.command;
+    st.error = null;
+    report();
+  }
   function command(action, failure) {
     const v=V(), id=++st.command; st.error=null;
     if (!v) { st.error='unavailable'; report(); return; }
+    const src=v.currentSrc || v.src || '', stream=v.srcObject;
     const failed = e => {
       // A pause or newer command can reject an older pending play request.
-      if (id !== st.command || !v.isConnected) return;
+      if (id !== st.command || !v.isConnected || V()!==v ||
+          v.srcObject!==stream || (v.currentSrc || v.src || '')!==src) return;
       st.error=failure === 'play-failed' && e?.name === 'NotAllowedError' ? 'play-blocked' : failure;
       report();
     };
@@ -175,6 +201,7 @@
     if (!q) return;
     clearTimeout(q.timer); clearTimeout(q.expiry);
     q.v.removeEventListener?.('seeked',q.settled);
+    q.v.removeEventListener?.('emptied',q.emptied);
     q.doc?.removeEventListener?.('pointerdown',q.interrupted,true);
     q.doc?.removeEventListener?.('keydown',q.interrupted,true);
   }
@@ -185,41 +212,51 @@
       key:v, time:()=>v.currentTime, paused:()=>v.paused,
       clamp:(t,d)=>clampSeek(v,t,d), seek:t=>{v.currentTime=t;}, play:()=>v.play(), valid:()=>true,
     };
-    const src=v.currentSrc || v.src || '', now=Date.now();
+    const src=v.currentSrc || v.src || '', stream=v.srcObject, now=Date.now();
     let q=skipQueue;
-    if (!q || q.v!==v || q.driver.key!==driver.key || q.src!==src) {
+    if (!q || q.v!==v || q.driver.key!==driver.key || q.src!==src || q.stream!==stream) {
       cancelSkip();
-      q={v,src,driver,target:Number.isFinite(driver.time())?driver.time():0,
+      q={v,src,stream,driver,revision:0,target:Number.isFinite(driver.time())?driver.time():0,
          resume:!driver.paused()&&!v.ended,first:now,timer:null,expiry:null,doc:v.ownerDocument || document};
       skipQueue=q;
-      q.valid=()=>skipQueue===q && v.isConnected && V()===v && (v.currentSrc || v.src || '')===src && driver.valid();
+      q.valid=()=>skipQueue===q && v.isConnected && V()===v && v.srcObject===stream && (v.currentSrc || v.src || '')===src && driver.valid();
       q.restore=()=>{
         if (q.valid() && q.resume && !q.restored && !v.ended && driver.paused()) {
           q.restored=true;
           command(()=>driver.play(),'play-failed');
         }
       };
-      q.settled=()=>{if(skipQueue!==q)return;if (!q.valid()) {cancelSkip();return;} q.restore(); if(!q.timer)cancelSkip();};
+      q.settled=()=>{if(skipQueue!==q || q.timer!==null)return;if(q.valid())q.restore();cancelSkip();};
+      q.emptied=()=>{if(skipQueue===q)cancelSkip();};
       // A real page interaction or an explicit nus transport command wins
       // over any delayed resume from a previous skip.
       q.interrupted=e=>{if(e.isTrusted)cancelSkip();};
       v.addEventListener?.('seeked',q.settled);
+      v.addEventListener?.('emptied',q.emptied);
       q.doc?.addEventListener?.('pointerdown',q.interrupted,true);
       q.doc?.addEventListener?.('keydown',q.interrupted,true);
     }
     try { q.target=driver.clamp(q.target+delta,delta); }
     catch (_) { cancelSkip(); command(()=>{throw new Error('seek target unavailable');},'seek-failed'); return; }
-    clearTimeout(q.timer);
+    // Pending seeks share a target, but an old asynchronous completion
+    // must never restart playback or discard a newer key press.
+    const revision=++q.revision;
+    const current=()=>skipQueue===q && q.revision===revision;
+    clearTimeout(q.timer); clearTimeout(q.expiry);
     q.timer=setTimeout(()=>{
+      if(!current())return;
       q.timer=null;
       if(!q.valid()){cancelSkip();return;}
       q.first=Date.now(); q.restored=false;
-      clearTimeout(q.expiry);q.expiry=setTimeout(()=>{if(skipQueue===q)cancelSkip();},10000);
+      q.expiry=setTimeout(()=>{if(current())cancelSkip();},10000);
       command(()=>{
         try {
           const result=driver.seek(q.target);
-          if(result?.then)return result.then(()=>q.restore(),error=>{if(skipQueue===q)cancelSkip();throw error;});
-          q.restore();
+          if(result?.then)return result.then(()=>{if(current())q.restore();},error=>{
+            if(!current())return;
+            cancelSkip();throw error;
+          });
+          if(current())q.restore();
         } catch(error) { if(skipQueue===q)cancelSkip(); throw error; }
       },'seek-failed');
     },Math.max(0,Math.min(100,250-(now-q.first))));
@@ -256,6 +293,7 @@
   }
   window.__nus = {
     report,
+    pin,
     selectedVideo: V,
     command,
     seek,

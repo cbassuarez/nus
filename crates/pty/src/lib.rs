@@ -6,7 +6,7 @@ pub mod ports;
 mod ring;
 
 use std::io::{Read, Write};
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc, OnceLock};
 use std::thread;
 
 use anyhow::{Context, Result};
@@ -121,6 +121,7 @@ enum Inner {
         output: mpsc::Receiver<Vec<u8>>,
     },
     Held(hold::Client),
+    Closed(Arc<OnceLock<u32>>),
 }
 
 impl Pty {
@@ -163,7 +164,7 @@ impl Pty {
     pub fn held_id(&self) -> Option<&str> {
         match &self.inner {
             Inner::Held(c) => Some(&c.info.id),
-            Inner::Local { .. } => None,
+            Inner::Local { .. } | Inner::Closed(_) => None,
         }
     }
 
@@ -257,6 +258,7 @@ impl Pty {
         let rx = match &self.inner {
             Inner::Local { output, .. } => output,
             Inner::Held(c) => &c.output,
+            Inner::Closed(_) => return Vec::new(),
         };
         let mut out = Vec::new();
         while out.len() < 1024 * 1024 {
@@ -279,6 +281,7 @@ impl Pty {
                 Ok(())
             }
             Inner::Held(c) => c.write(bytes),
+            Inner::Closed(_) => anyhow::bail!("terminal closed"),
         }
     }
 
@@ -298,6 +301,7 @@ impl Pty {
                 })
                 .context("pty resize"),
             Inner::Held(c) => c.resize(cols, rows, cell_px),
+            Inner::Closed(_) => Ok(()),
         }
     }
 
@@ -306,6 +310,7 @@ impl Pty {
         match &mut self.inner {
             Inner::Local { child, .. } => child.try_wait().ok().flatten().map(|s| s.exit_code()),
             Inner::Held(c) => c.exit_code(),
+            Inner::Closed(exit) => exit.get().copied(),
         }
     }
 
@@ -319,6 +324,9 @@ impl Pty {
     /// The same, over a process table already read: closing a stack of
     /// tabs reads it once and hands it to each shell.
     pub fn kill_with(&mut self, tree: Option<&std::collections::HashMap<u32, (u32, String)>>) {
+        if self.reaped {
+            return;
+        }
         // Children first, while the shell is still their parent.
         if let Some(pid) = self.local_pid() {
             match tree {
@@ -335,7 +343,7 @@ impl Pty {
     pub fn local_pid(&self) -> Option<u32> {
         match &self.inner {
             Inner::Local { .. } => self.pid(),
-            Inner::Held(_) => None,
+            Inner::Held(_) | Inner::Closed(_) => None,
         }
     }
 
@@ -343,30 +351,48 @@ impl Pty {
     /// Closing several tabs reaps them together — one reading of the
     /// process table, one grace period — and then calls this on each.
     pub fn kill_reaped(&mut self) {
-        match &mut self.inner {
-            Inner::Local { child, .. } => {
-                let _ = child.kill();
-            }
-            Inner::Held(c) => c.kill(),
+        if self.reaped {
+            return;
         }
-        self.release_output();
         self.reaped = true;
-    }
-
-    /// Keep the pipe draining while the pty closes. The reader thread
-    /// parks on a full channel when nobody is taking output — a tab that
-    /// is closing, a test that never read — and ConPTY's conhost blocks
-    /// `ClosePseudoConsole` until its output has been read, so a master
-    /// dropped over a full channel never comes back. A drain thread takes
-    /// the receiver and eats until the reader sees EOF.
-    fn release_output(&mut self) {
-        if let Inner::Local { output, .. } = &mut self.inner {
-            let (_, parked) = mpsc::sync_channel(0);
-            let rx = std::mem::replace(output, parked);
-            let _ = thread::Builder::new()
-                .name("pty-drain".into())
-                .spawn(move || for _ in rx {});
+        if let Inner::Held(c) = &mut self.inner {
+            c.kill();
+            return;
         }
+
+        // Release the master even if the caller keeps the Pty to poll
+        // exit_code (nus-hold). A Unix shell can be waiting for the
+        // terminal to close while exiting. Never wait for it on the UI.
+        let exit = Arc::new(OnceLock::new());
+        let Inner::Local {
+            master,
+            writer,
+            mut child,
+            output,
+        } = std::mem::replace(&mut self.inner, Inner::Closed(exit.clone()))
+        else {
+            return;
+        };
+        let _ = thread::Builder::new()
+            .name("pty-drain".into())
+            .spawn(move || {
+                // The tree pass usually stopped the shell already. Collect
+                // its status even when it exits during the fallback signal.
+                if matches!(child.try_wait(), Ok(None)) {
+                    let _ = child.kill();
+                }
+                // On Windows the reader must keep draining while the
+                // caller drops the master, or ClosePseudoConsole can block.
+                #[cfg(windows)]
+                for _ in output {}
+                #[cfg(not(windows))]
+                drop(output);
+                if let Ok(status) = child.wait() {
+                    let _ = exit.set(status.exit_code());
+                }
+            });
+        drop(writer);
+        drop(master);
     }
 }
 
@@ -455,6 +481,7 @@ impl Pty {
         match &self.inner {
             Inner::Local { child, .. } => child.process_id(),
             Inner::Held(c) => Some(c.info.pid),
+            Inner::Closed(_) => None,
         }
     }
 

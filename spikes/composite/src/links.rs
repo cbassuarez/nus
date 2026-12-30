@@ -31,6 +31,37 @@ pub fn normalize(url: &str) -> String {
     }
 }
 
+/// The address to store as the home page, from what someone typed: a web
+/// or file address, `localhost`, or a dotted host (`example.com/path`).
+/// `https://` is supplied when no scheme is given. Words, commands and
+/// anything with spaces are refused. A home page of `home` opened a broken
+/// tab at launch and on every ⌘T.
+pub fn home_address(typed: &str) -> Option<String> {
+    let t = typed.trim();
+    if t.is_empty() || t.contains(char::is_whitespace) || t.contains('\\') {
+        return None;
+    }
+    let lower = t.to_ascii_lowercase();
+    let full = if lower.starts_with("localhost") || lower.starts_with("127.0.0.1") {
+        format!("http://{t}")
+    } else if lower.contains("://") {
+        t.to_string()
+    } else {
+        let host = t.split(['/', '?', '#']).next().unwrap_or("");
+        let host_only = host.split(':').next().unwrap_or("");
+        if !host_only.contains('.') || host_only.starts_with('.') || host_only.ends_with('.') {
+            return None;
+        }
+        format!("https://{t}")
+    };
+    let parsed = url::Url::parse(&full).ok()?;
+    match parsed.scheme() {
+        "http" | "https" => parsed.host_str().filter(|h| !h.is_empty()).map(|_| full),
+        "file" => Some(full),
+        _ => None,
+    }
+}
+
 /// A path as typed, with `~` standing for the home folder.
 pub fn expand_home(path: &str) -> std::path::PathBuf {
     let p = path.trim().trim_matches('"');
@@ -184,6 +215,20 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn home_address_takes_addresses_and_refuses_words() {
+        assert_eq!(home_address("example.com").as_deref(), Some("https://example.com"));
+        assert_eq!(home_address(" github.com/me/repo ").as_deref(), Some("https://github.com/me/repo"));
+        assert_eq!(home_address("https://news.ycombinator.com/").as_deref(), Some("https://news.ycombinator.com/"));
+        assert_eq!(home_address("localhost:5173").as_deref(), Some("http://localhost:5173"));
+        assert_eq!(home_address("example.com:8080/x").as_deref(), Some("https://example.com:8080/x"));
+        assert!(home_address("file:///Users/me/start.html").is_some());
+        // The cases that broke ⌘T: a word, a command, a sentence.
+        for bad in ["home", "set home", "page", "", "  ", "set", "home example", "javascript:alert(1)", "chrome://settings", "https://", ".com", "example."] {
+            assert_eq!(home_address(bad), None, "{bad:?}");
+        }
+    }
 
     #[test]
     fn hosts_and_schemes() {

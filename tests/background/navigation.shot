@@ -1,0 +1,18 @@
+tab {fixture}/media.html?left
+wait 1700
+pip
+wait 600
+pipassert open
+url {fixture}/media.html?right
+wait 1900
+eval location.search
+awaitreply ?right
+pipassert closed
+pip
+wait 600
+pipassert open
+eval scrollTo(0,1000)
+wait 1650
+eval scrollY
+awaitreply 1000
+pipassert closed

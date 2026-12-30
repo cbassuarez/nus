@@ -1,0 +1,12 @@
+tab {fixture}/little-draft.html?left
+wait 1600
+tab {fixture}/little-draft.html?right
+wait 1600
+pane join 1
+wait 500
+assertlayout split=yes
+pane kill right
+wait 750
+assertlayout split=no left=web
+eval location.search
+awaitreply ?left

@@ -148,6 +148,7 @@ impl App {
 
     /// From the floating window into this tab's shell.
     pub(crate) fn dock_from_pip(&mut self) -> bool {
+        if self.refresh_pip_source().is_none() { return false; }
         let Some((tab, right)) = self.pip.as_ref().map(|p| (p.tab_id, p.right)) else { return false };
         if self.protected_source((tab, right)) {
             self.notice(icons::PIP, "Protected Video", "it plays in picture in picture, not over a shell");

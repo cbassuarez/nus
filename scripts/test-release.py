@@ -48,7 +48,10 @@ class ReleaseTests(unittest.TestCase):
         self.assertIn('--latest=false',calls[-1])
         manifest=json.loads((self.root/'release.json').read_text())
         self.assertEqual(len(manifest['assets']),3)
-        self.assertNotIn('## Changes',(self.root/'notes.md').read_text())
+        notes=(self.root/'notes.md').read_text()
+        self.assertNotIn('## Changes',notes)
+        self.assertIn('Preview builds',notes)
+        self.assertIn('NUS_CHANNEL=preview sh',notes)
 
     def test_preview_seven_notes_include_summary_and_revision_pinned_review_link(self):
         self.tag='v0.0.1-preview.7'
@@ -84,7 +87,11 @@ class ReleaseTests(unittest.TestCase):
         calls=self.run_release(targets='linux-x86_64')
         manifest=json.loads((self.root/'release.json').read_text())
         self.assertEqual([e['target'] for e in manifest['assets']],['linux-x86_64'])
-        self.assertIn('Not included in this preview:',(self.root/'notes.md').read_text())
+        notes=(self.root/'notes.md').read_text()
+        self.assertIn('Not included in this preview:',notes)
+        self.assertIn('NUS_CHANNEL=preview sh',notes)
+        self.assertNotIn('-setup.exe',notes)
+        self.assertNotIn('nus.app',notes)
         self.assertEqual(len([a for a in calls[-2] if a.endswith('.zip')]),1)
 
     def test_stable_cannot_omit_platforms(self):
@@ -120,6 +127,46 @@ class ReleaseTests(unittest.TestCase):
         with patch.object(release.support,'evaluate',return_value={'kind':'current','latest':True,'support_until':None}):
             calls=self.run_release()
         self.assertIn('--latest=true',calls[-1])
+        self.assertNotIn('--prerelease',calls[1])
+        notes=(self.root/'notes.md').read_text()
+        self.assertIn('The macOS app is notarized.',notes)
+        self.assertNotIn('Preview builds',notes)
+        self.assertNotIn('NUS_CHANNEL=preview',notes)
+        self.assertIn('curl -fsSL https://cbassuarez.com/nus.dev/install.sh | sh',notes)
+
+    def test_release_candidate_rides_preview_under_stable_gates(self):
+        self.tag='v0.0.1-rc.1'
+        for p in self.root.glob('*.json'):
+            v=json.loads(p.read_text());v['version']=self.tag;p.write_text(json.dumps(v))
+        with self.assertRaisesRegex(ValueError,'every platform'): self.run_release(targets='linux-x86_64')
+        with self.assertRaisesRegex(ValueError,'not signed'): self.run_release()
+        signing={'linux-x86_64':'checksum','macos-arm64':'notarized','windows-x86_64':'authenticode'}
+        for target in signing:
+            path=self.root/f'{target}.json'
+            record=json.loads(path.read_text());record['signing']=signing[target];path.write_text(json.dumps(record))
+        with self.assertRaisesRegex(ValueError,'installer'): self.run_release()
+        self.with_installer()
+        calls=self.run_release()
+        manifest=json.loads((self.root/'release.json').read_text())
+        self.assertEqual(manifest['channel'],'preview')
+        self.assertEqual(manifest['maintenance']['kind'],'preview')
+        self.assertIn('--prerelease',calls[1])
+        self.assertIn('--latest=false',calls[-1])
+        notes=(self.root/'notes.md').read_text()
+        self.assertIn('release candidate for nus 0.0.1',notes)
+        self.assertIn('NUS_CHANNEL=preview sh',notes)
+        self.assertNotIn('Every package is signed',notes)
+
+    def test_strict_mac_requires_notarization_inputs_before_bundling(self):
+        mac = {key:'dummy' for key in release.package.MAC_SIGNING if key.startswith('MACOS_')}
+        for tag in ['v0.0.3', 'v0.0.3-rc.1']:
+            argv=['package','--tag',tag,'--target','macos-arm64']
+            with self.subTest(tag=tag), patch.dict('os.environ',mac,clear=True), \
+                    patch.object(sys,'argv',argv), patch.object(release.package,'ROOT',self.root), \
+                    patch.object(release.package.subprocess,'run') as run:
+                with self.assertRaisesRegex(ValueError,'APPLE_API_KEY, APPLE_API_KEY_ID, APPLE_API_ISSUER'):
+                    release.package.main()
+                run.assert_not_called()
 
     def test_invalid_tag_cannot_publish(self):
         self.tag='v0.0.1-preview.invalid'
@@ -339,7 +386,7 @@ class ReleaseTests(unittest.TestCase):
         # People are pointed at the installer; the ZIP is described as the updater's.
         notes=(self.root/'notes.md').read_text()
         self.assertIn('windows-x86_64 (installer) |',notes)
-        self.assertIn('Windows: download the -setup.exe installer and run it',notes)
+        self.assertIn('On Windows, download the -setup.exe installer and run it',notes)
         self.assertNotIn('extract the portable ZIP',notes)
 
     def test_corrupt_installer_cannot_publish(self):
@@ -371,6 +418,7 @@ class ReleaseTests(unittest.TestCase):
         with patch('sys.stderr'):
             with self.assertRaises(SystemExit): self.package()
             with self.assertRaises(SystemExit): self.package('--unsigned-preview',tag='v0.0.1')
+            with self.assertRaises(SystemExit): self.package('--unsigned-preview',tag='v0.0.1-rc.1')
 
     def test_windows_unsigned_preview_says_so(self):
         with patch.dict('os.environ',self.windows_payloads()):
@@ -386,6 +434,10 @@ class DebianPackageTests(unittest.TestCase):
         self.assertEqual(self.linux.deb_version('v1.2.3'),'1.2.3')
         self.assertEqual(self.linux.package_name('v1.2.3'),'nus')
         self.assertEqual(self.linux.package_name('v1.2.3-preview.1'),'nus-preview')
+        # A release candidate: after every preview of its version, before it.
+        self.assertEqual(self.linux.deb_version('v0.0.3-rc.1'),'0.0.3~rc.1')
+        self.assertEqual(self.linux.package_name('v0.0.3-rc.1'),'nus-preview')
+        self.assertEqual(self.linux.app_id('v0.0.3-rc.1'),'dev.nus.app.preview')
 
     def test_system_entry_matches_registration(self):
         # Pinned identically in default_browser/linux.rs
@@ -428,7 +480,7 @@ managers_spec.loader.exec_module(managers)
 
 class PackageManagerTests(unittest.TestCase):
     def manifest(self,tag='v0.0.2-preview.9',mac='ad-hoc'):
-        return {'schema':1,'state':'active','version':tag,'channel':'preview' if '-preview.' in tag else 'stable','assets':[
+        return {'schema':1,'state':'active','version':tag,'channel':'preview' if '-' in tag else 'stable','assets':[
             {'target':'macos-arm64','signing':mac,'sha256':'a'*64,'name':f'nus-{tag[1:]}-macos-arm64.zip'},
             {'target':'windows-x86_64','signing':'authenticode','sha256':'b'*64,'name':f'nus-{tag[1:]}-windows-x86_64.zip',
              'installer':{'name':f'nus-{tag[1:]}-windows-x86_64-setup.exe','sha256':'c'*64,'size':1}}]}
@@ -442,6 +494,14 @@ class PackageManagerTests(unittest.TestCase):
         self.assertEqual(token,'nus')
         self.assertIn('version "1.0.0"',cask)
         self.assertNotIn('quarantine',cask)
+        # A release candidate is the preview cask's, and its livecheck finds it.
+        token,cask=managers.homebrew(self.manifest('v0.0.3-rc.1','notarized'))
+        self.assertEqual(token,'nus@preview')
+        self.assertIn('version "0.0.3-rc.1"',cask)
+        self.assertIn('(?:preview|rc)',cask)
+        self.assertNotIn('quarantine',cask)
+        folder,_=managers.winget(self.manifest('v0.0.3-rc.1','notarized'))
+        self.assertEqual(folder,Path('manifests/c/cbassuarez/nus/Preview/0.0.3-rc.1'))
 
     def test_winget_manifests(self):
         folder,files=managers.winget(self.manifest())
