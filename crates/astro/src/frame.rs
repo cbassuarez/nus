@@ -165,8 +165,8 @@ mod tests {
     #[test]
     fn rotation_is_orthonormal() {
         let f = sky_frame(1_750_000_000_000.0, &Observer::new(-33.9, 151.2));
-        for i in 0..3 {
-            let n: f32 = f.rotation[i].iter().map(|v| v * v).sum();
+        for row in &f.rotation {
+            let n: f32 = row.iter().map(|v| v * v).sum();
             assert!((n - 1.0).abs() < 1e-5);
         }
         let n: f32 = f.ecliptic_north.iter().map(|v| v * v).sum();

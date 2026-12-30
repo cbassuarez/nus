@@ -767,12 +767,14 @@ impl StarName {
     /// Distance in light years from the parallax, and whether it is well
     /// measured (error under a tenth of the parallax).
     pub fn distance_ly(&self) -> Option<(f32, bool)> {
-        (self.parallax_mas > 0.5).then(|| {
-            (
+        if self.parallax_mas > 0.5 {
+            Some((
                 3261.56 / self.parallax_mas,
                 self.parallax_error_mas < 0.1 * self.parallax_mas,
-            )
-        })
+            ))
+        } else {
+            None
+        }
     }
 }
 

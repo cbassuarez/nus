@@ -1108,6 +1108,27 @@ fn usable_headroom(value: Option<f32>) -> f32 {
         .clamp(1.0, 3.0)
 }
 
+/// A cloneable handle that can bind external textures without borrowing
+/// the whole [`Gpu`] — CEF paint callbacks hold one.
+#[derive(Clone)]
+pub struct TextureBinder {
+    device: wgpu::Device,
+    bgl: wgpu::BindGroupLayout,
+    sampler: wgpu::Sampler,
+}
+
+impl TextureBinder {
+    pub fn bind(&self, texture: &wgpu::Texture) -> Arc<wgpu::BindGroup> {
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        Arc::new(Gpu::make_bind(
+            &self.device,
+            &self.bgl,
+            &view,
+            &self.sampler,
+        ))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::usable_headroom;
@@ -1135,26 +1156,5 @@ mod tests {
         }
         assert_eq!(usable_headroom(Some(1.5)), 1.5);
         assert_eq!(usable_headroom(Some(8.0)), 3.0);
-    }
-}
-
-/// A cloneable handle that can bind external textures without borrowing
-/// the whole [`Gpu`] — CEF paint callbacks hold one.
-#[derive(Clone)]
-pub struct TextureBinder {
-    device: wgpu::Device,
-    bgl: wgpu::BindGroupLayout,
-    sampler: wgpu::Sampler,
-}
-
-impl TextureBinder {
-    pub fn bind(&self, texture: &wgpu::Texture) -> Arc<wgpu::BindGroup> {
-        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        Arc::new(Gpu::make_bind(
-            &self.device,
-            &self.bgl,
-            &view,
-            &self.sampler,
-        ))
     }
 }

@@ -257,9 +257,7 @@ impl Grid {
             }
             self.lines.insert(bottom, Row::blank(self.cols, template));
         }
-        for r in top..=bottom {
-            self.damage[r] = true;
-        }
+        self.damage[top..=bottom].fill(true);
         // Keep the viewer anchored on the same history rows while scrolled up.
         if self.display_offset > 0 && full && keep_history {
             self.display_offset = (self.display_offset + n).min(self.scrollback.len());
@@ -276,9 +274,7 @@ impl Grid {
             self.lines.remove(bottom);
             self.lines.insert(top, Row::blank(self.cols, template));
         }
-        for r in top..=bottom {
-            self.damage[r] = true;
-        }
+        self.damage[top..=bottom].fill(true);
     }
 
     pub fn clear_all(&mut self, template: &Cell) {

@@ -1857,9 +1857,7 @@ impl Handler for Term {
         let end = (col + n).min(self.cols());
         let erased = self.erased();
         let r = self.grid_mut().row_mut(row);
-        for c in col..end {
-            r.cells[c] = erased;
-        }
+        r.cells[col..end].fill(erased);
         self.cursor.wrap_next = false;
     }
 
@@ -2136,9 +2134,7 @@ impl Handler for Term {
         let grid = self.grid_mut();
         for r in 0..rows {
             let row = grid.row_mut(r);
-            for c in 0..cols {
-                row.cells[c] = cell;
-            }
+            row.cells[..cols].fill(cell);
         }
     }
 
