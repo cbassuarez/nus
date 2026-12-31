@@ -106,6 +106,30 @@ fn return_tab(opener: Option<u64>, mut candidates: impl Iterator<Item = (usize, 
     candidates.find(|&(_, id)| opener.is_none_or(|target| id == target)).map(|(i, _)| i)
 }
 
+/// Consume a pending distance at most once. Chromium can have answered by
+/// the time a slow frame lets us poll again. Expire only unanswered input.
+/// Once cancelled or expired, a later reply has no distance to act on.
+fn poll_swipe(
+    pending: &mut Option<(f32, Instant)>,
+    now: Instant,
+    blocked: bool,
+    answered: bool,
+) -> Option<f32> {
+    let (sx, at) = (*pending)?;
+    let elapsed = now.saturating_duration_since(at);
+    if blocked {
+        *pending = None;
+    } else if answered {
+        *pending = None;
+        tracing::debug!("sideways wheel {sx:.0} released by the page after {} ms", elapsed.as_millis());
+        return Some(sx);
+    } else if elapsed >= HOLD {
+        *pending = None;
+        tracing::debug!("sideways wheel {sx:.0} kept by the page (no answer after {} ms)", elapsed.as_millis());
+    }
+    None
+}
+
 impl App {
     fn back_target(&self, i: usize, require_opener: bool) -> Option<usize> {
         let tab = self.tabs.get(i)?;
@@ -208,19 +232,10 @@ impl App {
         for (right, p) in std::iter::once((false, &mut tab.left)).chain(tab.right.as_mut().map(|p| (true, p))) {
             let Pane::Web(w) = p else { continue };
             let free = std::mem::take(&mut w.tab.shared.borrow_mut().overscroll_side);
-            match w.swipe_pending {
-                Some(_) if blocked || w.tab.shared.borrow().dialog.is_some() => w.swipe_pending = None,
-                Some((sx, at)) if free > 0 && now.duration_since(at) < HOLD => {
-                    w.swipe_pending = None;
-                    // The page had no room: the rest of this gesture is the swipe's.
-                    w.swipe_free = Some(now);
-                    steps.push((right, sx));
-                }
-                Some((sx, at)) if now.duration_since(at) >= HOLD => {
-                    tracing::debug!("sideways wheel {sx:.0} kept by the page (no answer in {} ms)", HOLD.as_millis());
-                    w.swipe_pending = None;
-                }
-                _ => {}
+            let blocked = blocked || w.tab.shared.borrow().dialog.is_some();
+            if let Some(sx) = poll_swipe(&mut w.swipe_pending, now, blocked, free > 0) {
+                w.swipe_free = Some(now);
+                steps.push((right, sx));
             }
         }
         for (right, sx) in steps {
@@ -465,7 +480,29 @@ impl App {
 
 #[cfg(test)]
 mod tests {
-    use super::return_tab;
+    use super::{poll_swipe, return_tab, Duration, Instant, HOLD};
+
+    #[test]
+    fn a_busy_frame_consumes_a_waiting_page_reply_only_once() {
+        let start = Instant::now();
+        let mut pending = Some((900.0, start));
+        let late = start + HOLD + Duration::from_millis(100);
+        assert_eq!(poll_swipe(&mut pending, late, false, true), Some(900.0));
+        assert_eq!(poll_swipe(&mut pending, late, false, true), None);
+    }
+
+    #[test]
+    fn a_reply_cannot_reactivate_cancelled_or_expired_input() {
+        let start = Instant::now();
+        let mut pending = Some((-900.0, start));
+        assert_eq!(poll_swipe(&mut pending, start, false, false), None);
+        assert!(pending.is_some());
+        assert_eq!(poll_swipe(&mut pending, start + HOLD, false, false), None);
+        assert_eq!(poll_swipe(&mut pending, start + HOLD, false, true), None);
+        pending = Some((-900.0, start));
+        assert_eq!(poll_swipe(&mut pending, start, true, true), None);
+        assert_eq!(poll_swipe(&mut pending, start, false, true), None);
+    }
 
     #[test]
     fn back_uses_the_opener_even_after_a_switch_or_reorder() {

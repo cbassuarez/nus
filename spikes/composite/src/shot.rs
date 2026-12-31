@@ -293,7 +293,12 @@ impl App {
             }
         }
         if !self.benchmark_ready(&step) {
-            self.dirty = true;
+            // awaitpage reads the title and CEF paint count on every turn.
+            // Repainting the unchanged window here starves the browser pump
+            // on software renderers. Leave normal paint requests intact.
+            if !step.starts_with("awaitpage ") {
+                self.dirty = true;
+            }
             return;
         }
         self.shot.as_mut().unwrap().next += 1;
