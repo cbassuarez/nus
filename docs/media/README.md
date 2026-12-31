@@ -1,5 +1,21 @@
 # README media
 
+## Clifford attractor
+
+`readme-orbit.png` is the main image in the README.
+The browser draws a Clifford attractor and the terminal plots a histogram
+of step lengths. Both use the same sequence of 2.5 million points. The
+sidebar shows four simulated agents from the `ledgerprep` test fixture.
+
+The macOS build of nus 0.0.4 captured two tiled tabs in an isolated profile
+with `NUS_SHOT`, the Catppuccin theme and chrome opacity set to 66%.
+The 2640 × 1356 export places the transparent window over a gradient
+from amber through violet to teal.
+
+SHA-256 `e66ff371c83b2bbdc67ba99dc80f0c19e908988ea532dc60576cf13a53a0348f`
+
+## Browser and feature captures
+
 The October 4, 2026 README uses native macOS captures from the same Hello World
 project shown on the nus site. The images retain their original PNG pixels;
 the GIF and H.264 videos are the site's existing exports, copied without

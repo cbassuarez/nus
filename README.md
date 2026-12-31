@@ -16,14 +16,14 @@
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/github/license/cbassuarez/nus"></a>
 </p>
 
-[![nus opening a browser page, finding text, revealing its source and keeping the page](docs/media/readme-browser.gif)](docs/media/readme-browser.mp4)
+[![A Clifford attractor in the nus browser beside a terminal histogram of step lengths. The sidebar tracks four simulated agents.](docs/media/readme-orbit.png)](docs/media/readme-orbit.png)
 
-<p align="center"><sub>A page, native Find, its source, and a kept link — in one workspace.</sub></p>
+<p align="center"><sub>The browser draws a Clifford attractor while the terminal plots the distances between successive points.</sub></p>
 
 <p align="center">
   <a href="docs/media/readme-browser.mp4">Watch the browser workflow</a> ·
   <a href="docs/media/readme-shell-page.mp4">Watch a shell start its page</a> ·
-  <a href="docs/media/readme-browser.png">Full-resolution still</a>
+  <a href="docs/media/readme-orbit.png">Full-resolution still</a>
 </p>
 
 ## What nus is
