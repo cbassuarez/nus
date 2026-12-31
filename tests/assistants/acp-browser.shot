@@ -1,0 +1,44 @@
+newshell
+wait 950
+tab {fixture}/fixture.html
+awaitpage Checkout fixture
+pane join 1
+wait 650
+assertlayout split=yes left=term right=web
+focus left
+headerclick assistant
+wait 350
+assertask open
+assistant off
+assistant prepare
+shot start
+assistant copy
+awaitassistant snapshot
+shot prepare
+assistant confirm
+focus right
+eval document.querySelector('#draft').focus(); document.querySelector('#draft').setSelectionRange(12,12); document.activeElement.id
+awaitreply draft
+key z
+awaitassistant checkout
+awaitassistant ready
+assertlayout active=1 focus=right
+eval document.querySelector('#draft').value
+awaitreply orchid draftz
+shot ready
+focus left
+wait 350
+assistant inspect
+wait 600
+hatchshot changes
+assistant output
+wait 150
+hatchshot evidence
+assistant changes
+wait 200
+assistant apply
+awaitassistant applied
+hatchshot applied
+assistant undo
+awaitassistant undone
+hatchshot undone

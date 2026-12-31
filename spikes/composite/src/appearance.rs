@@ -7,12 +7,33 @@ use nus_render::Mode;
 pub struct SystemThemes {
     pub light: Option<StockTheme>,
     pub dark: Option<StockTheme>,
+    // Until explicitly assigned, a slot remembers the last look of that
+    // polarity. Fixed themes must never replace an explicit system choice.
+    #[serde(default)]
+    light_chosen: bool,
+    #[serde(default)]
+    dark_chosen: bool,
 }
 
 impl SystemThemes {
-    pub fn remember(&mut self, theme: StockTheme) {
-        if theme.resolved().mode == Mode::Ink { self.dark = Some(theme); }
-        else { self.light = Some(theme); }
+    fn remember(&mut self, theme: StockTheme, following: bool) {
+        let (slot, chosen) = if theme.resolved().mode == Mode::Ink {
+            (&mut self.dark, self.dark_chosen)
+        } else {
+            (&mut self.light, self.light_chosen)
+        };
+        if !chosen || (following && slot.as_ref().is_some_and(|s| s.name == theme.name)) {
+            *slot = Some(theme);
+        }
+    }
+    fn choose(&mut self, dark: bool, theme: StockTheme) {
+        if dark {
+            self.dark_chosen = true;
+            self.dark = Some(theme);
+        } else {
+            self.light_chosen = true;
+            self.light = Some(theme);
+        }
     }
     pub fn choice(&self, dark: bool) -> StockTheme {
         let saved = if dark { &self.dark } else { &self.light };
@@ -22,19 +43,9 @@ impl SystemThemes {
 }
 
 impl crate::app::App {
-    pub(crate) fn system_theme_options(&self, dark: bool) -> Vec<(String, crate::settings::Hit, bool)> {
-        let current = self.system_themes.choice(dark).name;
-        crate::themes::all().into_iter().enumerate().filter_map(|(i, mut t)| {
-            if t.port { t.prefers_ink = dark; }
-            ((t.resolved().mode == Mode::Ink) == dark).then(|| {
-                let selected = t.name == current;
-                (t.name, crate::settings::Hit::SystemTheme(dark, i), selected)
-            })
-        }).collect()
-    }
     /// Capture edits before leaving a look; the other system choice survives.
     pub(crate) fn remember_appearance(&mut self) {
-        self.system_themes.remember(self.current_theme(&self.preset_name));
+        self.system_themes.remember(self.current_theme(&self.preset_name), self.behavior.follow_os_theme);
     }
     pub(crate) fn follow_system_appearance(&mut self, dark: bool) {
         // A pinned look may differ from an explicitly selected system look.
@@ -52,7 +63,7 @@ impl crate::app::App {
         let Some(mut t) = crate::themes::all().get(index).cloned() else { return };
         if t.port { t.prefers_ink = dark; }
         if (t.resolved().mode == Mode::Ink) != dark { return; }
-        if dark { self.system_themes.dark = Some(t.clone()); } else { self.system_themes.light = Some(t.clone()); }
+        self.system_themes.choose(dark, t.clone());
         if self.behavior.follow_os_theme && self.window.theme().is_some_and(|v| (v == winit::window::Theme::Dark) == dark) {
             self.install_theme(&t);
         }
@@ -64,6 +75,26 @@ impl crate::app::App {
 mod tests {
     use super::*;
     #[test]
+    fn fixed_themes_cannot_overwrite_explicit_system_choices() {
+        let mut slots = SystemThemes::default();
+        let stock = crate::themes::stock();
+        let find = |name: &str| stock.iter().find(|t| t.name == name).unwrap().clone();
+        slots.choose(true, find("indigo"));
+        slots.choose(false, find("folio"));
+        let mut slots: SystemThemes = serde_json::from_value(serde_json::to_value(slots).unwrap()).unwrap();
+        slots.remember(find("carbon"), false);
+        slots.remember(find("citron"), false);
+        let mut changed = find("indigo");
+        changed.story = "fixed edit".into();
+        slots.remember(changed.clone(), false);
+        assert_eq!(slots.choice(true).name, "indigo");
+        assert_ne!(slots.choice(true).story, "fixed edit");
+        assert_eq!(slots.choice(false).name, "folio");
+        slots.remember(changed, true);
+        assert_eq!(slots.choice(true).story, "fixed edit");
+    }
+
+    #[test]
     fn system_choices_preserve_custom_looks_and_have_opposite_polarities() {
         let mut s = SystemThemes::default();
         assert_eq!(s.choice(false).resolved().mode, Mode::Paper);
@@ -73,7 +104,7 @@ mod tests {
         custom.prefers_ink = false;
         custom.surface.base = Some(nus_render::theme::hex(0x1f5fbf));
         custom.surface.tint = 1.0;
-        s.remember(custom);
+        s.remember(custom, false);
         let restored: SystemThemes = serde_json::from_value(serde_json::to_value(&s).unwrap()).unwrap();
         assert_eq!(restored.choice(true).name, "mine-21");
         assert!(!restored.choice(true).prefers_ink, "saved source stays Paper even with light text");

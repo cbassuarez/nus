@@ -1,0 +1,23 @@
+welcome
+wait 350
+welcomebounds
+welcomeclick Settings
+wait 300
+assertsection 0
+key esc
+wait 250
+assertpane welcome
+welcomeclick Shortcuts
+wait 300
+assertsection 11
+key esc
+wait 250
+welcomeclick Look
+wait 300
+assertsection 0
+assertchoice LookTab(0)
+key esc
+wait 250
+welcomeclick Startup
+wait 300
+assertsection 2

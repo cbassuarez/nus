@@ -358,7 +358,7 @@ impl App {
 
     /// A tab whose pane is the prompt, in front.
     pub(crate) fn open_home(&mut self) {
-        if let Some(i) = self.tabs.iter().position(|t| matches!(&t.left, Pane::Home(h) if !h.library)) {
+        if let Some(i) = self.tabs.iter().position(|t| !t.hatch && t.peek.is_none() && matches!(&t.left, Pane::Home(h) if !h.library)) {
             self.activate(i);
             return;
         }
@@ -506,7 +506,7 @@ impl App {
                 return true;
             }
             // A Home opened as a new tab: back closes it (swipe.rs).
-            if self.tabs.get(i).is_some_and(|t| crate::swipe::closes_on_back(t, false, self.tabs.len())) {
+            if self.tabs.get(i).is_some_and(|t| self.closes_on_back(t, false)) {
                 self.navigate(false, true);
                 return true;
             }

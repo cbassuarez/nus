@@ -1,0 +1,69 @@
+# All destinations share one gallery. Changing the footer must not apply a theme.
+looktab 0
+wait 250
+settingsbounds
+assertlookcatalog
+settingseek Preset(0)
+settingclick Preset(0)
+wait 300
+assertchoice Preset(0)
+assertchoice ThemePinned
+shot themes
+settingsscroll 0
+wait 150
+settingseek ThemeTarget(Footer)
+settingclick ThemeTarget(Footer)
+wait 200
+assertchoice ThemeTarget(Footer)
+settingseek FooterTheme(1)
+settingclick FooterTheme(1)
+settingclick FooterTheme(1)
+assertchoice FooterTheme(1)
+shot footer
+settingsscroll 0
+wait 150
+settingseek ThemeTarget(Dark)
+settingclick ThemeTarget(Dark)
+wait 200
+settingseek SystemTheme(true, 2)
+settingclick SystemTheme(true, 2)
+assertchoice SystemTheme(true, 2)
+settingsscroll 0
+wait 200
+settingseek ThemeTarget(Current)
+settingclick ThemeTarget(Current)
+wait 200
+assertchoice Preset(0)
+looktab 1
+wait 200
+settingsbounds
+shot frame
+looktab 2
+wait 200
+settingsbounds
+shot colors
+settingsat 15
+wait 200
+assertsection 0
+assertchoice LookTab(3)
+settingsbounds
+shot fonts
+settingseek Workspace(TypeSize(1, 1))
+settingclick Workspace(TypeSize(1, 1))
+wait 150
+shot terminal-type
+looktab 4
+wait 150
+settingsbounds
+shot cursor
+looktab 6
+wait 150
+settingsbounds
+shot motion
+searchcheck
+palette settings font wieght
+assertsearch weight
+enter
+wait 200
+assertrevealed
+shot search

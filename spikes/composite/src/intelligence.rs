@@ -1,4 +1,4 @@
-//! Intelligence: one level, Instant to Max, for every assistant launch. The
+//! Intelligence: terminal launch settings, retained per provider. The
 //! atom shows it: the nucleus is the model (its size) and the provider (its
 //! metal), the orbits and electrons are the level, the dial reads it. The
 //! aperture ring sets it: the scale turns under a fixed index and coasts to
@@ -174,7 +174,7 @@ impl Dial {
 
 impl App {
     pub(crate) fn intelligence(&self) -> u8 {
-        self.behavior.assistants.intelligence.min(4)
+        self.behavior.assistants.level(self.intel_provider())
     }
 
     /// The provider the atom is about: the one being launched, else the default.
@@ -190,9 +190,11 @@ impl App {
     }
 
     pub(crate) fn set_intelligence(&mut self, l: u8) {
-        let l = l.min(4);
-        if l != self.behavior.assistants.intelligence {
-            self.behavior.assistants.intelligence = l;
+        let provider = self.intel_provider();
+        if provider >= 2 { return; }
+        let l = l.min(if provider == 1 { 3 } else { 4 });
+        if l != self.intelligence() {
+            self.behavior.assistants.providers[provider].effort = Some(l);
             self.play_event("toggle");
             self.save_prefs();
         }
@@ -277,7 +279,8 @@ impl App {
         let base = r.y + self.px(22.0);
         let label = Style { px: self.px(11.0), tracking: self.px(0.9), ..self.label() };
         let hot = if heat > 0.5 { self.surface.signal } else { t.ink };
-        for i in 0..=32 {
+        let stop = if self.intel_provider() == 1 { 24 } else { 32 };
+        for i in 0..=stop {
             let u = i as f32 / 8.0;
             let th = (u - v) * RING_TURN;
             if th.abs() > 1.5 {
@@ -295,7 +298,9 @@ impl App {
             if major {
                 let k = i / 8;
                 let on = (k as f32 - v).abs() < 0.5;
-                let name = LEVELS[k].name.to_uppercase();
+                let name = if self.intel_provider() == 1 {
+                    LEVELS[k].codex.to_uppercase()
+                } else { LEVELS[k].name.to_uppercase() };
                 let nw = self.fonts.measure(label, &name);
                 let color = if on && heat > 0.5 { self.surface.signal } else { t.ink };
                 // Names fade out before the barrel foreshortens them into each other.
@@ -346,13 +351,25 @@ impl App {
     pub(crate) fn draw_intel_band(&mut self, scene: &mut Scene, r: Rect) {
         let t = self.theme.clone();
         let atom = Rect::new(r.x + self.px(8.0), r.y + self.px(6.0), r.h - self.px(12.0), r.h - self.px(12.0));
+        let provider = self.intel_provider();
+        if provider == 2 {
+            let x = r.x + self.px(18.0);
+            let model = self.intel_model(provider);
+            let name = if model.is_empty() { "Choose a model in Settings" } else { model.as_str() };
+            self.fonts.draw(scene, self.label(), x, r.y + self.px(42.0), "OLLAMA · TERMINAL SESSION");
+            let line = self.fit(self.ui(), name, r.w - self.px(36.0));
+            self.fonts.draw(scene, self.ui(), x, r.y + self.px(82.0), &line);
+            self.fonts.draw(scene, self.label(), x, r.y + self.px(122.0), "Uses your installed model settings.");
+            scene.hline(r.x, r.bottom() - self.px(1.0), r.w, self.px(1.0), t.tint);
+            return;
+        }
         self.draw_intel_atom(scene, atom);
         let x0 = atom.right() + self.px(8.0);
         let w = r.right() - self.px(18.0) - x0;
         let cap = Style { color: t.dim, ..self.label() };
-        self.fonts.draw(scene, cap, x0, r.y + self.px(26.0), "INTELLIGENCE · ⌥← ⌥→");
+        self.fonts.draw(scene, cap, x0, r.y + self.px(26.0), "TERMINAL EFFORT · ⌥← ⌥→");
         let v = self.intel_value().round() as u8;
-        let word = level(v).name.to_uppercase();
+        let word = if provider == 1 { level(v).codex } else { level(v).name }.to_uppercase();
         let st = Style { color: if v == 4 { self.surface.signal } else { t.ink }, ..self.label() };
         let ww = self.fonts.measure(st, &word);
         self.fonts.draw(scene, st, x0 + w - ww, r.y + self.px(26.0), &word);
@@ -365,9 +382,9 @@ impl App {
         } else {
             let p = self.intel_provider();
             let model = self.intel_model(p);
-            let text = format!("MODEL · {} · CHANGE IN SETTINGS", if model.is_empty() { "DEFAULT".into() } else { model.to_uppercase() });
-            let text = self.fit(cap, &text, w);
-            self.fonts.draw(scene, cap, x0, r.y + self.px(176.0), &text);
+            let text = format!("Model · {} · Change in Settings", if model.is_empty() { "Provider default" } else { model.as_str() });
+            let text = self.fit_as_is(cap, &text, w);
+            self.fonts.draw_as_is(scene, cap, x0, r.y + self.px(176.0), &text);
         }
         scene.hline(r.x, r.bottom() - self.px(1.0), r.w, self.px(1.0), t.tint);
     }

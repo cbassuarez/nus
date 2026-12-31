@@ -35,7 +35,14 @@ per-store format versions, Chromium major, CLI protocol, and holder protocol.
 Do not derive a wire protocol or disk schema from an app patch number.
 
 The profile contract currently registers settings, reading list, saved commands,
-sessions, vault, and process snapshot formats. Some stores previously had no
+sessions, vault, process snapshots and personal note history
+(`notes_history = 2`). Adding the Notes format or moving from full
+snapshots to compact history checkpoints an existing profile even at
+the same app version. The reader accepts both generations of sealed
+records and catalogs. Older clients that enforce the
+contract require a compatible generation. The separate encrypted
+[Notes catalogs](NOTES_HISTORY_SYNC.md) never enter the ordinary file manifest.
+Some stores previously had no
 outer version envelope; their existing representation is format 1 under this
 contract. Any incompatible store change must bump its registered format and add
 explicit migration fixtures. Saved commands live in settings and use that schema.

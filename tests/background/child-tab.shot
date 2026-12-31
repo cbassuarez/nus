@@ -1,0 +1,80 @@
+# A real target=_blank popup with normal same-page navigation.
+tab {fixture}/child-tab.html?parent
+wait 1600
+pagepoint 90 30
+wait 1450
+assertlayout tabs=3 active=2 left=web
+eval location.search
+awaitreply ?child
+pagepoint 90 98
+wait 680
+eval location.hash
+awaitreply #next
+wheel 0.5 0.5 1000 0 start
+wait 700
+wheel 0.5 0.5 0 0 end
+wait 300
+assertlayout tabs=3 active=2
+eval location.search+location.hash
+awaitreply ?child
+
+# The grandchild goes back to its opener even when MRU points elsewhere.
+pagepoint 90 30
+wait 1400
+assertlayout tabs=4 active=3
+eval location.search
+awaitreply ?grandchild
+activatetab 1
+activatetab 3
+wait 350
+wheel 0.5 0.5 1000 0 start
+wait 220
+wheel 0.5 0.5 1000 0
+wait 680
+wheel 0.5 0.5 0 0 end
+assertlayout tabs=3 active=2
+eval location.search
+awaitreply ?child
+
+# An actual beforeunload refusal keeps the form intact.
+pagepoint 90 162
+key x
+wait 350
+wheel 0.5 0.5 1000 0 start
+wait 800
+wheel 0.5 0.5 0 0 end
+assertdialog Leave
+key esc
+wait 450
+assertnodialog
+assertlayout tabs=3 active=2
+eval draft.value
+awaitreply x
+
+# The first entry now has forward history. Back still closes to the parent.
+eval draft.value='';true
+awaitreply true
+activatetab 0
+activatetab 2
+wait 400
+wheel 0.5 0.5 1000 0 start
+wait 900
+wheel 0.5 0.5 0 0 end
+assertlayout tabs=2 active=1 left=web
+eval location.search
+awaitreply ?parent
+
+# Closing the opener first must not give an unrelated tab the child.
+pagepoint 90 30
+wait 1500
+assertlayout tabs=3 active=2
+activatetab 1
+key cmd+w
+wait 1000
+activatetab 1
+wait 300
+wheel 0.5 0.5 1000 0 start
+wait 760
+assertlayout tabs=2 active=1 left=web
+eval location.search
+awaitreply ?child

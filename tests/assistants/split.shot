@@ -1,0 +1,65 @@
+newshell
+wait 1200
+split
+wait 1100
+focus left
+key e
+key c
+key h
+key o
+key space
+key m
+key a
+key r
+key i
+key g
+key o
+key l
+key d
+key space
+key l
+key e
+key f
+key t
+key enter
+wait 400
+assertshell marigold left
+wait 500
+focus right
+key e
+key c
+key h
+key o
+key space
+key s
+key a
+key f
+key f
+key r
+key o
+key n
+key space
+key r
+key i
+key g
+key h
+key t
+key enter
+wait 400
+assertshell saffron right
+wait 600
+assertlayout split=yes focus=right left=term right=term
+headerclick assistant
+wait 350
+assertask open
+key c
+key h
+key e
+key c
+key k
+key enter
+awaitassistant delivered
+assistant right
+wait 250
+shot delivered
+assertlayout focus=right

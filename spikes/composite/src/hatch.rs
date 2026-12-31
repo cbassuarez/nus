@@ -24,6 +24,9 @@ use crate::surface::Side;
 use crate::hatch_work::{Item, Target as WorkTarget};
 #[path = "hatch_ui.rs"]
 mod ui;
+#[path = "hatch_review.rs"]
+mod review;
+pub use review::ReviewAction;
 #[path = "hatch_lamps.rs"]
 mod lamps;
 
@@ -39,8 +42,10 @@ pub struct Overlay {
 pub struct State {
     pub work: Vec<Item>,
     pub overview: bool,
+    review: review::Review,
     pub selected: usize,
     pub scroll: usize,
+    wheel_rows: f32,
     pub main_hidden: bool,
     pub summoned: Option<Instant>,
     pub badge_suppressed: bool,
@@ -65,7 +70,29 @@ pub struct State {
 
 impl Default for State {
     fn default() -> Self {
-        Self { work: Vec::new(), overview: true, selected: 0, scroll: 0, main_hidden: false, summoned: None, badge_suppressed: false, access: Default::default(), badge: None, shade: None, foreground: Default::default(), completion: None, island_open: None, badge_hover: None, badge_hits: Vec::new(), badge_tab: None, badge_live: false, shot_notch: None }
+        Self { work: Vec::new(), review: Default::default(), overview: true, selected: 0, scroll: 0, wheel_rows: 0.0, main_hidden: false, summoned: None, badge_suppressed: false, access: Default::default(), badge: None, shade: None, foreground: Default::default(), completion: None, island_open: None, badge_hover: None, badge_hits: Vec::new(), badge_tab: None, badge_live: false, shot_notch: None }
+    }
+}
+
+impl State {
+    fn reveal_selection(&mut self, shown: usize) {
+        self.selected = self.selected.min(self.work.len().saturating_sub(1));
+        self.scroll = self.scroll
+            .min(self.work.len().saturating_sub(shown))
+            .clamp((self.selected + 1).saturating_sub(shown), self.selected);
+    }
+
+    fn scroll_work(&mut self, rows: f32, shown: usize) {
+        self.reveal_selection(shown);
+        let max = self.work.len().saturating_sub(shown);
+        self.wheel_rows += rows;
+        self.scroll = self.scroll.saturating_add_signed(self.wheel_rows as isize).min(max);
+        self.wheel_rows = self.wheel_rows.fract();
+        if (self.scroll == 0 && self.wheel_rows < 0.0) || (self.scroll == max && self.wheel_rows > 0.0) {
+            self.wheel_rows = 0.0;
+        }
+        // Enter should always open a visible item, even after a wheel scroll.
+        self.selected = self.selected.clamp(self.scroll, self.scroll + shown - 1);
     }
 }
 
@@ -97,7 +124,7 @@ pub struct Hatch {
     /// fraction of the monitor, once dragged.
     pub frac: f32,
     pub lip_drag: Option<(f32, f32)>,
-    pub frame_drag: Option<(i32, i32, f32, f32)>,
+    pub frame_drag: Option<(f32, f32)>,
     pub hits: Vec<(Rect, Hit)>,
     /// A line for the foot (a notice), and when.
     pub notice: Option<(String, Instant)>,
@@ -115,6 +142,7 @@ pub enum Hit {
     Terminal,
     New,
     Job(WorkTarget),
+    Review(WorkTarget, ReviewAction),
     Previous,
     Next,
     Main,
@@ -127,28 +155,45 @@ impl App {
         self.tabs.iter().position(|t| t.hatch)
     }
 
-    /// Make sure there's a hatch tab: a fresh shell in the active tab's
-    /// cwd when none is up.
-    fn ensure_hatch_tab(&mut self) -> Option<usize> {
-        if let Some(i) = self.hatch_tab() {
-            return Some(i);
-        }
-        let profile = self.behavior.default_profile;
-        let cwd = self.tabs.get(self.active).and_then(|t| match &t.left {
-            Pane::Term(term) => term.term.cwd.clone(),
-            _ => None,
+    /// Only return the existing session to the sidebar once its replacement
+    /// has started successfully. Prefer the working directory in Hatch.
+    fn new_hatch_tab(&mut self) -> bool {
+        let previous = self.hatch_tab();
+        let cwd = self.tabs.get(previous.unwrap_or(self.active)).and_then(|tab| {
+            let (focused, other) = tab.panes();
+            std::iter::once(focused).chain(other).find_map(|pane| match pane {
+                Pane::Term(t) => t.term.cwd.clone().or_else(|| t.cwd.clone()),
+                _ => None,
+            })
         });
-        let t = self.new_term_pane_at(false, profile, cwd).ok()?;
-        let mut tab = self.make_tab(Pane::Term(t), None);
+        let shell = match self.new_term_pane_at(false, self.behavior.default_profile, cwd) {
+            Ok(shell) => shell,
+            Err(error) => {
+                let message = format!("Could not start shell · {error}");
+                if let Some(h) = &mut self.hatch {
+                    h.notice = Some((message, crate::clock::now()));
+                } else {
+                    self.notice_problem("Could Not Start Shell", error.to_string());
+                }
+                self.dirty = true;
+                return false;
+            }
+        };
+        let mut tab = self.make_tab(Pane::Term(shell), None);
+        if let Some(i) = previous { self.tabs[i].hatch = false; }
         tab.hatch = true;
         self.tabs.push(tab);
-        Some(self.tabs.len() - 1)
+        true
+    }
+
+    pub(crate) fn hatch_accepts_input(&self) -> bool {
+        self.hatch.as_ref().is_some_and(|h| h.visible && !h.hiding)
     }
 
     /// The hotkey, or the chord: show it, or hide it if it's up.
     pub(crate) fn toggle_hatch(&mut self) {
         if crate::private::enabled() { self.notice(nus_render::text::icons::EYE_SLASH, "Not In Incognito", "the hatch works in regular nus windows"); return; }
-        if self.hatch.as_ref().is_some_and(|h| h.visible && !h.hiding) {
+        if self.hatch_request.is_some() || self.hatch_accepts_input() {
             self.hide_hatch();
         } else {
             self.show_hatch();
@@ -157,8 +202,8 @@ impl App {
 
     pub(crate) fn show_hatch(&mut self) {
         self.hatch_state.summoned = Some(crate::clock::now());
-        if !self.hatch_state.overview && self.ensure_hatch_tab().is_none() {
-            return;
+        if !self.hatch_state.overview && self.hatch_tab().is_none() && !self.new_hatch_tab() {
+            self.hatch_state.overview = true;
         }
         if self.hatch.as_ref().is_none_or(|h| !h.visible) {
             self.hatch_state.foreground = crate::hatch_native::Foreground::capture();
@@ -186,6 +231,15 @@ impl App {
     }
 
     pub(crate) fn hide_hatch_inner(&mut self, restore: bool) {
+        self.hatch_request = None;
+        self.hatch_state.review.confirm_discard = false;
+        if !self.hatch_accepts_input() { return; }
+        self.hatch_state.wheel_rows = 0.0;
+        if let Some(h) = &mut self.hatch {
+            h.mods = Default::default();
+            h.lip_drag = None;
+            h.frame_drag = None;
+        }
         if !crate::hatch_native::can_hide() {
             // Its tab stays; the window comes back when the hatch is shown.
             if self.hatch.take().is_some() {
@@ -196,9 +250,6 @@ impl App {
         }
         let d = self.motion.dur(crate::anim::base::PALETTE);
         if let Some(h) = self.hatch.as_mut() {
-            if !h.visible {
-                return;
-            }
             h.hiding = true;
             h.slide.go(0.0, d);
             if d <= 0.0 {
@@ -422,13 +473,38 @@ impl App {
     /// Run `f` as if the hatch tab were active (keys, mouse), then put the
     /// main window's world back.
     pub(crate) fn in_hatch<R>(&mut self, f: impl FnOnce(&mut App) -> R) -> Option<R> {
+        if self.hatch_state.overview || !self.hatch_accepts_input() { return None; }
         let i = self.hatch_tab()?;
         let (active, mouse, mods, scale) = (self.tabs.get(self.active).map(|t| t.id), self.mouse, self.mods, self.scale);
         let pos = self.hatch.as_ref().map(|h| h.pos).unwrap_or((0.0, 0.0));
         self.active = i;
         self.mouse = pos;
         if let Some(h) = &self.hatch { self.mods = h.mods; self.scale = h.window.scale_factor() as f32; }
+        // Settings and the palette own input in the main window only. Keep
+        // their drafts across a trip through the shared key and menu handlers.
+        let settings = self.settings_view.take();
+        let preview = self.settings_preview.take();
+        let palette = self.palette.take();
+        let start = self.start.take();
+        let profile = std::mem::take(&mut self.me_card.open);
+        let ports = std::mem::take(&mut self.board.open);
+        let scm = std::mem::take(&mut self.scm.open);
+        let downloads = std::mem::take(&mut self.dl_menu);
+        let address = self.address.take();
+        let find = self.find_bar.take();
+        let menu = self.page_menu.take();
         let r = f(self);
+        self.board.open |= ports;
+        self.scm.open |= scm;
+        self.dl_menu |= downloads;
+        if address.is_some() { self.address = address; }
+        if find.is_some() { self.find_bar = find; }
+        if menu.is_some() { self.page_menu = menu; }
+        if settings.is_some() { self.settings_view = settings; }
+        if preview.is_some() { self.settings_preview = preview; }
+        if palette.is_some() { self.palette = palette; }
+        if start.is_some() { self.start = start; }
+        self.me_card.open |= profile;
         self.active = active.and_then(|id| self.tabs.iter().position(|t| t.id == id)).unwrap_or(0).min(self.tabs.len().saturating_sub(1));
         self.mouse = mouse;
         self.mods = mods;
@@ -452,6 +528,9 @@ impl App {
     }
 
     pub fn hatch_focus(&mut self, f: bool) {
+        // Newly created, inactive windows can receive an initial Focused(false).
+        // Only a transition out of focus is a dismissal or a PTY focus event.
+        if self.hatch.as_ref().is_none_or(|h| h.focused == f) { return; }
         self.hatch_caret_deadline.set(None);
         self.caret_dragging = false;
         if !f { self.prompt_composing = false; }
@@ -475,7 +554,7 @@ impl App {
         // to the main window a moment after the hatch took it. That blur is
         // the summons settling, not the user leaving: take focus back.
         let settling = self.hatch_state.summoned.is_some_and(|t| crate::clock::since(t) < std::time::Duration::from_millis(700));
-        if !f && settling && h.visible && !h.hiding {
+        if !f && cfg!(target_os = "macos") && self.window.has_focus() && settling && h.visible && !h.hiding {
             if crate::hatch_native::interactive() { crate::background_check::focus(&h.window); }
         } else if !f && autohide && !h.pinned && h.visible && !h.hiding && h.lip_drag.is_none() && h.frame_drag.is_none() {
             self.hide_hatch_inner(false);
@@ -497,15 +576,28 @@ impl App {
             if self.hotkey.as_ref().is_none_or(|k| !k.status.is_empty()) { self.toggle_hatch(); }
             return;
         }
+        let close = if cfg!(target_os = "macos") {
+            mods.super_key() && !mods.control_key() && !mods.alt_key()
+        } else {
+            mods.control_key() && mods.shift_key() && !mods.alt_key() && !mods.super_key()
+        };
+        if close && ev.physical_key == winit::keyboard::PhysicalKey::Code(winit::keyboard::KeyCode::KeyW) {
+            if pressed && !ev.repeat { self.hide_hatch(); }
+            return;
+        }
         if pressed && mods.control_key() && mods.shift_key() {
             match &ev.logical_key {
-                WKey::Named(NamedKey::ArrowDown) => return self.land(),
+                WKey::Named(NamedKey::ArrowDown) if !self.review_open() => return self.land(),
                 WKey::Named(NamedKey::ArrowUp) => return self.toggle_pin(),
                 WKey::Character(c) if c.eq_ignore_ascii_case("o") => return self.hatch_click(Hit::Work),
                 _ => {}
             }
         }
         if self.hatch_state.overview {
+            if pressed && self.review_open() {
+                self.hatch_review_key(&ev.logical_key);
+                return;
+            }
             if pressed {
                 let count = self.hatch_state.work.len();
                 match ev.logical_key {
@@ -522,9 +614,9 @@ impl App {
                     }
                     _ => {}
                 }
-                if self.hatch_state.selected < self.hatch_state.scroll { self.hatch_state.scroll = self.hatch_state.selected; }
+                self.hatch_state.wheel_rows = 0.0;
                 let shown = self.hatch_visible_rows();
-                if self.hatch_state.selected >= self.hatch_state.scroll + shown { self.hatch_state.scroll = self.hatch_state.selected + 1 - shown; }
+                self.hatch_state.reveal_selection(shown);
                 self.dirty = true;
             }
             return;
@@ -583,11 +675,11 @@ impl App {
             self.dirty = true;
             return;
         }
-        if let Some((hx, hy, x0, y0)) = h.frame_drag {
-            // Card: the frame drags the window.
-            let (dx, dy) = ((pos.0 - x0) as i32, (pos.1 - y0) as i32);
-            h.home = (hx + dx, hy + dy);
+        if let Some(grab) = h.frame_drag {
+            let origin = h.window.outer_position().map(|p| (p.x, p.y)).unwrap_or(h.position);
+            h.home = card_drag(origin, pos, grab);
             h.window.set_outer_position(winit::dpi::PhysicalPosition::new(h.home.0, h.home.1));
+            h.position = h.home;
             return;
         }
         if self.hatch_state.overview { self.dirty = true; return; }
@@ -619,6 +711,10 @@ impl App {
         }
         if pressed && button == MouseButton::Left {
             let hit = h.hits.iter().find(|(r, _)| r.contains(pos.0, pos.1)).map(|(_, k)| *k);
+            // A fast task can replace Apply with Undo between clicks.
+            if matches!(hit, Some(Hit::Review(..))) && self.hatch_state.review.repeated_press(pos, h.window.scale_factor() as f32, crate::window_resize::double_click_interval()) {
+                return;
+            }
             match hit {
                 Some(Hit::Land) => return self.land(),
                 Some(Hit::Pin) => return self.toggle_pin(),
@@ -628,7 +724,7 @@ impl App {
                     return;
                 }
                 Some(Hit::Frame) => {
-                    h.frame_drag = Some((h.home.0, h.home.1, pos.0, pos.1));
+                    h.frame_drag = Some(pos);
                     return;
                 }
                 Some(Hit::Corner) => {
@@ -641,6 +737,7 @@ impl App {
         }
         if self.hatch_state.overview { return; }
         self.in_hatch(|a| {
+            if pressed && button == MouseButton::Left && a.hands_click(pos.0, pos.1) { return; }
             if let Some(tab)=a.tabs.get_mut(a.active) {
                 if pressed {if tab.right.as_ref().is_some_and(|p|p.rect().contains(pos.0,pos.1)){tab.focus_right=true;} else if tab.left.rect().contains(pos.0,pos.1){tab.focus_right=false;}}
                 for p in std::iter::once(&tab.left).chain(tab.right.as_ref()) {
@@ -663,10 +760,20 @@ impl App {
             h.pos = pos;
         }
         if self.hatch_state.overview {
-            let y = match delta { MouseScrollDelta::LineDelta(_, y) => y, MouseScrollDelta::PixelDelta(p) => p.y as f32 / 30.0 };
-            if y < 0.0 { self.hatch_state.scroll = (self.hatch_state.scroll + 1).min(self.hatch_state.work.len().saturating_sub(self.hatch_visible_rows())); }
-            else if y > 0.0 { self.hatch_state.scroll = self.hatch_state.scroll.saturating_sub(1); }
-        } else { self.in_hatch(|a| a.wheel(delta)); }
+            let scale = self.hatch.as_ref().map_or(self.scale, |h| h.window.scale_factor() as f32);
+            let reviewing = self.review_open();
+            let row_height = if reviewing { review::LINE } else { ui::ROW_HEIGHT };
+            let rows = match delta {
+                MouseScrollDelta::LineDelta(_, y) => -y,
+                MouseScrollDelta::PixelDelta(p) => -p.y as f32 / (row_height * scale).round().max(1.0),
+            };
+            if reviewing {
+                self.hatch_state.review.scroll(rows);
+            } else {
+                let shown = self.hatch_visible_rows();
+                self.hatch_state.scroll_work(rows, shown);
+            }
+        } else { self.in_hatch(|a| a.pane_wheel(delta)); }
         self.dirty = true;
     }
 
@@ -740,6 +847,12 @@ impl App {
     }
 }
 
+/// Cursor positions are local to a window that moved since the last event.
+/// Keeping the original grab point under the pointer prevents oscillation.
+fn card_drag(origin: (i32, i32), pos: (f32, f32), grab: (f32, f32)) -> (i32, i32) {
+    (origin.0 + (pos.0 - grab.0).round() as i32, origin.1 + (pos.1 - grab.1).round() as i32)
+}
+
 /// The drawer off macOS: flush with `side` of the work area (clear of the
 /// taskbar), as tall as the work area less a margin above and below, `frac`
 /// of the monitor's width deep (at least 360 px, and leaving the same margin
@@ -761,6 +874,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn card_drag_keeps_the_grab_point_as_the_window_moves() {
+        let grab = (80.0, 20.0);
+        let first = card_drag((-400, 250), (95.0, 30.0), grab);
+        assert_eq!(first, (-385, 260));
+        assert_eq!(card_drag(first, grab, grab), first);
+        assert_eq!(card_drag(first, (90.0, 15.0), grab), (-375, 255));
+    }
+
+    #[test]
     fn the_drawer_comes_in_from_the_side_away_from_the_tabs() {
         // 1920 × 1080 at 125 %, a 60 px taskbar along the foot.
         let work = (0, 0, 1920, 1020);
@@ -778,5 +900,36 @@ mod tests {
         assert_eq!(drawer(1000, (0, 0, 900, 800), 1.0, 0.95, Side::Left), ((0, 16), (868, 768)));
         // A work area too small for 360 still fits.
         assert_eq!(drawer(300, (0, 0, 300, 400), 1.0, 0.4, Side::Right), ((32, 16), (268, 368)));
+    }
+}
+
+#[cfg(test)]
+mod work_scroll_tests {
+    use super::*;
+
+    #[test]
+    fn trackpad_accumulates_fractions_and_keeps_enter_visible() {
+        let mut state = State::default();
+        state.work = (0..8).map(|tab| Item {
+            target: WorkTarget { window: 1, tab, right: false },
+            title: String::new(), command: String::new(), space: String::new(),
+            cwd: String::new(), status: crate::hatch_work::Status::Idle,
+            exit: None, progress: None, unread: false,
+        }).collect();
+        state.scroll_work(0.25, 3);
+        assert_eq!((state.scroll, state.selected), (0, 0));
+        state.scroll_work(0.75, 3);
+        assert_eq!((state.scroll, state.selected), (1, 1));
+        state.scroll_work(9.0, 3);
+        assert_eq!((state.scroll, state.selected), (5, 5));
+        state.scroll_work(-4.0, 3);
+        assert_eq!((state.scroll, state.selected), (1, 3));
+        // The selected job has moved to the bottom during a status refresh.
+        state.selected = 7;
+        state.reveal_selection(3);
+        assert_eq!((state.scroll, state.selected), (5, 7));
+        state.work.clear();
+        state.scroll_work(1.0, 3);
+        assert_eq!((state.scroll, state.selected), (0, 0));
     }
 }

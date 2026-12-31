@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Run trusted NUS .shot files without activating a macOS window.
 
-python3 scripts/run-background.py --preflight tests/*.shot
-python3 scripts/run-background.py --app dist/nus.app --out evidence tests/*.shot
+python3 scripts/run-background.py --preflight tests/background/*.shot
+python3 scripts/run-background.py --app dist/nus.app --out evidence tests/background/*.shot
+python3 scripts/run-background.py --first-run --app dist/nus.app tests/first-run/*.shot
 Use --build instead of --app for a disposable debug build. In a script,
 `tab {fixture}/form.html` resolves relative to that script's directory.
 An explicit window-dependent step skips the whole batch with status 77.
@@ -20,7 +21,7 @@ import sys
 import tempfile
 import time
 
-MARKER = b"NUS_SHOT_BACKGROUND_V1"
+MARKER = b"NUS_SHOT_BACKGROUND_V2"
 WINDOW = set("""foreground background nativewindow nativedevtools assertkeywindow
     trafficpress trafficfullscreen trafficstate pipforeground fullscreen minimize
     dockattention pickavatar newwindow menutray""".split())
@@ -99,6 +100,54 @@ def drain_group(pgid):
     return False
 
 
+def assistant_fixture(case, env, prefs, name, stack):
+    """Only tests/assistants cases use a private, credential-free home and Git repo."""
+    import shlex
+
+    child = {k: v for k, v in env.items() if k in
+             ("LANG", "USER", "TMPDIR", "__CF_USER_TEXT_ENCODING", "LC_ALL", "SHELL", "CI")}
+    child.update(PATH="/usr/bin:/bin:/usr/sbin:/sbin", HOME=str(case), ZDOTDIR=str(case),
+                 XDG_CONFIG_HOME=str(case), NUS_PORTS_FIXTURE="1", GIT_CONFIG_NOSYSTEM="1")
+    project = case / "checkout"
+    project.mkdir()
+    child["NUS_ASSISTANT_FIXTURE"] = str(project)
+    def git(*args):
+        subprocess.run(["git", *args], check=True, cwd=project, env=child, stdout=subprocess.DEVNULL)
+    git("init", "-q")
+    (project / "fee.txt").write_text("8\n")
+    git("add", "fee.txt")
+    git("-c", "user.name=NUS fixture", "-c", "user.email=nus@example.invalid", "commit", "-qm", "initial")
+    (project / "mine.txt").write_text("untouched")
+    receiver = Path(__file__).resolve().parents[1] / "tests/assistants/receiver.py"
+    def command(arg):
+        return shlex.join([sys.executable, str(receiver), str(arg)])
+    profile = case / "profile"
+    (profile / "assistants.json").write_text(json.dumps([
+        dict(name="Recorder", command=command("waiting" if name == "stop" else case / "observed.json")),
+        dict(name="Other", command=command(case / "other.json")),
+    ]))
+    builder = dict(name="Builder", kind="work", command=command("work"),
+                   check='test "$(cat fee.txt)" = 0 && echo "Pickup passed"')
+    items = [builder]
+    ask = "declared:Recorder"
+    peer = receiver.with_name("peer.py")
+    if name == "acp-browser":
+        builder.update(command=shlex.join([sys.executable, str(peer), "acp"]),
+                       acp=True, model="chosen",
+                       check=shlex.join([sys.executable, str(peer), "check"]))
+    elif name == "endpoint":
+        import runpy
+        url = runpy.run_path(str(peer))["serve"](stack)
+        child["NUS_TEST_ENDPOINT"] = url
+        items.append(dict(name="Local", kind="endpoint", url=url, model="fixture-model"))
+        ask = "endpoint:Local"
+    (profile / "assistant-connections.json").write_text(json.dumps({"items": items, "work":"Builder"}))
+    # Deliberately migrate the old default. Neither browser chip may stay on.
+    prefs["behavior"].update(ask_backend=ask, ask_ctx=["shell", "block", "page", "tabs"],
+        update_checks=False, assistants={"providers": [{"executable": "/usr/bin/false"} for _ in range(3)]})
+    return child
+
+
 def run_case(exe, path, text, env, args, root):
     evidence = Path(tempfile.mkdtemp(prefix=path.stem + "-", dir=args.out))
     screens = evidence / "screens"
@@ -106,19 +155,30 @@ def run_case(exe, path, text, env, args, root):
     log = evidence / "run.log"
     started = time.monotonic()
     status = "FAIL"
-    with tempfile.TemporaryDirectory(dir=root, prefix="case-") as name:
+    import contextlib
+    with tempfile.TemporaryDirectory(dir=root, prefix="case-") as name, contextlib.ExitStack() as stack:
         case = Path(name)
         profile = case / "profile"
         profile.mkdir()
-        (profile / "onboarded").write_text("skip")
+        first_run = getattr(args, "first_run", False)
+        if not first_run:
+            (profile / "onboarded").write_text("skip")
         # A held shell can outlive the checker and keep writing to a deleted
         # test profile. Only the temporary profile opts out of Keep Alive.
         prefs = dict(behavior=dict(splash="None", hatch_status=False, hatch_background=False, keep_alive="Off"))
+        if first_run:
+            prefs["behavior"].pop("splash")
+        assistant_cases = Path(__file__).resolve().parents[1] / "tests/assistants"
+        if path.parent == assistant_cases:
+            env = assistant_fixture(case, env, prefs, path.stem, stack)
         (profile / "settings.json").write_text(json.dumps(prefs))
         script = case / "check.shot"
         script.write_text(text, encoding="utf-8")
         child = dict(env, NUS_SHOT_BACKGROUND="1", NUS_SHOT_DIR=name, NUS_SHOT=str(script),
                      NUS_SHOT_OUT=str(screens), NUS_SHOT_SIZE=args.size, NUS_MODE=args.mode)
+        # Seeded board cases must never mix in the host's live listeners.
+        if any(line.strip() == "boardfixture" for line in text.splitlines()):
+            child["NUS_PORTS_FIXTURE"] = "1"
         with log.open("wb") as stream, subprocess.Popen([exe], cwd=case, env=child, start_new_session=True,
                 stdin=subprocess.DEVNULL, stdout=stream, stderr=subprocess.STDOUT) as proc:
             try:
@@ -130,11 +190,20 @@ def run_case(exe, path, text, env, args, root):
                     signal_group(proc.pid, signal.SIGKILL)
                     proc.wait()
                 drained = drain_group(proc.pid)
+        # A successful read/write must never depend on the login Keychain.
+        # The lock is created before the very first OS store request.
+        used_store = any(os.path.lexists(profile / f) for f in (".vault-lock", ".vault-id"))
     output = log.read_bytes()
-    if not drained:
+    if used_store:
+        status = "VAULT_ISOLATION_FAILED"
+    elif not drained:
         status = "CLEANUP_FAILED"
     elif status != "TIMEOUT" and proc.returncode == 77:
         status = "NEEDS_WINDOW"
+    elif status != "TIMEOUT" and b"tried to run event handler, but no handler was set" in output:
+        # Native callbacks can outlive the last scripted assertion. Check
+        # through process exit, even when the completion marker was printed.
+        status = "EVENT_HANDLER_FAILED"
     elif status != "TIMEOUT" and proc.returncode == 0 and b"panicked" not in output and b"shot: unknown step" not in output:
         status = "PASS" if MARKER + b" passed" in output else "MISSING_COMPLETION"
     print(status, path, log, flush=True)
@@ -147,6 +216,7 @@ def main():
     source = p.add_mutually_exclusive_group()
     source.add_argument("--app", type=Path)
     source.add_argument("--build", action="store_true")
+    p.add_argument("--first-run", action="store_true", help="Exercise arrival and setup in a fresh disposable profile")
     p.add_argument("--preflight", action="store_true")
     p.add_argument("--out", type=Path)
     p.add_argument("--timeout", type=int, default=90)

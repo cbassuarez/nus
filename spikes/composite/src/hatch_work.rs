@@ -17,6 +17,16 @@ impl Status {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct Target { pub window: u64, pub tab: u64, pub right: bool }
 
+impl Target {
+    // The top bit marks a managed review. It isn't a terminal pane and
+    // must never be interpreted as a tab or a drawer ping.
+    pub fn managed(window: u64, generation: u64) -> Self {
+        Self { window, tab: (1 << 63) | generation, right: false }
+    }
+    pub fn is_managed(self) -> bool { self.window != 0 && self.tab >> 63 == 1 }
+    pub fn is_terminal(self) -> bool { self.window != 0 && !self.is_managed() }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct Item {
     pub target: Target,
@@ -34,7 +44,7 @@ impl Item {
     /// Agent work already carries a privacy-filtered status and reason.
     /// Only terminal sessions have a working directory or missing shell marks.
     pub fn detail(&self) -> String {
-        if self.target.window == 0 {
+        if !self.target.is_terminal() {
             return match self.exit {
                 Some(code) => format!("{} · exit {code}", self.command),
                 None => self.command.clone(),
@@ -49,7 +59,7 @@ impl Item {
     }
 
     pub fn current_notice<'a>(&'a self, work: &'a [Item]) -> Option<&'a Item> {
-        if self.target.window != 0 { return Some(self); }
+        if self.target.is_terminal() { return Some(self); }
         work.iter().find(|i| i.target == self.target && i.status == self.status && i.unread)
     }
 }
@@ -65,6 +75,7 @@ pub fn classify(running: bool, attention: bool, input: bool, completed: bool, ex
 
 pub fn collect(app: &App) -> Vec<Item> {
     let mut items = Vec::new();
+    if let Some(item) = app.managed_item() { items.push(item); }
     for tab in app.tabs.iter().filter(|t| t.peek.is_none()) {
         for (right, pane) in std::iter::once((false, &tab.left)).chain(tab.right.as_ref().map(|p| (true, p))) {
             let Pane::Term(t) = pane else { continue };
@@ -85,6 +96,16 @@ pub fn collect(app: &App) -> Vec<Item> {
 }
 
 pub fn sort(items: &mut [Item]) { items.sort_by_key(|i| (i.status.rank(), i.target.window, i.target.tab, i.target.right)); }
+
+/// The session arrows travel between terminal panes, skipping drawer pings.
+/// Without a current session, start at the first (or last) shell.
+pub fn adjacent_session(items: &[Item], current: Option<Target>, forward: bool) -> Option<Target> {
+    let at = items.iter().position(|item| Some(item.target) == current);
+    let split = at.map_or(0, |i| if forward { i + 1 } else { i });
+    let (before, after) = items.split_at(split);
+    let mut order = after.iter().chain(before).map(|item| item.target).filter(|target| target.is_terminal());
+    if forward { order.next() } else { order.next_back() }
+}
 
 /// Only a newly observed completion merits a notice. Restored history does not.
 pub fn completion<'a>(before: &[Item], after: &'a [Item]) -> Option<&'a Item> {
@@ -141,6 +162,29 @@ mod tests {
         assert!(!needs_attention(&[],&[item.clone()]));
         assert!(!needs_attention(&[item.clone()],&[item.clone()]));
         item.status=Status::Attention;assert!(needs_attention(&before,&[item]));
+    }
+    #[test]
+    fn session_arrows_visit_both_panes_and_skip_drawer_pings() {
+        let left = Target { window: 3, tab: 8, right: false };
+        let right = Target { right: true, ..left };
+        let other = Target { window: 4, ..left };
+        let ping = Target { window: 0, ..left };
+        let task = Target::managed(3, 5);
+        assert!(task.is_managed());
+        assert!(!Target { window: 0, ..task }.is_managed());
+        assert_ne!(task, Target::managed(3, 6));
+        let rows = [ping, left, task, right, other].map(|target| Item {
+            target, title: String::new(), command: String::new(), space: String::new(),
+            cwd: String::new(), status: Status::Idle, exit: None, progress: None, unread: false,
+        });
+        assert_eq!(adjacent_session(&rows, Some(left), true), Some(right));
+        assert_eq!(adjacent_session(&rows, Some(right), true), Some(other));
+        assert_eq!(adjacent_session(&rows, Some(right), false), Some(left));
+        assert_eq!(adjacent_session(&rows, Some(other), true), Some(left));
+        assert_eq!(adjacent_session(&rows, Some(left), false), Some(other));
+        assert_eq!(adjacent_session(&rows, None, true), Some(left));
+        assert_eq!(adjacent_session(&rows, None, false), Some(other));
+        assert_eq!(adjacent_session(&rows[..1], None, true), None);
     }
     #[test] fn stable_targets_do_not_depend_on_sort_order() {
         let mut rows: Vec<_> = [Status::Running, Status::Failed, Status::NeedsInput].into_iter().enumerate().map(|(n,status)| Item {target:Target{window:3,tab:n as u64,right:n==2},title:String::new(),command:String::new(),space:String::new(),cwd:String::new(),status,exit:None,progress:None,unread:true}).collect();

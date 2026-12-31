@@ -1,0 +1,73 @@
+wait 800
+headerclick note
+wait 300
+assertpromptfirst new personal note
+key enter
+wait 450
+assertnote
+text Observatory journal
+key enter
+text Cloud cover at dawn
+wait 1200
+noteact tags fieldwork
+wait 1200
+text . Cleared by noon
+wait 1200
+assertnote
+palette go note history
+wait 240
+shot note-command
+enter
+wait 900
+assertpalette open
+shot note-versions
+assertpromptfirst Current
+key down
+enter
+wait 500
+assertpalette open
+shot note-preview
+assertpromptfirst All versions
+key down
+enter
+wait 1000
+assertnote
+shot note-restored
+noteact history
+wait 750
+assertpromptfirst Current
+shot note-after-restore
+key escape
+wait 250
+noteact verify restored
+noteact fork
+wait 2400
+noteact verify fork
+shot note-badge
+noteact conflicts
+wait 800
+assertpromptfirst Review conflict
+enter
+wait 900
+shot note-conflict
+assertpromptfirst Current
+key down
+enter
+wait 400
+shot note-review
+assertpromptfirst All versions
+key down
+enter
+wait 1100
+assertnote
+noteact verify resolved
+shot note-resolved
+noteact rotate
+wait 2800
+noteact rotated
+wait 2000
+noteact verify rotated
+noteact history
+wait 700
+assertpromptfirst Current
+shot note-recovered

@@ -1,0 +1,11 @@
+newshell
+wait 1000
+ask check
+awaitassistant endpoint
+shot answer
+assistant browser
+assertlayout active=1 left=term
+wait 450
+activatetab 2
+awaitpage Private assistant view
+shot browser

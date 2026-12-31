@@ -1,0 +1,20 @@
+newshell
+wait 950
+tab {fixture}/fixture.html
+awaitpage Checkout fixture
+pane join 1
+wait 650
+assertlayout split=yes left=term right=web
+focus left
+headerclick assistant
+wait 350
+assertask open
+assistant off
+assistant prepare
+assistant send
+awaitassistant delivered
+assistant sent
+assistant off
+focus right
+eval document.getElementById('draft').value
+awaitreply orchid draft

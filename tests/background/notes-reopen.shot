@@ -1,0 +1,27 @@
+# Search after a metadata-only edit. A tag's case can differ and "_" is literal.
+wait 700
+headerclick note
+wait 150
+assertpromptfirst new personal note
+key enter
+wait 350
+assertnote
+text Field recording
+key enter
+text - [ ] Check the levels
+wait 800
+noteact tags field_work Notes
+wait 1200
+assertnote
+shot notes-tagged
+home
+wait 300
+headerclick note
+text tag:FIELD_WORK
+wait 250
+shot notes-search
+assertpromptfirst Field recording
+key enter
+wait 250
+assertnote
+shot notes-reopened

@@ -31,6 +31,9 @@ use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use serde::{Deserialize, Serialize};
 
+mod fresh;
+mod legacy_notes;
+pub mod notes;
 pub mod pair;
 
 pub const KEY_LEN: usize = 32;
@@ -63,10 +66,9 @@ fn private_local(rel: &str) -> bool {
     matches!(rel, "session.json" | "memory.md") || note_path(rel)
 }
 
-/// A profile note: `notes/<name>.md`, sealed at rest like memory.md.
-/// A note in the newer format (`notes/<32 hex id>.md`, with history and
-/// sources beside it) stays on this device until sync carries all of it:
-/// a device that knows only whole files must not overwrite one.
+/// Only legacy profile notes use the file manifest. Canonical personal
+/// notes (`notes/<32 hex id>.md`) travel with their verified ancestors
+/// through the separate Notes catalogs, outside whole-file replacement.
 fn note_path(rel: &str) -> bool {
     rel.strip_prefix("notes/")
         .or_else(|| rel.strip_prefix("notes\\"))
@@ -143,33 +145,48 @@ fn lock_library(profile: &Path) -> std::io::Result<std::fs::File> {
     Ok(file)
 }
 
-fn replace_library(path: &Path, bytes: &[u8], written: u64) -> std::io::Result<()> {
+enum Flush {
+    Rename,
+    Fresh,
+    // Only fresh files which can be fetched again. Parent sync at batch end.
+    Batch,
+    Durable,
+}
+
+// Stage replacements beside their destination.
+fn replace_file(
+    path: &Path,
+    bytes: &[u8],
+    written: Option<SystemTime>,
+    flush: Flush,
+) -> std::io::Result<()> {
     use std::io::Write;
     let parent = path
         .parent()
-        .ok_or_else(|| std::io::Error::other("Missing library directory"))?;
-    let mut nonce = [0u8; 16];
-    getrandom::getrandom(&mut nonce).map_err(|e| std::io::Error::other(e.to_string()))?;
-    let name: String = nonce.iter().map(|b| format!("{b:02x}")).collect();
-    let temporary = parent.join(format!(".sync-{name}"));
-    let result = (|| {
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temporary)?;
-        file.write_all(bytes)?;
-        file.set_modified(UNIX_EPOCH + std::time::Duration::from_secs(written))?;
-        file.sync_all()?;
-        drop(file);
-        std::fs::rename(&temporary, path)?;
-        #[cfg(unix)]
-        std::fs::File::open(parent)?.sync_all()?;
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(temporary);
+        .ok_or_else(|| std::io::Error::other("Missing destination directory"))?;
+    let mut file = tempfile::Builder::new()
+        .prefix(".sync-")
+        .tempfile_in(parent)?;
+    file.write_all(bytes)?;
+    if let Some(time) = written {
+        file.as_file().set_modified(time)?;
     }
-    result
+    match flush {
+        Flush::Batch => nus_compat::flush_batch_file(file.as_file())?,
+        Flush::Durable => file.as_file().sync_all()?,
+        Flush::Rename | Flush::Fresh => {}
+    }
+    // A local create can race even the final instruction before rename.
+    if matches!(flush, Flush::Fresh | Flush::Batch) {
+        file.persist_noclobber(path).map_err(|e| e.error)?;
+    } else {
+        file.persist(path).map_err(|e| e.error)?;
+    }
+    #[cfg(unix)]
+    if matches!(flush, Flush::Durable) {
+        std::fs::File::open(parent)?.sync_all()?;
+    }
+    Ok(())
 }
 
 /// The union of two line-files: `theirs` in order, then the lines of
@@ -386,87 +403,187 @@ fn now() -> u64 {
         .unwrap_or(0)
 }
 
+// Both directions use the same payload policy. In particular an older
+// peer can advertise backups or a session the receiver did not opt into.
+fn travels(rel: &str, session: bool) -> bool {
+    if ALWAYS.contains(&rel) || (session && rel == SESSION) || library_payload(rel) {
+        return true;
+    }
+    let Some((dir, name)) = rel.split_once('/') else {
+        return false;
+    };
+    !name.is_empty()
+        && !matches!(name, "." | "..")
+        && !name.contains(['/', '\\', ':'])
+        && !name.ends_with(".lost")
+        && !name.starts_with(".sync-")
+        && !(name.starts_with('.') && name.ends_with(".tmp"))
+        && (matches!(dir, "layouts" | "surfaces" | "themes") || note_path(rel))
+}
+
 /// The files to sync under `profile`, relative paths, sorted.
 pub fn files_to_sync(profile: &Path, session: bool) -> Vec<String> {
+    local_paths(profile, session, true)
+}
+
+fn local_paths(profile: &Path, session: bool, library: bool) -> Vec<String> {
     let mut v: Vec<String> = ALWAYS
         .iter()
-        .filter(|f| profile.join(f).is_file())
-        .map(|f| f.to_string())
+        .copied()
+        .chain(session.then_some(SESSION))
+        .filter(|f| {
+            profile
+                .join(f)
+                .symlink_metadata()
+                .is_ok_and(|m| m.is_file())
+        })
+        .map(str::to_owned)
         .collect();
-    for d in DIRS {
-        if *d == "library" {
-            // Metadata and legacy snapshots live beside immutable objects. Locks,
-            // temp files and conflict backups are local process state, never payload.
-            for directory in ["library", "library/objects"] {
-                if let Ok(rd) = std::fs::read_dir(profile.join(directory)) {
-                    for e in rd.flatten() {
-                        let name = e.file_name();
-                        let name = name.to_string_lossy();
-                        let valid = library_payload(&format!("{directory}/{name}"));
-                        if valid && e.file_type().is_ok_and(|t| t.is_file()) {
-                            v.push(format!("{directory}/{name}"));
-                        }
-                    }
-                }
-            }
-        } else if let Ok(rd) = std::fs::read_dir(profile.join(d)) {
+    for &dir in DIRS.iter().chain(["library/objects"].iter()) {
+        if !library && library_path(dir) {
+            continue;
+        }
+        let path = profile.join(dir);
+        if !path.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+            continue;
+        }
+        if let Ok(rd) = std::fs::read_dir(path) {
             for e in rd.flatten() {
-                let rel = format!("{d}/{}", e.file_name().to_string_lossy());
-                // Notes: the .md files only, never a conflict's .lost copy.
-                if e.path().is_file() && (*d != "notes" || note_path(&rel)) {
+                let Ok(name) = e.file_name().into_string() else {
+                    continue;
+                };
+                let rel = format!("{dir}/{name}");
+                if travels(&rel, session) && e.file_type().is_ok_and(|t| t.is_file()) {
                     v.push(rel);
                 }
             }
         }
     }
-    if session && profile.join(SESSION).is_file() {
-        v.push(SESSION.into());
-    }
-    v.sort();
+    v.sort_unstable();
     v
+}
+
+fn entry(bytes: &[u8], written: u64) -> Entry {
+    Entry {
+        hash: blake3::hash(bytes).to_hex().to_string(),
+        written,
+        size: bytes.len() as u64,
+    }
+}
+
+// A peer's folder path, carrier and session opt-in belong to that
+// machine. Strip these fields on the wire, then restore this profile's
+// choices on receipt. Older manifests still contain the full settings.
+const DEVICE_PREFS: [&str; 5] = [
+    "sync_folder",
+    "sync_git",
+    "sync_session",
+    "sync_every_min",
+    "sync_at_quit",
+];
+
+fn settings_for(bytes: Vec<u8>, local: Option<&[u8]>) -> std::io::Result<Vec<u8>> {
+    use serde_json::Value;
+    let mut settings: Value = serde_json::from_slice(&bytes)?;
+    let previous = local.map(serde_json::from_slice::<Value>).transpose()?;
+    if !settings.is_object()
+        || settings
+            .get("behavior")
+            .is_some_and(|b| !b.is_null() && !b.is_object())
+    {
+        return Err(std::io::Error::other("Invalid synchronized settings"));
+    }
+    for field in DEVICE_PREFS {
+        let value = previous
+            .as_ref()
+            .and_then(|old| old.get("behavior")?.get(field));
+        if let Some(v) = value {
+            settings["behavior"][field] = v.clone();
+        } else if let Some(b) = settings.get_mut("behavior").and_then(Value::as_object_mut) {
+            b.remove(field);
+        }
+    }
+    // Make the shared bytes stable whether this device has sync fields or not.
+    if settings.get("behavior").is_some_and(Value::is_object) {
+        Ok(serde_json::to_vec_pretty(&settings)?)
+    } else {
+        Ok(bytes)
+    }
+}
+
+/// Apply a historic or conflict copy without replacing this device's sync choices.
+pub fn restore_settings(profile: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let dest = profile.join("settings.json");
+    let local = match std::fs::read(&dest) {
+        Ok(bytes) => Some(bytes),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
+    let saved = settings_for(bytes.to_vec(), local.as_deref())?;
+    replace_file(&dest, &saved, None, Flush::Durable)
+}
+
+// Local crash recovery also contains terminal screens, commands and
+// handles to live processes. Only the tab and window layout travels.
+fn portable_session(bytes: Vec<u8>) -> std::io::Result<Vec<u8>> {
+    use serde_json::Value;
+    fn trim(window: &mut Value) {
+        if let Some(tabs) = window.get_mut("tabs").and_then(Value::as_array_mut) {
+            for tab in tabs.iter_mut().filter_map(Value::as_object_mut) {
+                tab.remove("shell");
+                tab.remove("shell_right");
+            }
+        }
+        if let Some(others) = window.get_mut("windows").and_then(Value::as_array_mut) {
+            others.iter_mut().for_each(trim);
+        }
+    }
+    let mut window: Value = serde_json::from_slice(&bytes)?;
+    if !window.is_object() {
+        return Err(std::io::Error::other("Invalid synchronized session"));
+    }
+    trim(&mut window);
+    Ok(serde_json::to_vec(&window)?)
+}
+
+fn shared_bytes(rel: &str, bytes: Vec<u8>) -> std::io::Result<Vec<u8>> {
+    match rel {
+        "settings.json" => settings_for(bytes, None),
+        SESSION => portable_session(bytes),
+        _ => Ok(bytes),
+    }
+}
+
+fn payload(profile: &Path, rel: &str) -> std::io::Result<Vec<u8>> {
+    shared_bytes(rel, read_local(profile, rel)?)
+}
+
+fn snapshot(profile: &Path, rel: &str) -> std::io::Result<(Entry, Vec<u8>)> {
+    let meta = profile.join(rel).symlink_metadata()?;
+    if !meta.is_file() {
+        return Err(std::io::Error::other("Expected a regular profile file"));
+    }
+    let written = meta
+        .modified()?
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let bytes = payload(profile, rel)?;
+    Ok((entry(&bytes, written), bytes))
 }
 
 /// This device's manifest of the profile as it is on disk.
 pub fn local_manifest(profile: &Path, device: &str, session: bool) -> Manifest {
-    local_manifest_with_library(profile, device, session, true)
-}
-
-fn local_manifest_with_library(
-    profile: &Path,
-    device: &str,
-    session: bool,
-    library: bool,
-) -> Manifest {
-    let mut m = Manifest {
+    let files = files_to_sync(profile, session)
+        .into_iter()
+        .filter_map(|rel| snapshot(profile, &rel).ok().map(|(e, _)| (rel, e)))
+        .collect();
+    Manifest {
         device: device.into(),
         at: now(),
-        files: BTreeMap::new(),
+        files,
         nus: BUILD.get().cloned().unwrap_or_default(),
-    };
-    for rel in files_to_sync(profile, session) {
-        if !library && library_path(&rel) {
-            continue;
-        }
-        let p = profile.join(&rel);
-        let Ok(bytes) = read_local(profile, &rel) else {
-            continue;
-        };
-        let written = std::fs::metadata(&p)
-            .and_then(|md| md.modified())
-            .ok()
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        m.files.insert(
-            rel,
-            Entry {
-                hash: blake3::hash(&bytes).to_hex().to_string(),
-                written,
-                size: bytes.len() as u64,
-            },
-        );
     }
-    m
 }
 
 // --- carriers ---
@@ -474,6 +591,11 @@ fn local_manifest_with_library(
 /// Where sealed files live: a folder (one your OS syncs) or a git work
 /// tree (pushed and pulled around the exchange).
 pub trait Carrier {
+    /// Opt in only if distinct blob slots can be read and written concurrently.
+    /// Manifest publication and before/after always stay on the coordinator.
+    fn concurrent_io(&self) -> Option<&(dyn Carrier + Sync)> {
+        None
+    }
     fn name(&self) -> String;
     /// Every device's manifest the carrier holds.
     fn manifests(&self, key: &[u8; KEY_LEN]) -> Vec<Manifest>;
@@ -519,6 +641,9 @@ fn enc_name(key: &[u8; KEY_LEN], rel: &str) -> String {
 }
 
 impl Carrier for Folder {
+    fn concurrent_io(&self) -> Option<&(dyn Carrier + Sync)> {
+        Some(self)
+    }
     fn name(&self) -> String {
         format!("folder {}", self.root.display())
     }
@@ -555,16 +680,33 @@ impl Carrier for Folder {
         plain: &[u8],
     ) -> anyhow::Result<()> {
         let dir = self.root.join(device_dir(key, device));
-        std::fs::create_dir_all(&dir)?;
-        std::fs::write(dir.join(enc_name(key, rel)), seal(key, rel, plain))?;
+        let path = dir.join(enc_name(key, rel));
+        let bytes = seal(key, rel, plain);
+        // A new blob isn't visible via the manifest until publication.
+        // Existing slots must remain intact if their replacement fails.
+        let create = || std::fs::File::create_new(&path);
+        let mut file = match create() {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                std::fs::create_dir_all(dir)?;
+                create()?
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                return Ok(replace_file(&path, &bytes, None, Flush::Rename)?);
+            }
+            Err(e) => return Err(e.into()),
+        };
+        std::io::Write::write_all(&mut file, &bytes)?;
         Ok(())
     }
     fn write_manifest(&self, key: &[u8; KEY_LEN], m: &Manifest) -> anyhow::Result<()> {
         let dir = self.root.join(device_dir(key, &m.device));
         std::fs::create_dir_all(&dir)?;
-        std::fs::write(
-            dir.join("manifest.enc"),
-            seal(key, "manifest", &serde_json::to_vec(m)?),
+        replace_file(
+            &dir.join("manifest.enc"),
+            &seal(key, "manifest", &serde_json::to_vec(m)?),
+            None,
+            Flush::Rename,
         )?;
         Ok(())
     }
@@ -622,6 +764,9 @@ impl Git {
 }
 
 impl Carrier for Git {
+    fn concurrent_io(&self) -> Option<&(dyn Carrier + Sync)> {
+        Some(self)
+    }
     fn name(&self) -> String {
         format!("git {}", self.remote)
     }
@@ -646,38 +791,50 @@ impl Carrier for Git {
     fn before(&self) -> anyhow::Result<()> {
         if !self.work.join(".git").exists() {
             std::fs::create_dir_all(&self.work)?;
-            let out = nus_compat::command("git")
-                .args(self.header_args())
-                .args(["clone", "--quiet", &self.remote, "."])
-                .current_dir(&self.work)
-                .output()?;
-            if !out.status.success() {
-                // A fresh remote: start it.
-                self.git(&["init", "--quiet"])?;
-                self.git(&["remote", "add", "origin", &self.remote])?;
-            }
+            // Cloning an empty remote succeeds. An actual clone failure
+            // must not be treated as an empty, writable carrier.
+            self.git(&["clone", "--quiet", "--", &self.remote, "."])?;
         } else {
-            // Nothing to pull on a brand-new remote is fine.
-            let _ = self.git(&["pull", "--quiet", "--rebase", "origin", "HEAD"]);
+            // A rotation may already have removed the old device slots.
+            // A failed first push can leave an empty remote with no HEAD.
+            if let Err(error) = self.git(&[
+                "pull",
+                "--quiet",
+                "--rebase",
+                "--autostash",
+                "origin",
+                "HEAD",
+            ]) {
+                if !self
+                    .git(&["ls-remote", "--heads", "origin"])?
+                    .trim()
+                    .is_empty()
+                {
+                    return Err(error);
+                }
+            }
         }
         Ok(())
     }
     fn after(&self) -> anyhow::Result<()> {
-        self.git(&["add", "-A"])?;
-        let status = self.git(&["status", "--porcelain"])?;
-        if status.trim().is_empty() {
+        let status = self.git(&["status", "--porcelain=v2", "--branch"])?;
+        if status.lines().any(|line| !line.starts_with("# ")) {
+            self.git(&["add", "-A"])?;
+            self.git(&[
+                "-c",
+                "user.name=nus",
+                "-c",
+                "user.email=nus@localhost",
+                "commit",
+                "--quiet",
+                "-m",
+                "nus sync",
+            ])?;
+        } else if status.lines().any(|s| s.starts_with("# branch.ab +0 ")) {
             return Ok(());
         }
-        self.git(&[
-            "-c",
-            "user.name=nus",
-            "-c",
-            "user.email=nus@localhost",
-            "commit",
-            "--quiet",
-            "-m",
-            "nus sync",
-        ])?;
+        // A clean work tree alone doesn't establish that a previous push
+        // succeeded. Retry an unpublished commit without re-sealing files.
         let branch = self
             .git(&["rev-parse", "--abbrev-ref", "HEAD"])
             .map(|s| s.trim().to_string())
@@ -702,8 +859,149 @@ pub struct Report {
     pub errors: Vec<String>,
 }
 
-/// One round: pull what's newer elsewhere (keeping what it replaces),
-/// push what's newer here, write this device's manifest.
+struct Publication<'a> {
+    carrier: &'a dyn Carrier,
+    manifest: Manifest,
+    changed: bool,
+}
+
+struct Remote {
+    source: usize,
+    device: String,
+    entry: Entry,
+}
+
+impl Remote {
+    fn fetch(
+        &self,
+        source: &dyn Carrier,
+        key: &[u8; KEY_LEN],
+        rel: &str,
+        rep: &mut Report,
+    ) -> Option<Vec<u8>> {
+        let bytes = source.read(key, &self.device, rel);
+        if bytes.is_none() {
+            rep.errors.push(format!(
+                "{}: {rel}: file unavailable; retry after delivery",
+                source.name()
+            ));
+        }
+        bytes
+    }
+}
+
+fn newer(a: &Entry, b: &Entry) -> bool {
+    // The v1 clock has second precision. Resolve simultaneous, independent
+    // writes identically on every device, regardless of directory order.
+    (a.written, &a.hash) > (b.written, &b.hash)
+}
+
+/// Preserve a conflict before changing the original. Vault records are
+/// bound to their relative path, so a byte copy of one cannot be reopened
+/// as a .lost file. Seal the plaintext at its new path instead.
+pub fn keep_conflict(profile: &Path, rel: &str, device: &str) -> std::io::Result<()> {
+    let device = device.replace(['/', '\\', ':', '.'], "_");
+    // A purely numeric suffix is otherwise mistaken for a backup number.
+    let device = if device.bytes().all(|c| c.is_ascii_digit()) {
+        format!("device-{device}")
+    } else {
+        device
+    };
+    let mut lost = profile.join(format!("{rel}.{device}.lost"));
+    let mut n = 2;
+    while lost.try_exists()? {
+        lost = profile.join(format!("{rel}.{device}.{n}.lost"));
+        n += 1;
+    }
+    if private_local(rel) {
+        nus_vault::write_at(profile, &lost, &read_local(profile, rel)?)
+    } else {
+        std::fs::copy(profile.join(rel), lost).map(|_| ())
+    }
+}
+
+fn pull(
+    profile: &Path,
+    device: &str,
+    rel: &str,
+    mine: Option<&(Entry, Vec<u8>)>,
+    remote: &Remote,
+    mut bytes: Vec<u8>,
+    report: &mut Report,
+) -> anyhow::Result<(Entry, Vec<u8>)> {
+    let mut incoming = remote.entry.clone();
+    anyhow::ensure!(
+        entry(&bytes, incoming.written) == incoming,
+        "carrier file does not match its manifest; retry after delivery"
+    );
+    let dest = profile.join(rel);
+    let union = mine.is_some() && UNION.contains(&rel);
+    if matches!(rel, "settings.json" | SESSION) {
+        bytes = shared_bytes(rel, bytes)?;
+        incoming = entry(&bytes, incoming.written);
+        if let Some((old, ours)) = mine {
+            if bytes == *ours {
+                return Ok((old.clone(), bytes));
+            }
+        }
+    }
+    if let Some((old, ours)) = mine {
+        // The carrier may have been slow. Do not overwrite an edit made
+        // while reading it, even if its size and whole-second clock match.
+        anyhow::ensure!(
+            payload(profile, rel)? == *ours,
+            "edited during sync; try again"
+        );
+        if union {
+            bytes =
+                union_lines(std::str::from_utf8(&bytes)?, std::str::from_utf8(ours)?).into_bytes();
+            if bytes != *ours && blake3::hash(&bytes).to_hex().as_str() != incoming.hash {
+                incoming = entry(&bytes, now().max(incoming.written.saturating_add(1)));
+            } else if bytes == *ours {
+                return Ok((old.clone(), bytes));
+            }
+        } else {
+            keep_conflict(profile, rel, device)?;
+            report.kept.push(rel.into());
+        }
+    } else {
+        anyhow::ensure!(!dest.try_exists()?, "created during sync; try again");
+    }
+    let time = UNIX_EPOCH
+        .checked_add(std::time::Duration::from_secs(incoming.written))
+        .ok_or_else(|| anyhow::anyhow!("Invalid writer time"))?;
+    if private_local(rel) {
+        nus_vault::write_at(profile, &dest, &bytes)?;
+        std::fs::File::options()
+            .write(true)
+            .open(&dest)?
+            .set_modified(time)?;
+    } else {
+        let flush = if !library_path(rel) {
+            if mine.is_none() {
+                Flush::Fresh
+            } else {
+                Flush::Rename
+            }
+        } else if mine.is_none() && rel.ends_with(".json") {
+            Flush::Batch
+        } else {
+            Flush::Durable
+        };
+        if rel == "settings.json" && mine.is_some() {
+            let local = read_local(profile, rel)?;
+            let saved = settings_for(bytes.clone(), Some(&local))?;
+            replace_file(&dest, &saved, Some(time), flush)?;
+        } else {
+            replace_file(&dest, &bytes, Some(time), flush)?;
+        }
+    }
+    report.pulled.push((rel.into(), remote.device.clone()));
+    Ok((incoming, bytes))
+}
+
+/// One manifest listing per carrier. Read each local file once and reuse
+/// the same bytes for its hash and all uploads. No profile-sized byte cache.
 pub fn exchange(
     profile: &Path,
     device: &str,
@@ -712,177 +1010,247 @@ pub fn exchange(
     carriers: &[&dyn Carrier],
 ) -> Report {
     let mut rep = Report::default();
-    for c in carriers {
-        if let Err(e) = c.before() {
-            rep.errors.push(format!("{}: {e}", c.name()));
+    let mut targets = Vec::new();
+    let mut paths: BTreeMap<String, Option<Remote>> = BTreeMap::new();
+    let build = BUILD.get().cloned().unwrap_or_default();
+    for &carrier in carriers {
+        if let Err(e) = carrier.before() {
+            rep.errors.push(format!("{}: {e}", carrier.name()));
+            continue;
         }
+        let mut previous = None;
+        for m in carrier.manifests(key) {
+            if m.device == device {
+                previous = Some(m);
+                continue;
+            }
+            for (rel, entry) in m.files {
+                if !travels(&rel, session) {
+                    continue;
+                }
+                let best = paths.entry(rel).or_default();
+                if best.as_ref().is_none_or(|b| newer(&entry, &b.entry)) {
+                    *best = Some(Remote {
+                        source: targets.len(),
+                        device: m.device.clone(),
+                        entry,
+                    });
+                }
+            }
+        }
+        let changed = previous.as_ref().is_none_or(|m| m.nus != build);
+        let mut manifest = previous.unwrap_or_default();
+        manifest.device = device.into();
+        manifest.nus = build.clone();
+        targets.push(Publication {
+            carrier,
+            manifest,
+            changed,
+        });
     }
-    // Carrier preparation may involve a slow git fetch. Acquire only afterwards;
-    // hold through manifest publication so readers never publish a mixed library.
-    let library_guard = match lock_library(profile) {
+    if targets.is_empty() {
+        return rep;
+    }
+
+    // Don't make local readers wait for a git fetch, push or carrier listing.
+    let guard = match lock_library(profile) {
         Ok(lock) => Some(lock),
         Err(e) => {
             rep.errors.push(format!("Reading library deferred: {e}"));
             None
         }
     };
-    let library = library_guard.is_some();
-    let mut local = local_manifest_with_library(profile, device, session, library);
-    // The newest version of every file anyone has.
-    let mut best: BTreeMap<String, (u64, String, usize)> = BTreeMap::new(); // rel → (written, device, carrier index)
-    for (ci, c) in carriers.iter().enumerate() {
-        for m in c.manifests(key) {
-            if m.device == device {
-                continue;
-            }
-            for (rel, e) in &m.files {
-                if library_path(rel) && (!library || !library_payload(rel)) {
+    let library = guard.is_some();
+    if !library {
+        paths.retain(|rel, _| !library_path(rel));
+    }
+    let locals = local_paths(profile, session, library);
+    let local_count = locals.len();
+    for rel in locals {
+        paths.entry(rel).or_default();
+    }
+    for t in &mut targets {
+        let files = &mut t.manifest.files;
+        let total = files.len();
+        files.retain(|rel, _| paths.contains_key(rel) || (!library && library_payload(rel)));
+        t.changed |= files.len() != total;
+    }
+    let io = if paths.len().saturating_sub(local_count) >= fresh::MIN_FILES
+        && fresh::distinct(paths.keys())
+    {
+        targets
+            .iter()
+            .map(|t| t.carrier.concurrent_io())
+            .collect::<Option<Vec<_>>>()
+    } else {
+        None
+    };
+    let mut fresh = Vec::new();
+    // Prepare a destination directory just once, including for a new
+    // device receiving many files. Never write through a linked directory.
+    let mut prepared = std::collections::BTreeSet::new();
+    for (rel, remote) in paths {
+        if let Some((dir, _)) = rel.rsplit_once('/') {
+            if !prepared.contains(dir) {
+                let parent = profile.join(dir);
+                if let Err(e) = std::fs::create_dir_all(&parent).and_then(|_| {
+                    if parent.symlink_metadata()?.is_dir() {
+                        Ok(())
+                    } else {
+                        Err(std::io::Error::other("Expected a profile directory"))
+                    }
+                }) {
+                    rep.errors.push(format!("{dir}: {e}"));
                     continue;
                 }
-                let newer = best
-                    .get(rel)
-                    .map(|(w, _, _)| e.written > *w)
-                    .unwrap_or(true);
-                if newer {
-                    best.insert(rel.clone(), (e.written, m.device.clone(), ci));
+                prepared.insert(dir.to_owned());
+            }
+        }
+        // Legacy migration retires the old file under the Notes writer lock.
+        let _note_guard = if note_path(&rel) {
+            match legacy_notes::begin(profile, &rel) {
+                Ok(guard) => Some(guard),
+                Err(e) => {
+                    rep.errors.push(format!("{rel}: Notes deferred: {e}"));
+                    continue;
+                }
+            }
+        } else {
+            None
+        };
+        let mut local = match snapshot(profile, &rel) {
+            Ok(pair) => Some(pair),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => {
+                rep.errors.push(format!("{rel}: {e}"));
+                continue;
+            }
+        };
+        if let Some((mine, _)) = &mut local {
+            // An edit and the preceding publication can share a timestamp.
+            // Keep a logical writer clock across repeated scans of that file.
+            if let Some(old) = targets
+                .iter()
+                .filter_map(|t| t.manifest.files.get(&rel))
+                .max_by_key(|e| e.written)
+            {
+                if rel == "settings.json" && mine.hash == old.hash {
+                    // Changing just the local carrier must not win a conflict
+                    // against another device's edit to the shared settings.
+                    mine.written = old.written;
+                } else if mine.written <= old.written {
+                    mine.written = old.written.saturating_add(u64::from(mine.hash != old.hash));
                 }
             }
         }
-    }
-    // Pull: a file newer elsewhere replaces ours; ours is kept as .lost.
-    for (rel, (written, from, ci)) in &best {
-        let mine = local.files.get(rel);
-        let take = match mine {
-            None => true,
-            Some(e) => *written > e.written,
-        };
-        if !take {
-            continue;
+        if let Some(remote) = remote.filter(|r| {
+            local
+                .as_ref()
+                .is_none_or(|(e, _)| e.hash != r.entry.hash && newer(&r.entry, e))
+        }) {
+            if io.is_some() && local.is_none() && fresh::eligible(&rel, &remote, &targets) {
+                fresh.push(fresh::Job {
+                    rel,
+                    remote,
+                    prior_errors: std::mem::take(&mut rep.errors),
+                });
+                continue;
+            }
+            let Some(plain) = remote.fetch(targets[remote.source].carrier, key, &rel, &mut rep)
+            else {
+                continue;
+            };
+            if local.is_none() && _note_guard.is_some() {
+                match legacy_notes::already_imported(profile, &rel, &plain) {
+                    Ok(true) => {
+                        for t in &mut targets {
+                            t.changed |= t.manifest.files.remove(&rel).is_some();
+                        }
+                        continue;
+                    }
+                    Ok(false) => {}
+                    Err(e) => {
+                        rep.errors.push(format!("{rel}: Notes deferred: {e}"));
+                        continue;
+                    }
+                }
+            }
+            match pull(
+                profile,
+                device,
+                &rel,
+                local.as_ref(),
+                &remote,
+                plain,
+                &mut rep,
+            ) {
+                Ok(pair) => local = Some(pair),
+                Err(e) => {
+                    rep.errors.push(format!("{rel}: {e}"));
+                    continue;
+                }
+            }
         }
-        let Some(plain) = carriers[*ci].read(key, from, rel) else {
-            continue;
-        };
-        if mine.is_some_and(|e| e.hash == blake3::hash(&plain).to_hex().to_string()) {
-            continue; // same bytes, just a newer clock
-        }
-        let dest = profile.join(rel);
-        if let Some(parent) = dest.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        // A file that only grows: theirs and ours become one, and ours
-        // goes back out on the push as the newer of the two.
-        let union = UNION.contains(&rel.as_str()) && dest.is_file();
-        let plain = if union {
-            let ours = match read_local(profile, rel) {
-                Ok(bytes) => bytes,
-                Err(_) => {
+        let Some((e, bytes)) = local else { continue };
+        let mut pushed = false;
+        for t in &mut targets {
+            let old = t.manifest.files.get(&rel);
+            if old == Some(&e) {
+                continue;
+            }
+            if old.is_none_or(|old| old.hash != e.hash) {
+                if let Err(err) = t.carrier.write(key, device, &rel, &bytes) {
+                    // Keep the previous entry (or none) so this carrier
+                    // retries the failed blob on the next exchange.
                     rep.errors
-                        .push(format!("{rel}: local state is locked; merge skipped"));
+                        .push(format!("{}: {rel}: {err}", t.carrier.name()));
                     continue;
                 }
-            };
-            union_lines(
-                &String::from_utf8_lossy(&plain),
-                &String::from_utf8_lossy(&ours),
-            )
-            .into_bytes()
-        } else {
-            plain
-        };
-        if dest.is_file() && !union {
-            if private_local(rel) && read_local(profile, rel).is_err() {
-                rep.errors
-                    .push(format!("{rel}: local state is locked; replacement skipped"));
-                continue;
+                pushed = true;
             }
-            // Never over an older kept copy: each loss keeps its own.
-            let mut lost = profile.join(format!("{rel}.{device}.lost"));
-            let mut n = 2;
-            while lost.exists() {
-                lost = profile.join(format!("{rel}.{device}.{n}.lost"));
-                n += 1;
-            }
-            let backup = if library_path(rel) || private_local(rel) {
-                std::fs::copy(&dest, &lost).map(|_| ())
-            } else {
-                std::fs::rename(&dest, &lost)
-            };
-            if backup.is_ok() {
-                rep.kept.push(rel.clone());
-            } else if library_path(rel) || private_local(rel) {
-                // Fail closed: what cannot be kept is not replaced.
-                rep.errors.push(format!(
-                    "{rel}: could not preserve the existing copy; not replaced"
-                ));
-                continue;
-            }
+            t.manifest.files.insert(rel.clone(), e.clone());
+            t.changed = true;
         }
-        let write = if private_local(rel) {
-            nus_vault::write_at(profile, &dest, &plain)
-        } else if library_path(rel) {
-            replace_library(&dest, &plain, *written)
-        } else {
-            std::fs::write(&dest, &plain)
-        };
-        match write {
-            Ok(()) => {
-                // Keep the writer's clock, so the next round agrees; a
-                // union is newer than both, so it pushes.
-                if !union && !library_path(rel) {
-                    let t = UNIX_EPOCH + std::time::Duration::from_secs(*written);
-                    if let Ok(f) = std::fs::File::options().write(true).open(&dest) {
-                        let _ = f.set_modified(t);
-                    }
-                }
-                rep.pulled.push((rel.clone(), from.clone()));
-            }
-            Err(e) => rep.errors.push(format!("{rel}: {e}")),
+        if pushed {
+            rep.pushed.push(rel);
         }
     }
-    // Push: everything of ours that's newer than (or unknown to) the carriers.
-    local = local_manifest_with_library(profile, device, session, library);
-    for c in carriers {
-        let theirs: BTreeMap<String, Entry> = c
-            .manifests(key)
-            .into_iter()
-            .find(|m| m.device == device)
-            .map(|m| m.files)
-            .unwrap_or_default();
-        for (rel, e) in &local.files {
-            let same = theirs.get(rel).is_some_and(|t| t.hash == e.hash);
-            if same {
-                continue;
+    if let Some(io) = io.filter(|_| !fresh.is_empty()) {
+        fresh::receive(profile, device, key, &io, &fresh, &mut targets, &mut rep);
+    }
+    // A failed batch barrier leaves the files installed but unadvertised.
+    // Retry it before publishing those local files on the next exchange.
+    #[cfg(unix)]
+    if rep
+        .pulled
+        .iter()
+        .map(|(rel, _)| rel)
+        .chain(&rep.pushed)
+        .any(|rel| library_path(rel) && rel.ends_with(".json"))
+    {
+        if let Err(e) = std::fs::File::open(profile.join("library")).and_then(|dir| dir.sync_all())
+        {
+            rep.errors.push(format!("Reading library flush: {e}"));
+            return rep;
+        }
+    }
+    for t in &mut targets {
+        if t.changed {
+            t.manifest.at = now();
+            if let Err(err) = t.carrier.write_manifest(key, &t.manifest) {
+                rep.errors
+                    .push(format!("{}: manifest: {err}", t.carrier.name()));
             }
-            let Ok(bytes) = read_local(profile, rel) else {
-                continue;
-            };
-            match c.write(key, device, rel, &bytes) {
-                Ok(()) => {
-                    if !rep.pushed.contains(rel) {
-                        rep.pushed.push(rel.clone());
-                    }
-                }
-                Err(err) => rep.errors.push(format!("{}: {rel}: {err}", c.name())),
-            }
         }
-        // Busy means leave this carrier's previous library advertisement intact,
-        // not a deletion or a newly advertised in-progress local record.
-        let mut published = local.clone();
-        if !library {
-            published
-                .files
-                .extend(theirs.into_iter().filter(|(rel, _)| library_payload(rel)));
-        }
-        if let Err(err) = c.write_manifest(key, &published) {
-            rep.errors.push(format!("{}: manifest: {err}", c.name()));
-        }
-        if let Err(err) = c.after() {
-            rep.errors.push(format!("{}: {err}", c.name()));
+    }
+    drop(guard);
+    for t in targets {
+        if let Err(err) = t.carrier.after() {
+            rep.errors.push(format!("{}: {err}", t.carrier.name()));
         }
     }
     rep
 }
-
 // --- devices, rotation, history ---
 
 /// Every device the carriers know, the newest manifest of each, newest first.
@@ -926,9 +1294,27 @@ pub fn rotate(
     session: bool,
     roots: &[(PathBuf, &dyn Carrier)],
 ) -> (Report, bool) {
+    rotate_with_save(profile, device, old, new, session, roots, || Ok(()))
+}
+
+/// Persist the new key after the last successful exchange and before
+/// retiring any prior carrier copies. A failed save leaves them usable.
+pub fn rotate_with_save(
+    profile: &Path,
+    device: &str,
+    old: &[u8; KEY_LEN],
+    new: &[u8; KEY_LEN],
+    session: bool,
+    roots: &[(PathBuf, &dyn Carrier)],
+    save: impl FnOnce() -> Result<(), String>,
+) -> (Report, bool) {
     let carriers: Vec<&dyn Carrier> = roots.iter().map(|(_, c)| *c).collect();
     let mut rep = exchange(profile, device, old, session, &carriers);
     if !rep.errors.is_empty() {
+        return (rep, false);
+    }
+    if let Err(e) = save() {
+        rep.errors.push(e);
         return (rep, false);
     }
     for (root, c) in roots {
@@ -1319,7 +1705,7 @@ mod tests {
         assert!(exchange(&a, "a", &key, false, &[&folder]).errors.is_empty());
         let guard = lock_library(&b).unwrap();
         std::fs::write(b.join(rel), b"local edit in progress").unwrap();
-        std::fs::write(b.join("settings.json"), b"other settings").unwrap();
+        std::fs::write(b.join("settings.json"), br#"{"schema":3}"#).unwrap();
         let report = exchange(&b, "b", &key, false, &[&folder]);
         assert_eq!(report.errors.len(), 1);
         assert_eq!(

@@ -1,0 +1,24 @@
+[package]
+name = "nus-notes-sync-check"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+publish = false
+
+[dev-dependencies]
+nus-compat = { path = "../../crates/compat" }
+nus-sync = { path = "../../crates/sync" }
+nus-vault = { path = "../../crates/vault", features = ["test-vault"] }
+getrandom = "0.4"
+regex = "1"
+ropey = "1.6"
+rusqlite = { version = "0.44", features = ["bundled"] }
+serde = "1"
+serde_json = "1"
+sha2 = "0.10"
+tempfile = "3"
+tracing = "0.1"
+unicode-normalization = "0.1"
+url = "2.5"
+
+[workspace]

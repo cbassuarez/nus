@@ -35,6 +35,7 @@ impl Contract {
             chromium_major,
             settings,
             formats: [
+                ("notes_history", 2),
                 ("reading_list", 1),
                 ("saved_commands", settings),
                 ("sessions", 1),
@@ -460,6 +461,25 @@ mod tests {
             b"original"
         );
         assert!(g.open(&old).is_err());
+    }
+
+    #[test]
+    fn notes_history_upgrade_preserves_a_generation_for_older_clients() {
+        let dir = tempfile::tempdir().unwrap();
+        let guard = Guard::acquire(dir.path()).unwrap();
+        let next = contract("0.8.0");
+        let mut old = next.clone();
+        assert_eq!(old.formats.insert("notes_history".into(), 1), Some(2));
+        guard.open(&old).unwrap();
+        let path = "profile/notes/personal.md";
+        fs::create_dir_all(dir.path().join("profile/notes")).unwrap();
+        fs::write(dir.path().join(path), b"prior saved note").unwrap();
+        let id = guard.open(&next).unwrap().unwrap();
+        fs::write(dir.path().join(path), b"new saved note").unwrap();
+        assert!(guard.open(&old).is_err());
+        assert_eq!(fs::read(dir.path().join(path)).unwrap(), b"new saved note");
+        let saved = dir.path().join("generations").join(id).join(path);
+        assert_eq!(fs::read(saved).unwrap(), b"prior saved note");
     }
 
     #[test]

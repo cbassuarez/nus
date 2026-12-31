@@ -47,7 +47,13 @@ impl App {
                     return;
                 }
                 self.mouse_moved(x, y);
-                self.touch.down = Some(Press { id, at: crate::clock::now(), start: (x, y), last: (x, y), dragging: false, hovering: false });
+                // Preview is momentary. Capture it on contact and use the drag
+                // release path for both a lift and a cancelled touch.
+                let preview = self.settings_view.is_some() && self.palette.is_none()
+                    && !self.me_card.open && self.start.is_none() && self.orrery.is_none()
+                    && self.settings_hits.iter().any(|(r,h)| *h == crate::settings::Hit::Preview && r.contains(x,y));
+                self.touch.down = Some(Press { id, at: crate::clock::now(), start: (x, y), last: (x, y), dragging: preview, hovering: false });
+                if preview { self.mouse_button(MouseButton::Left, ElementState::Pressed); }
             }
             TouchPhase::Moved => {
                 let Some(p) = self.touch.down.as_mut() else { return };

@@ -48,32 +48,64 @@ same way. Names on the carrier are hashes of the key and the label, so a
 stranger holding the folder sees neither your hostnames nor which files
 exist — only a count and some sizes.
 
-**Last writer wins, the loser kept.** Per file, by the writer's clock. A
-file newer on another device replaces ours and ours is kept beside it as
-`<file>.<device>.lost`; a file we changed since is pushed. Same hash, no
-work. This is file-level conflict resolution, not a collaborative document
-merge. Reading-library exchange takes the same local writer lock as the reader
-and defers a busy library. That coordinates cooperating nus processes on one
-device; it does not serialize independent devices or external sync software.
+**Ordinary profile files.** A newer file replaces the local
+version only after its size and content match the manifest. The local copy
+is kept beside it as `<file>.<device>.lost`, with a number added for repeat
+conflicts. Private copies are sealed for the backup path so they can be
+opened there. If a local file changed during download, sync defers that file
+and reports the error. Memory merges the two sets of lines.
 
-**What travels.** The profile's own files: `settings.json`, `me.json` (your
-name, face and first day), `rules.luau`, `folders.json`, `ports.json`,
-`memory.md`, `sites.json`, `containers.json`, `blocklist.txt`,
-`avatar.png`, every file in `layouts/`, `themes/` and `surfaces/`, and the
-profile notes in `notes/` (the `.md` files; sealed on both devices, like
-`memory.md`, and never their `.lost` copies). Folder notes live in the
-project, not the profile, and travel only with the project's own git. Saved
-reading records and their immutable article objects also travel; temporary
-files, writer locks and conflict backups are excluded. Local article snapshots
-remain ordinary readable files in the profile: encryption protects the carrier,
-not the local library. Removal is not secure erasure of retained snapshots or
-carrier history. See [reading-library compatibility](READING_LIBRARY_REPAIR.md).
-Not
-the device's name (`profile/sync/device`), which is what tells the two
-apart. The session (open tabs, `session.json`) only when SETTINGS ·
-SYNC · WHAT TRAVELS · THE SESSION TOO is on — off by default, because a
-laptop and a desk machine rarely want the same tabs. Never cookies, caches,
-downloads or shell history.
+Two edits from one device inside the same second get successive writer
+times. Ties between devices use a deterministic content hash order. The
+reading library and legacy Notes use the writers' own locks. A busy writer
+keeps its place and sync retries on a later run.
+
+**What travels.** The shared parts of `settings.json`, `me.json` (name, face
+and first day), `mercury.json`, `rules.luau`, `folders.json`, `ports.json`,
+`memory.md`, `sites.json`, `containers.json`, `blocklist.txt`, `avatar.png`,
+and files in `layouts/`, `themes/` and `surfaces/`. Temporary files, writer
+locks and conflict backups stay local.
+
+- Each device keeps its own name, folder path, Git remote, automatic schedule,
+  quit setting and session opt-in. Restoring settings also preserves them.
+- Open tabs and their layout travel only when both devices have session sync
+  enabled. The default is off. Shell screen text, running commands, shell
+  working directories and handles to local processes stay on that device.
+  A received session is available for restore without closing current tabs.
+- Legacy personal Markdown notes are sealed like `memory.md`. A migrated
+  original stays retired if another device still offers the same bytes.
+- Turn on **Personal Notes & History** on each participating device for
+  [saved personal revisions](NOTES_HISTORY_SYNC.md), including inline sources,
+  conflicts and trash. The choice is local to the device and sync key.
+  Update all participants before sharing compact history. New catalogs
+  use version 2. Older published snapshots remain readable on this build.
+  Ancestry determines which edits follow each other. Open **History** in
+  Notes to choose between independent edits. Drafts stay on the originating
+  device. Folder notes stay with their project.
+- Saved reading records and their immutable article objects travel. Local
+  article snapshots remain readable in the profile. Removal leaves existing
+  snapshots and carrier history intact. See
+  [reading-library compatibility](READING_LIBRARY_REPAIR.md).
+
+**Joining a profile.** For at least 32 independent new files, folder and Git
+carriers can overlap up to four transfers. This covers small themes, layouts,
+surfaces and reading metadata up to 1 MiB each. Existing files, merges,
+private records, large objects and ambiguous filenames follow the serial
+path. Each worker checks the sealed payload against the manifest, installs
+the file without replacing a racing local creation and separately seals
+the receiver's copy. The coordinator publishes only successful writes on
+each carrier after the library directory flush. A failed flush is retried
+even if all the files are already present.
+
+**What a quiet sync does.** It lists the manifests once per carrier, reads
+and hashes local files, and skips unchanged blobs and manifests. The time
+shown by `nus sync devices` is the last publication, including build changes.
+A failed upload is left out of that carrier's update for retry. A Git push
+that failed after commit is retried even without another edit. Rotation
+verifies the shared Notes history under the new key on each carrier and
+checks the saved key locally before retiring old copies. Pair other devices
+again and explicitly enable Notes on each participating device. Git history
+and provider backups can still contain old encrypted data.
 
 ## When
 
@@ -83,10 +115,9 @@ downloads or shell history.
   seconds so the last edit lands.
 - **On demand**: NOW in settings, the palette's `sync` rows, `nus sync`.
 
-After a pull the prefs, rules and folders reload and the layout re-runs, so
-what arrived shows without a restart. A notice says `sync · 2 in · 1 out`,
-or `· 1 kept as .lost`, or the first error; a run that changed nothing says
-nothing.
+A pull refreshes the affected settings, profile card, rules, folders, Notes
+index or reading library. A notice reports incoming files, outgoing files,
+kept copies or the first error. An unchanged exchange stays quiet.
 
 ## The CLI
 
@@ -95,6 +126,9 @@ nus sync              # exchange now
 nus sync key          # make (or show) this device's key
 nus sync join <key>   # take a key from another device and exchange
 nus sync status       # key · carriers · last run
+nus sync notes        # local opt-in and number of notes needing review
+nus sync notes on     # include saved personal versions and sync now
+nus sync notes off    # stop here and keep existing copies
 nus sync folder <p>   # set the folder carrier ("" clears)
 nus sync git <remote> # set the git carrier ("" clears)
 
@@ -104,7 +138,7 @@ nus sync pair … --discover          # find each other by broadcast (home netwo
 nus sync pair --qr                  # the other device's command as a QR code, too
 nus sync key --paper                # the key as 24 words, to write down (a terminal only)
 nus sync join <24 words>            # take it back from paper
-nus sync devices                    # every device on the carriers, when, which nus
+nus sync devices                    # each device, its last publication and its nus version
 nus sync rotate                     # a new key; other devices pair again
 nus sync conflicts [diff <n> | keep <n> mine|theirs]
 nus sync restore <file> [--at 3h|2d|2026-10-01|2026-10-01T14:30]   # git carrier
@@ -145,9 +179,10 @@ for a home network. Receiving replaces an existing key only after a yes.
   four million), and a wrong guess ends the offer without sending anything.
   Discovery broadcasts are opt-in and carry only the code's number and a
   port.
-- There is no recovery: lose the key on every device and the sealed copies
-  are noise. The profile is still on each device in the clear, so make a new
-  key and carry on.
+- Recover the carrier with the current key or its 24 words. If both are
+  gone, a device that can still unlock its own vault can publish the
+  revisions it holds under a new key. Losing every readable local copy
+  and the sync key makes the encrypted history unrecoverable.
 
 ## Not this
 

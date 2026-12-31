@@ -1,0 +1,10 @@
+# Start the real browser with a disposable vault and exercise encrypted storage.
+keychaincheck
+vaultcheck
+settingsat 9
+wait 350
+assistant unchecked
+settingseek Workspace(Check)
+settingclick Workspace(Check)
+wait 600
+assistant checked

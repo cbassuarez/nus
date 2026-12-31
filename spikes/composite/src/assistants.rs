@@ -45,21 +45,32 @@ pub fn index(name: &str) -> Option<u8> {
 pub struct Provider {
     pub executable: String,
     pub model: String,
+    /// Preserve the previous shared level until the provider is tuned.
+    pub effort: Option<u8>,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
     pub providers: [Provider; 3],
-    /// Instant 0 … Max 4; see `intelligence`.
+    /// Built-in terminal sessions are separate from Ask and Work.
+    pub terminal: String,
+    /// Migration input for older profiles. See `intelligence`.
     pub intelligence: u8,
 }
 impl Default for Config {
     fn default() -> Self {
-        Config { providers: Default::default(), intelligence: crate::intelligence::DEFAULT }
+        Config { providers: Default::default(), terminal: String::new(), intelligence: crate::intelligence::DEFAULT }
     }
 }
+impl Config {
+    pub fn level(&self, id: usize) -> u8 {
+        self.providers[id].effort.unwrap_or(self.intelligence).min(if id == 1 { 3 } else { 4 })
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Field {
+    Connection(crate::connections::Part),
     Model(u8),
     Executable(u8),
     Font(u8),
@@ -75,16 +86,22 @@ pub struct Connection {
 }
 #[derive(Default)]
 pub struct State {
+    pub editor: Option<crate::connections::Editor>,
     pub entries: [Connection; 3],
     pub pending: Option<Receiver<[Connection; 3]>>,
-    queued: Option<Config>,
     pub tab: usize,
     pub checked_at: Option<Instant>,
 }
 impl State {
+    /// Discover files passively. Only a requested check may launch a tool
+    /// that consults the user's accounts or OS credential store.
+    fn invalidate(&mut self, provider: usize) {
+        self.pending = None;
+        self.checked_at = None;
+        self.entries[provider] = Connection::default();
+    }
     pub fn refresh(&mut self, config: Config) {
         if self.pending.is_some() {
-            self.queued = Some(config);
             return;
         }
         self.entries = Default::default();
@@ -96,20 +113,15 @@ impl State {
         });
     }
     pub fn poll(&mut self) -> bool {
+        let checked = self.editor.as_mut().is_some_and(crate::connections::Editor::poll);
         let result = self.pending.as_ref().and_then(|rx| rx.try_recv().ok());
         if let Some(entries) = result {
             self.pending = None;
-            if let Some(config) = self.queued.take() {
-                // Executable/model settings may change during a check. Never
-                // publish the old provider result as the new configuration.
-                self.refresh(config);
-            } else {
-                self.entries = entries;
-                self.checked_at = Some(crate::clock::now());
-            }
+            self.entries = entries;
+            self.checked_at = Some(crate::clock::now());
             true
         } else {
-            false
+            checked
         }
     }
 }
@@ -374,7 +386,9 @@ impl App {
     }
 
     pub(crate) fn default_assistant(&self) -> u8 {
-        index(&self.behavior.ask_backend).unwrap_or_else(|| {
+        index(&self.behavior.assistants.terminal)
+            .or_else(|| index(&self.behavior.ask_backend))
+            .unwrap_or_else(|| {
             (0..3)
                 .find(|&i| {
                     resolve(BINS[i], &self.behavior.assistants.providers[i].executable).is_some()
@@ -382,6 +396,13 @@ impl App {
                 .unwrap_or(0) as u8
         })
     }
+    pub(crate) fn set_ask_destination(&mut self, destination: String) {
+        if self.behavior.assistants.terminal.is_empty() {
+            self.behavior.assistants.terminal = BINS[self.default_assistant() as usize].into();
+        }
+        self.behavior.ask_backend = destination;
+    }
+
     pub(crate) fn review_assistant_tools(&mut self, id: u8) {
         if id > 1 {
             return;
@@ -477,7 +498,7 @@ impl App {
             args.extend(["run".into(), q(config.model.trim())]);
         } else {
             // The intelligence level, as flags this CLI accepts.
-            let level = self.behavior.assistants.intelligence;
+            let level = self.behavior.assistants.level(i);
             args.extend(crate::intelligence::flags(i, level, &config.model).iter().map(|a| q(a)));
         }
         if !prompt.trim().is_empty() {
@@ -618,7 +639,26 @@ impl App {
         self.open_prompt_shell(&format!("{}{program} {args}", if ps { "& " } else { "" }));
     }
     pub(crate) fn preference_rows(&self, field: Field, input: &str) -> Vec<PaletteRow> {
+        if let Field::Connection(part) = field {
+            let Some(editor) = self.assistants.editor.as_ref() else { return Vec::new() };
+            let mut rows = vec![PaletteRow {
+                num: "✓".into(),
+                text: format!("{} · {}", part.label(), if input.trim().is_empty() { "clear field" } else { "update draft" }),
+                action: Action::Preference(field, input.trim().into()),
+            }];
+            if part == crate::connections::Part::Model {
+                let filter = input.trim().to_lowercase();
+                rows.extend(editor.models.iter()
+                    .filter(|m| m.to_lowercase().contains(&filter))
+                    .take(40).map(|model| PaletteRow {
+                        num: "·".into(), text: model.clone(),
+                        action: Action::Preference(field, model.clone()),
+                    }));
+            }
+            return rows;
+        }
         let title = match field {
+            Field::Connection(_) => unreachable!(),
             Field::Model(id) => format!("{} model", NAMES[id as usize]),
             Field::Executable(id) => format!("{} executable path", NAMES[id as usize]),
             Field::Font(role) => format!(
@@ -674,6 +714,11 @@ impl App {
     }
     pub(crate) fn set_preference(&mut self, field: Field, value: &str) {
         match field {
+            Field::Connection(part) => {
+                if let Some(e) = &mut self.assistants.editor { e.edit(part, value); }
+                self.dirty = true;
+                return;
+            }
             Field::Model(id) => {
                 self.behavior.assistants.providers[id as usize].model = value.into()
             }
@@ -683,7 +728,7 @@ impl App {
                     return;
                 }
                 self.behavior.assistants.providers[id as usize].executable = value.into();
-                self.assistants.refresh(self.behavior.assistants.clone());
+                self.assistants.invalidate(id as usize);
             }
             Field::Font(role) => {
                 if !self.set_system_font(role, value) {
@@ -699,7 +744,7 @@ impl App {
     pub(crate) fn choose_model(&mut self, id: u8) {
         let current = self.behavior.assistants.providers[id as usize].model.clone();
         let mut rows: Vec<(String, Option<String>, bool)> = vec![(
-            match id { 0 => "Auto · follows intelligence", 1 => "Provider default", _ => "None chosen" }.into(),
+            match id { 0 => "Auto · follows terminal effort", 1 => "Provider default", _ => "None chosen" }.into(),
             Some(String::new()),
             id != 2,
         )];
@@ -773,6 +818,10 @@ impl App {
 
     pub(crate) fn edit_preference(&mut self, field: Field) {
         let value = match field {
+            Field::Connection(part) => {
+                let Some(e) = self.assistants.editor.as_mut() else { return };
+                part.get(&mut e.entry).clone()
+            }
             Field::Model(id) => self.behavior.assistants.providers[id as usize]
                 .model
                 .clone(),
@@ -792,7 +841,10 @@ impl App {
             .join("profile/memory.md");
         if !path.exists() {
             let _ = std::fs::create_dir_all(path.parent().unwrap());
-            let _ = crate::protected_state::write(&path, b"");
+            if crate::protected_state::write(&path, b"").is_err() {
+                self.notice_problem("Memory unavailable", "Couldn’t create encrypted memory.");
+                return;
+            }
         }
         self.open_file(&path, false);
     }

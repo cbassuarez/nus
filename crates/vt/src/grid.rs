@@ -2,7 +2,7 @@
 
 use std::collections::VecDeque;
 
-use crate::cell::Cell;
+use crate::cell::{Cell, Flags};
 
 #[derive(Clone, Debug)]
 pub struct Row {
@@ -20,14 +20,33 @@ impl Row {
         }
     }
 
-    pub fn text(&self) -> String {
-        let s: String = self
-            .cells
+    /// Either half of a wide glyph selects the same character.
+    pub(crate) fn glyph_start(&self, col: usize) -> usize {
+        match self.cells.get(col) {
+            Some(c) if c.flags.contains(Flags::WIDE_SPACER) => col.saturating_sub(1),
+            _ => col,
+        }
+    }
+
+    /// Physical columns, end exclusive. Slice before removing spacers so
+    /// characters to the right of a wide glyph keep their screen coordinates.
+    pub(crate) fn text_columns(&self, from: usize, to: usize) -> String {
+        if from >= to {
+            return String::new();
+        }
+        self.cells
             .iter()
-            .filter(|c| !c.flags.contains(crate::cell::Flags::WIDE_SPACER))
+            .take(to)
+            .skip(self.glyph_start(from))
+            .filter(|c| !c.flags.contains(Flags::WIDE_SPACER))
             .map(|c| c.ch)
-            .collect();
-        s.trim_end().to_string()
+            .collect()
+    }
+
+    pub fn text(&self) -> String {
+        self.text_columns(0, self.cells.len())
+            .trim_end()
+            .to_string()
     }
 }
 
@@ -80,6 +99,28 @@ impl Grid {
             display_offset: 0,
             history_total: 0,
         }
+    }
+
+    /// Read a half-open range of screen positions, joining soft wraps.
+    pub(crate) fn text_between(&self, start: (u64, usize), end: (u64, usize)) -> String {
+        let mut out = String::new();
+        let first = start.0.max(self.oldest_abs());
+        let last = end.0.min(self.end_abs().saturating_sub(1));
+        for line in first..=last {
+            let Some(row) = self.row_abs(line) else {
+                continue;
+            };
+            let from = if line == start.0 { start.1 } else { 0 };
+            let to = if line == end.0 { end.1 } else { self.cols };
+            let piece = row.text_columns(from, to);
+            if line == end.0 || row.wrapped {
+                out.push_str(&piece);
+            } else {
+                out.push_str(piece.trim_end());
+                out.push('\n');
+            }
+        }
+        out
     }
 
     /// Absolute line of visible row `r`.

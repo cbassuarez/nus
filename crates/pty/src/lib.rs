@@ -5,9 +5,11 @@ pub mod discover;
 pub mod ports;
 mod ring;
 
+use std::cell::Cell;
 use std::io::{Read, Write};
 use std::sync::{mpsc, Arc, OnceLock};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
@@ -107,10 +109,40 @@ pub mod input_log;
 /// (`Held`): a `nus-hold` process that outlives us, reached over a socket.
 pub struct Pty {
     inner: Inner,
+    drain: Cell<Drain>,
     cols: u16,
     rows: u16,
+    cell_px: (u16, u16),
     /// `kill` already went through; `drop` has nothing left to reap.
     reaped: bool,
+}
+
+const OUTPUT_BATCH: usize = 1024 * 1024;
+
+#[derive(Clone, Copy)]
+enum Drain {
+    Reading,
+    Exited { since: Instant, batches: u8 },
+    Done,
+}
+
+impl Drain {
+    fn after_batch(self, size: usize) -> Self {
+        let Self::Exited { since, batches } = self else {
+            return self;
+        };
+        // A descendant or ConPTY can keep writing after the shell exits.
+        // Bound that wait, while allowing the full 2 MiB queue and one
+        // in-flight read to pass even if the host is slow to pump.
+        if (size < OUTPUT_BATCH || batches >= 2) && since.elapsed() >= Duration::from_millis(300) {
+            Self::Done
+        } else {
+            Self::Exited {
+                since,
+                batches: batches.saturating_add(u8::from(size >= OUTPUT_BATCH)),
+            }
+        }
+    }
 }
 
 enum Inner {
@@ -138,6 +170,8 @@ impl Pty {
             inner: Inner::Held(client),
             cols,
             rows,
+            cell_px: (0, 0),
+            drain: Cell::new(Drain::Reading),
             reaped: false,
         })
     }
@@ -154,6 +188,8 @@ impl Pty {
             inner: Inner::Held(client),
             cols: 0,
             rows: 0,
+            cell_px: (0, 0),
+            drain: Cell::new(Drain::Reading),
             reaped: false,
         };
         pty.resize(cols, rows, (0, 0))?;
@@ -226,6 +262,7 @@ impl Pty {
                 let mut buf = vec![0u8; 64 * 1024];
                 loop {
                     match reader.read(&mut buf) {
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                         Ok(0) | Err(_) => break,
                         Ok(n) => {
                             if tx.send(buf[..n].to_vec()).is_err() {
@@ -235,7 +272,8 @@ impl Pty {
                         }
                     }
                 }
-                // EOF: tell the host once more so it notices the exit.
+                // Make EOF observable before waking the host.
+                drop(tx);
                 on_output();
             })
             .context("spawn reader thread")?;
@@ -249,11 +287,13 @@ impl Pty {
             },
             cols,
             rows,
+            cell_px: (0, 0),
+            drain: Cell::new(Drain::Reading),
             reaped: false,
         })
     }
 
-    /// Drain everything the reader thread has delivered so far.
+    /// Drain one bounded batch from the reader thread.
     pub fn take_output(&self) -> Vec<u8> {
         let rx = match &self.inner {
             Inner::Local { output, .. } => output,
@@ -261,10 +301,17 @@ impl Pty {
             Inner::Closed(_) => return Vec::new(),
         };
         let mut out = Vec::new();
-        while out.len() < 1024 * 1024 {
-            let Ok(chunk) = rx.try_recv() else { break };
-            out.extend_from_slice(&chunk);
+        while out.len() < OUTPUT_BATCH {
+            match rx.try_recv() {
+                Ok(chunk) => out.extend_from_slice(&chunk),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.drain.set(Drain::Done);
+                    break;
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
+            }
         }
+        self.drain.set(self.drain.get().after_batch(out.len()));
         out
     }
 
@@ -285,24 +332,32 @@ impl Pty {
         }
     }
 
+    /// Unix programs query the pixel dimensions as well as the grid size.
+    /// ConPTY only accepts character counts, so avoid a redundant resize there.
+    pub fn needs_resize(&self, cols: u16, rows: u16, cell_px: (u16, u16)) -> bool {
+        self.cols != cols || self.rows != rows || (cfg!(unix) && self.cell_px != cell_px)
+    }
+
     pub fn resize(&mut self, cols: u16, rows: u16, cell_px: (u16, u16)) -> Result<()> {
-        if cols == self.cols && rows == self.rows {
+        if !self.needs_resize(cols, rows, cell_px) {
             return Ok(());
         }
-        self.cols = cols;
-        self.rows = rows;
         match &mut self.inner {
             Inner::Local { master, .. } => master
                 .resize(PtySize {
                     rows,
                     cols,
-                    pixel_width: cols * cell_px.0,
-                    pixel_height: rows * cell_px.1,
+                    pixel_width: cols.saturating_mul(cell_px.0),
+                    pixel_height: rows.saturating_mul(cell_px.1),
                 })
                 .context("pty resize"),
             Inner::Held(c) => c.resize(cols, rows, cell_px),
             Inner::Closed(_) => Ok(()),
-        }
+        }?;
+        self.cols = cols;
+        self.rows = rows;
+        self.cell_px = cell_px;
+        Ok(())
     }
 
     /// `Some(code)` once the child has exited.
@@ -311,6 +366,26 @@ impl Pty {
             Inner::Local { child, .. } => child.try_wait().ok().flatten().map(|s| s.exit_code()),
             Inner::Held(c) => c.exit_code(),
             Inner::Closed(exit) => exit.get().copied(),
+        }
+    }
+
+    /// For consumers that close the pane or send the final exit frame.
+    /// Keep calling `take_output` between polls until the reader is drained.
+    pub fn exit_after_output(&mut self) -> Option<u32> {
+        let code = self.exit_code()?;
+        if matches!(self.inner, Inner::Closed(_)) {
+            return Some(code);
+        }
+        match self.drain.get() {
+            Drain::Done => Some(code),
+            Drain::Reading => {
+                self.drain.set(Drain::Exited {
+                    since: Instant::now(),
+                    batches: 0,
+                });
+                None
+            }
+            Drain::Exited { .. } => None,
         }
     }
 
@@ -662,4 +737,75 @@ fn process_names() -> std::collections::HashMap<u32, String> {
         let _ = windows::Win32::Foundation::CloseHandle(snap);
     }
     map
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn pixel_resize_reaches_the_pty_without_changing_rows_or_columns() {
+    let profile = Profile {
+        name: "cat".into(),
+        program: "/bin/cat".into(),
+        args: vec![],
+        cwd: None,
+        env: vec![],
+    };
+    let mut pty = Pty::spawn(&profile, 80, 24, || {}).unwrap();
+    for cell_px in [(8, 16), (16, 32), (1024, 4096)] {
+        assert!(pty.needs_resize(80, 24, cell_px));
+        pty.resize(80, 24, cell_px).unwrap();
+        assert!(!pty.needs_resize(80, 24, cell_px));
+        let Inner::Local { master, .. } = &pty.inner else {
+            unreachable!()
+        };
+        let size = master.get_size().unwrap();
+        assert_eq!((size.cols, size.rows), (80, 24));
+        assert_eq!(size.pixel_width, 80u16.saturating_mul(cell_px.0));
+        assert_eq!(size.pixel_height, 24u16.saturating_mul(cell_px.1));
+    }
+    pty.kill_reaped();
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn shell_exit_waits_for_its_final_output() {
+    let profile = Profile {
+        name: "final output".into(),
+        program: "/bin/sh".into(),
+        args: vec!["-c".into(), "printf done; exit 17".into()],
+        cwd: None,
+        env: vec![],
+    };
+    let mut pty = Pty::spawn(&profile, 80, 24, || {}).unwrap();
+    // The UI can observe the exit before its first chance to pump output.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while pty.exit_code().is_none() {
+        assert!(Instant::now() < deadline, "shell did not exit");
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(pty.exit_after_output(), None);
+    let mut output = Vec::new();
+    loop {
+        output.extend(pty.take_output());
+        if let Some(code) = pty.exit_after_output() {
+            assert_eq!(code, 17);
+            assert_eq!(output, b"done");
+            break;
+        }
+        assert!(Instant::now() < deadline, "reader never finished");
+        thread::sleep(Duration::from_millis(2));
+    }
+    pty.kill_reaped();
+}
+
+#[test]
+fn inherited_writer_cannot_hold_an_exited_shell_open() {
+    let late = Drain::Exited {
+        since: Instant::now() - Duration::from_secs(1),
+        batches: 0,
+    };
+    assert!(matches!(late.after_batch(0), Drain::Done));
+    let first = late.after_batch(OUTPUT_BATCH);
+    let second = first.after_batch(OUTPUT_BATCH);
+    assert!(matches!(second, Drain::Exited { .. }));
+    assert!(matches!(second.after_batch(OUTPUT_BATCH), Drain::Done));
 }

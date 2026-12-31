@@ -26,10 +26,13 @@ pub struct NotesSide {
     pub folded: [bool; 4],
     /// A tag picked: the page shows its notes (and their tasks) only.
     pub tag: Option<String>,
+    pub(crate) history: Option<crate::notes_ui::HistoryPicker>,
+    pub(crate) conflicts: usize,
 }
 
 #[derive(Clone, Debug)]
 pub enum Row {
+    History(usize),
     Head(usize),
     Task(Task),
     Note(PathBuf),
@@ -56,6 +59,7 @@ impl App {
                 self.run(crate::app::Action::ToggleSidebar);
             }
             index::ensure_started();
+            self.refresh_note_conflicts();
         }
         self.play_event("toggle");
         self.dirty = true;
@@ -94,10 +98,7 @@ impl App {
             self.notes_side.tag = None;
         }
         let tagged: Option<Vec<Hit>> = self.notes_side.tag.as_ref().map(|t| index::tagged(here.as_deref(), t, 80));
-        let mut tasks = index::tasks(here.as_deref(), TASKS);
-        if let Some(list) = &tagged {
-            tasks.retain(|t| list.iter().any(|h| h.path == t.note.path));
-        }
+        let tasks = index::tasks(here.as_deref(), self.notes_side.tag.as_deref(), TASKS);
         let mine: Vec<Hit> = here.as_ref().map(|id| index::recent(Some(id), 40)).unwrap_or_default();
         let personal = index::recent_personal(40);
         let project_name = project.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().to_uppercase()).unwrap_or_default();
@@ -106,6 +107,7 @@ impl App {
             _ => None,
         });
         let mut rows: Vec<Row> = Vec::new();
+        rows.push(Row::History(self.notes_side.conflicts));
         let mut heads: Vec<(usize, String)> = Vec::new();
         heads.push((0, format!("OPEN TASKS · {}", tasks.len())));
         rows.push(Row::Head(0));
@@ -159,6 +161,22 @@ impl App {
             // task's box (pushed after) wins over its row.
             self.side_hits.push((rr, SideHit::NotesRow(k)));
             match r {
+                Row::History(count) => {
+                    if hot {
+                        scene.rect(rr, fade(t.tint, 0.5));
+                    }
+                    let (words, color) = if *count == 0 {
+                        ("Note history".to_string(), ink)
+                    } else {
+                        (format!("{} conflict{} · Review", count, if *count == 1 { "" } else { "s" }), self.surface.signal)
+                    };
+                    let st = Style { color, ..ui };
+                    let icon = if *count == 0 { icons::RELOAD } else { icons::WARNING };
+                    self.fonts.draw_icon(scene, icon, isz, sb.x + pad, b - isz + self.px(1.0), color);
+                    let label = self.fit(st, words, sb.w - 2.0 * pad - isz - self.px(8.0)).into_owned();
+                    self.fonts.draw(scene, st, sb.x + pad + isz + self.px(8.0), b, &label);
+                    self.offer_tip(hover_key("notes-history", 0), rr, "Review personal note versions, conflicts and trash".into());
+                }
                 Row::Head(s) => {
                     let csz = self.px(10.0);
                     // The picked tag's head clears it; the others fold.
@@ -239,6 +257,7 @@ impl App {
     pub(crate) fn notes_side_click(&mut self, k: usize) {
         let Some(r) = self.notes_side.rows.get(k).cloned() else { return };
         match r {
+            Row::History(_) => self.note_act(crate::notes_ui::NoteAct::History),
             Row::Head(TAGGED) => self.notes_side.tag = None,
             Row::Head(s) => self.notes_side.folded[s] = !self.notes_side.folded[s],
             // A tag narrows the page to its notes; again, every note.

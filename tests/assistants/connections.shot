@@ -1,0 +1,176 @@
+# A new connection cannot silently replace an existing Ask or Work destination.
+settingsat 9
+wait 300
+settingsbounds
+assertconnection ask Recorder
+assertconnection work Builder
+shot directory
+settingseek Workspace(AddConnection(Endpoint, false))
+settingclick Workspace(AddConnection(Endpoint, false))
+wait 120
+settingseek Workspace(Edit(Connection(Name)))
+settingclick Workspace(Edit(Connection(Name)))
+wait 120
+text Studio
+key enter
+wait 120
+settingseek Workspace(Edit(Connection(Base)))
+settingclick Workspace(Edit(Connection(Base)))
+wait 120
+text http://127.0.0.1:1234/v1
+key enter
+wait 120
+settingseek Workspace(Edit(Connection(Variable)))
+settingclick Workspace(Edit(Connection(Variable)))
+wait 120
+text STUDIO_API_KEY
+key enter
+wait 120
+settingseek Workspace(Edit(Connection(Model)))
+settingclick Workspace(Edit(Connection(Model)))
+wait 120
+text local/demo
+key enter
+wait 120
+settingsbounds
+shot endpoint
+settingseek Workspace(SaveConnection(false))
+settingclick Workspace(SaveConnection(false))
+wait 120
+assertconnection ask Recorder
+connectionclick select Studio
+wait 120
+assertconnection ask Studio
+assertconnection work Builder
+connectionclick edit Studio
+wait 150
+settingseek Workspace(Edit(Connection(Name)))
+settingclick Workspace(Edit(Connection(Name)))
+wait 120
+text Plus
+key enter
+wait 120
+settingseek Workspace(SaveConnection(false))
+settingclick Workspace(SaveConnection(false))
+wait 120
+assertconnection absent Studio
+assertconnection ask StudioPlus
+settingsscroll 0
+wait 150
+connectionclick select Recorder
+wait 120
+assertconnection ask Recorder
+connectionclick edit StudioPlus
+wait 150
+settingseek Workspace(DeleteConnection)
+settingclick Workspace(DeleteConnection)
+wait 120
+settingseek Workspace(SaveConnection(true))
+settingclick Workspace(SaveConnection(true))
+wait 120
+assertconnection absent StudioPlus
+assertconnection ask Recorder
+assertconnection work Builder
+settingseek Workspace(AddConnection(Work, true))
+settingclick Workspace(AddConnection(Work, true))
+wait 120
+settingseek Workspace(Edit(Connection(Name)))
+settingclick Workspace(Edit(Connection(Name)))
+wait 120
+text Pair
+key enter
+wait 120
+settingseek Workspace(Edit(Connection(Command)))
+settingclick Workspace(Edit(Connection(Command)))
+wait 120
+text offline-agent --acp
+key enter
+wait 120
+settingseek Workspace(Edit(Connection(Model)))
+settingclick Workspace(Edit(Connection(Model)))
+wait 120
+text demo
+key enter
+wait 120
+# Keep the final field clear of notices at the bottom of a compact window.
+settingsscroll 180
+wait 160
+settingseek Workspace(Edit(Connection(Check)))
+settingclick Workspace(Edit(Connection(Check)))
+wait 120
+text npm test
+key enter
+wait 120
+settingsbounds
+shot acp
+settingseek Workspace(SaveConnection(false))
+settingclick Workspace(SaveConnection(false))
+wait 120
+assertconnection work Builder
+connectionclick select Pair
+wait 150
+assertconnection work Pair
+assertconnection ask Recorder
+settingsscroll 180
+wait 150
+connectionclick select Builder
+wait 150
+assertconnection work Builder
+settingsscroll 0
+wait 150
+settingseek Workspace(AddConnection(Command, false))
+settingclick Workspace(AddConnection(Command, false))
+wait 120
+settingseek Workspace(Edit(Connection(Name)))
+settingclick Workspace(Edit(Connection(Name)))
+wait 120
+text Quick
+key enter
+wait 120
+settingseek Workspace(Edit(Connection(Command)))
+settingclick Workspace(Edit(Connection(Command)))
+wait 120
+text cat
+key enter
+wait 120
+settingseek Workspace(SaveConnection(false))
+settingclick Workspace(SaveConnection(false))
+wait 120
+assertconnection ask Recorder
+connectionclick select Quick
+wait 150
+assertconnection ask Quick
+assertconnection work Builder
+settingsscroll 0
+wait 150
+settingsbounds
+shot saved
+
+# The right terminal can be resumed from Work. Returning from the
+# connection directory restores the exact Ask field and its draft.
+key escape
+newshell
+wait 1200
+split
+wait 1100
+focus left
+settingsat 9
+wait 200
+settingclick Workspace(AssistantTab(1))
+wait 200
+sessionclick right
+wait 200
+assertlayout split=yes focus=right left=term right=term
+headerclick assistant
+wait 200
+assertask open
+text check free pickup
+settingsat 9
+wait 200
+settingclick Workspace(AssistantTab(0))
+wait 200
+settingclick Workspace(BackToAsk)
+wait 200
+assertask open
+assertconnection draft check free pickup
+assertlayout focus=right

@@ -1,0 +1,29 @@
+tab {fixture}/fixture.html
+awaitpage Checkout fixture
+wait 350
+eval document.querySelector('#draft').focus(); document.querySelector('#draft').setSelectionRange(12,12); document.activeElement.id
+awaitreply draft
+assistant read
+wait 450
+shot consent
+assistant share
+awaitassistant shared
+assistant old-read
+wait 450
+assistant share
+awaitassistant shared
+assistant hands
+wait 450
+key y
+assistant taken
+assistant hands
+wait 280
+key h
+assistant taken
+assistant hands
+wait 280
+key enter
+assistant taken
+wait 300
+eval document.querySelector('#draft').value
+awaitreply orchid draftyh

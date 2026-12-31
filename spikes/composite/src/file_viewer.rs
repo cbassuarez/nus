@@ -2,6 +2,7 @@
 //! URL, so relative links and images resolve without copying a document tree.
 use serde::{Deserialize, Serialize};
 use std::{
+    fmt::Write,
     io::Read,
     path::Path,
     sync::{Arc, RwLock},
@@ -216,11 +217,26 @@ impl Default for Config {
 }
 pub type Shared = Arc<RwLock<Config>>;
 pub fn escape(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&#39;")
+    let mut out = String::with_capacity(s.len());
+    push_escaped(&mut out, s);
+    out
+}
+fn push_escaped(out: &mut String, s: &str) {
+    let mut start = 0;
+    for (i, byte) in s.bytes().enumerate() {
+        let entity = match byte {
+            b'&' => "&amp;",
+            b'<' => "&lt;",
+            b'>' => "&gt;",
+            b'"' => "&quot;",
+            b'\'' => "&#39;",
+            _ => continue,
+        };
+        out.push_str(&s[start..i]);
+        out.push_str(entity);
+        start = i + 1;
+    }
+    out.push_str(&s[start..]);
 }
 fn safe_url(s: &str, image: bool, p: &Preferences) -> bool {
     let base = url::Url::parse("file:///document/root.md").unwrap();
@@ -245,8 +261,12 @@ fn markdown(source: &str, p: &Preferences) -> String {
         | Options::ENABLE_TASKLISTS;
     let mut heads = Vec::new();
     let mut heading = None;
+    let mut used = std::collections::HashSet::from(["nus-document-style".to_string()]);
     for event in Parser::new_ext(source, options) {
         match event {
+            Event::Start(Tag::FootnoteDefinition(name)) => {
+                used.insert(name.into_string());
+            }
             Event::Start(Tag::Heading { level, .. }) => heading = Some((level, String::new())),
             Event::Text(t) | Event::Code(t) => {
                 if let Some((_, text)) = &mut heading {
@@ -261,7 +281,9 @@ fn markdown(source: &str, p: &Preferences) -> String {
             _ => {}
         }
     }
-    let mut used = std::collections::HashMap::new();
+    // A literal "Part 2-1" can collide with the second "Part 2". Reserve
+    // generated fragments as well, so every contents link has its own target.
+    let mut next_suffix = std::collections::HashMap::new();
     let ids: Vec<String> = heads
         .iter()
         .map(|(_, s)| {
@@ -276,13 +298,12 @@ fn markdown(source: &str, p: &Preferences) -> String {
             } else {
                 base
             };
-            let count = used.entry(base.clone()).or_insert(0usize);
-            let id = if *count == 0 {
-                base
-            } else {
-                format!("{base}-{count}")
-            };
-            *count += 1;
+            let mut id = base.clone();
+            while !used.insert(id.clone()) {
+                let count = next_suffix.entry(base.clone()).or_insert(1usize);
+                id = format!("{base}-{count}");
+                *count += 1;
+            }
             id
         })
         .collect();
@@ -341,114 +362,258 @@ fn markdown(source: &str, p: &Preferences) -> String {
         out.push_str(
             "<details class='contents'><summary>Contents</summary><nav aria-label='Contents'><ul>",
         );
-        for ((_, text), id) in heads.iter().zip(&ids) {
+        let first_level = heads
+            .iter()
+            .map(|(level, _)| *level as usize)
+            .min()
+            .unwrap();
+        for ((level, text), id) in heads.iter().zip(&ids) {
             out.push_str(&format!(
-                "<li><a href='#{}'>{}</a></li>",
+                "<li style='padding-inline-start:{}em'><a href='#{}'>{}</a></li>",
+                *level as usize - first_level,
                 escape(id),
-                escape(text)
+                escape(if text.is_empty() { id } else { text })
             ));
         }
         out.push_str("</ul></nav></details>");
     }
+    // Wrap only parser-generated tables. Raw document HTML was turned into
+    // literal text above and cannot contribute markup here.
+    let events = events.flat_map(|event| {
+        let before = matches!(event, Event::Start(Tag::Table(_))).then_some(Event::Html(
+            "<div class='table-scroll' tabindex='0' role='region' aria-label='Markdown table'>"
+                .into(),
+        ));
+        let after =
+            matches!(event, Event::End(TagEnd::Table)).then_some(Event::Html("</div>".into()));
+        before.into_iter().chain([event]).chain(after)
+    });
     pulldown_cmark::html::push_html(&mut out, events);
     out
 }
-fn json_tree(value: &serde_json::Value, depth: usize, nodes: &mut usize) -> String {
-    *nodes += 1;
-    if *nodes > 20000 {
-        return "<span>Additional values omitted from the tree. Use Source for the complete file.</span>".into();
+/// Validate once without materializing an unbounded Value tree. For the visible
+/// prefix, use serde's token boundaries so keys stay in order (including
+/// duplicates) and a large ID or precise decimal never passes through f64.
+struct JsonTree<'a> {
+    rest: &'a str,
+    remaining: usize,
+    limited: bool,
+    html: String,
+}
+impl JsonTree<'_> {
+    fn token(&mut self) -> Option<()> {
+        let mut tokens =
+            serde_json::Deserializer::from_str(self.rest).into_iter::<serde::de::IgnoredAny>();
+        tokens.next()?.ok()?;
+        let (token, tail) = self.rest.split_at(tokens.byte_offset());
+        push_escaped(&mut self.html, token);
+        self.rest = tail.trim_start();
+        Some(())
     }
-    let pairs: Option<Vec<(String, &serde_json::Value)>> = match value {
-        serde_json::Value::Object(o) => Some(o.iter().map(|(k, v)| (k.clone(), v)).collect()),
-        serde_json::Value::Array(a) => Some(
-            a.iter()
-                .enumerate()
-                .map(|(i, v)| (i.to_string(), v))
-                .collect(),
-        ),
-        _ => None,
-    };
-    if let Some(pairs) = pairs {
-        let mut html = format!(
-            "<details {}><summary>{} · {} {}</summary><dl>",
-            if depth < 2 { "open" } else { "" },
-            if value.is_array() { "Array" } else { "Object" },
-            pairs.len(),
-            if value.is_array() { "items" } else { "keys" }
-        );
-        for (key, value) in pairs {
-            if *nodes > 20000 {
-                html.push_str("<dt>Tree limit reached; see Source below.</dt>");
+
+    fn value(&mut self, depth: usize) -> Option<()> {
+        self.remaining -= 1;
+        let (kind, unit, close) = match self.rest.as_bytes().first()? {
+            b'[' => ("Array", "item", ']'),
+            b'{' => ("Object", "key", '}'),
+            _ => {
+                self.html.push_str("<code class='value'>");
+                self.token()?;
+                self.html.push_str("</code>");
+                return Some(());
+            }
+        };
+        self.rest = self.rest[1..].trim_start();
+        self.html.push_str(if depth < 2 {
+            "<details open>"
+        } else {
+            "<details>"
+        });
+        let summary = self.html.len();
+        self.html.push_str("<dl>");
+        let mut count = 0;
+        while !self.rest.starts_with(close) {
+            if self.remaining == 0 || depth >= 32 {
+                self.limited = true;
+                self.html
+                    .push_str("<dt>Tree limit reached. See Source below.</dt><dd></dd>");
                 break;
             }
-            html.push_str(&format!(
-                "<dt>{}</dt><dd>{}</dd>",
-                escape(&key),
-                json_tree(value, depth + 1, nodes)
-            ));
+            if count != 0 {
+                self.rest = self.rest.strip_prefix(',')?.trim_start();
+            }
+            self.html.push_str("<dt>");
+            if close == '}' {
+                self.token()?;
+                self.rest = self.rest.strip_prefix(':')?.trim_start();
+            } else {
+                write!(&mut self.html, "{count}").ok()?;
+            }
+            self.html.push_str("</dt><dd>");
+            self.value(depth + 1)?;
+            self.html.push_str("</dd>");
+            count += 1;
+            if self.limited {
+                break;
+            }
         }
-        html.push_str("</dl></details>");
-        html
-    } else {
-        format!("<code class='value'>{}</code>", escape(&value.to_string()))
+        if !self.limited {
+            self.rest = self.rest.strip_prefix(close)?.trim_start();
+        }
+        let label = if self.limited {
+            format!("<summary>{kind} · partial</summary>")
+        } else {
+            let plural = if count == 1 { "" } else { "s" };
+            format!("<summary>{kind} · {count} {unit}{plural}</summary>")
+        };
+        self.html.insert_str(summary, &label);
+        self.html.push_str("</dl></details>");
+        Some(())
     }
 }
+
+fn json_document(source: &str) -> String {
+    if let Err(error) = serde_json::from_str::<serde::de::IgnoredAny>(source) {
+        return format!(
+            "<p role='alert'>Invalid JSON: {}</p>{}",
+            escape(&error.to_string()),
+            text_document(source, Some(error.line()))
+        );
+    }
+    let mut tree = JsonTree {
+        rest: source.trim_start(),
+        remaining: 20_000,
+        limited: false,
+        html: String::new(),
+    };
+    if tree.value(0).is_none() {
+        // Even if the tree could not be built, always show the original data.
+        return text_document(source, None);
+    }
+    let mut out = tree.html;
+    if tree.limited {
+        out.insert_str(0, "<p class='tree-limit'>Partial tree · <a href='#json-source'>Jump to complete source</a></p>");
+    }
+    out.push_str(if tree.limited {
+        "<details open id='json-source'><summary>Source</summary><pre><code>"
+    } else {
+        "<details id='json-source'><summary>Source</summary><pre><code>"
+    });
+    push_escaped(&mut out, source);
+    out.push_str("</code></pre></details>");
+    out
+}
+
+/// Empty anchors supply line links without adding numbers to copied text.
+/// Keep very long logs in one text node instead of creating millions of spans.
+fn text_document(source: &str, error_line: Option<usize>) -> String {
+    let mut out = String::from("<pre class='text'><code>");
+    let normalized = source
+        .contains('\r')
+        .then(|| source.replace("\r\n", "\n").replace('\r', "\n"));
+    let source = normalized.as_deref().unwrap_or(source);
+    if source.split_inclusive('\n').take(20_001).count() > 20_000 {
+        push_escaped(&mut out, source);
+    } else {
+        for (i, line) in source.split_inclusive('\n').enumerate() {
+            let n = i + 1;
+            let class = if Some(n) == error_line {
+                "line error"
+            } else {
+                "line"
+            };
+            write!(out, "<span class='{class}' id='L{n}'><a href='#L{n}' tabindex='-1' aria-label='Line {n}' data-line='{n}'></a>").unwrap();
+            push_escaped(&mut out, line);
+            out.push_str("</span>");
+        }
+    }
+    out.push_str("</code></pre>");
+    out
+}
+
 fn csv_table(source: &str, tsv: bool, header: bool) -> Result<String, String> {
     let mut reader = csv::ReaderBuilder::new()
         .has_headers(false)
         .flexible(true)
         .delimiter(if tsv { b'\t' } else { b',' })
         .from_reader(source.as_bytes());
-    let mut html = String::from(
-        "<div class='table-scroll' tabindex='0' role='region' aria-label='Data table'><table>",
-    );
-    let mut cells = 0;
-    for (i, row) in reader.records().enumerate() {
-        let row = row.map_err(|e| e.to_string())?;
+    let mut html = String::new();
+    let mut row = csv::StringRecord::new();
+    let plural = |n| if n == 1 { "" } else { "s" };
+    let (mut rows, mut cells, mut width, mut uneven) = (0, 0, 0, 0);
+    while reader.read_record(&mut row).map_err(|e| e.to_string())? {
         cells += row.len();
-        if i >= 10000 || cells > 100000 {
+        if rows >= 10_000 || cells > 100_000 {
             return Err("This table exceeds the 10,000 row / 100,000 cell viewer limit. Open the source in the editor.".into());
         }
-        if i == 0 && header {
-            html.push_str("<thead>");
-        } else if i == usize::from(header) {
-            html.push_str("<tbody>");
+        if rows == 0 {
+            width = row.len();
         }
-        html.push_str("<tr>");
+        let headings = header && rows == 0;
+        if headings {
+            html.push_str("<thead><tr><th class='row-num' scope='col' aria-label='Row'>#</th>");
+        } else {
+            let n = rows + 1 - usize::from(header);
+            if n == 1 {
+                html.push_str("<tbody>");
+            }
+            let mut warning = String::new();
+            if row.len() != width {
+                uneven += 1;
+                write!(
+                    warning,
+                    " title='Expected {width} field{}, found {}' class='uneven'",
+                    plural(width),
+                    row.len(),
+                )
+                .unwrap();
+            }
+            write!(html, "<tr id='R{n}'{warning}><th class='row-num' scope='row'><a href='#R{n}' tabindex='-1'>{n}</a></th>").unwrap();
+        }
         for cell in row.iter() {
-            let tag = if i == 0 && header {
-                "th scope='col'"
-            } else {
-                "td"
-            };
-            let end = if i == 0 && header { "th" } else { "td" };
-            html.push_str(&format!("<{tag}>{}</{end}>", escape(cell)));
+            html.push_str(if headings { "<th scope='col'>" } else { "<td>" });
+            push_escaped(&mut html, cell);
+            html.push_str(if headings { "</th>" } else { "</td>" });
         }
         html.push_str("</tr>");
-        if i == 0 && header {
+        if headings {
             html.push_str("</thead>");
         }
+        rows += 1;
     }
-    html.push_str("</tbody></table></div>");
+    if rows == 0 {
+        return Ok("<p>This table is empty.</p>".into());
+    }
+    let data_rows = rows - usize::from(header);
+    if data_rows > 0 {
+        html.push_str("</tbody>");
+    }
+    let mut stats = format!(
+        "{data_rows} row{} · {width} column{}",
+        plural(data_rows),
+        plural(width)
+    );
+    if uneven != 0 {
+        write!(
+            stats,
+            " · {uneven} row{} with a different field count",
+            plural(uneven)
+        )
+        .unwrap();
+    }
+    html.insert_str(0, &format!(
+        "<p class='table-stats'>{stats}</p><div class='table-scroll' tabindex='0' role='region' aria-label='Data table'><table>"
+    ));
+    html.push_str("</table></div>");
     Ok(html)
 }
 pub fn render(path: &Path, source: &str, config: &Config) -> String {
     let p = &config.prefs;
     let kind = Kind::of(path).unwrap_or(Kind::Text);
+    let source = source.strip_prefix('\u{feff}').unwrap_or(source);
     let body = match kind {
         Kind::Markdown => markdown(source, p),
-        Kind::Json => match serde_json::from_str::<serde_json::Value>(source) {
-            Ok(value) => format!(
-                "{}<details><summary>Source</summary><pre>{}</pre></details>",
-                json_tree(&value, 0, &mut 0),
-                escape(&serde_json::to_string_pretty(&value).unwrap())
-            ),
-            Err(e) => format!(
-                "<p role='alert'>Invalid JSON: {}</p><pre>{}</pre>",
-                escape(&e.to_string()),
-                escape(source)
-            ),
-        },
+        Kind::Json => json_document(source),
         Kind::Csv => csv_table(
             source,
             path.extension()
@@ -456,11 +621,13 @@ pub fn render(path: &Path, source: &str, config: &Config) -> String {
             p.csv_header,
         )
         .unwrap_or_else(|e| format!("<p role='alert'>{}</p>", escape(&e))),
-        Kind::Text => format!("<pre class='text'>{}</pre>", escape(source)),
+        Kind::Text => text_document(source, None),
     };
     document(path, kind, &body, config)
 }
-fn document(path: &Path, kind: Kind, body: &str, config: &Config) -> String {
+/// Use the same stylesheet for the initial file and in-place preference
+/// changes. All values come from enums, bounded numbers and RGB channels.
+pub(crate) fn document_style(config: &Config) -> String {
     let p = &config.prefs;
     let rgb = |c: [f32; 4]| {
         format!(
@@ -475,6 +642,85 @@ fn document(path: &Path, kind: Kind, body: &str, config: &Config) -> String {
         Theme::Paper => ("#faf8f2".into(), "#24272b".into(), "#176075".into()),
         Theme::Ink => ("#1d2025".into(), "#ecebe6".into(), "#85cddb".into()),
     };
+    let font = match p.font {
+        Font::Serif => "Georgia,serif",
+        Font::Sans => "system-ui,sans-serif",
+        Font::Mono => "ui-monospace,monospace",
+    };
+    format!(
+        ":root{{color-scheme:light dark;--paper:{bg};--ink:{fg};--accent:{accent}}}body{{font:{size}px/{line} {font}}}main{{max-width:{width}px}}pre{{white-space:{wrap}}}",
+        size = p.text_size.clamp(12, 28),
+        line = p.line_height.clamp(120, 220) as f32 / 100.0,
+        width = p.width.clamp(520, 1600),
+        wrap = if p.wrap { "pre-wrap" } else { "pre" },
+    )
+}
+
+// Keep layout separate from the live typography and palette stylesheet.
+const LAYOUT: &str = r#"
+*{box-sizing:border-box}
+html{background:var(--paper);color:var(--ink);--rule:color-mix(in srgb,var(--ink) 16%,var(--paper));--tint:color-mix(in srgb,var(--accent) 12%,var(--paper))}
+body{margin:0}
+main{margin:auto;padding:28px clamp(16px,4vw,48px) 80px;overflow-wrap:anywhere}
+header{border-bottom:1px solid var(--rule);padding-bottom:18px;margin-bottom:30px;font:12px/1.6 system-ui,sans-serif}
+header h1{font-size:16px;margin:4px 0}
+header p{margin:0;opacity:.7}
+a{color:var(--accent)}
+:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
+h1,h2,h3,h4,h5,h6{line-height:1.2;scroll-margin-top:24px}
+article :is(h1,h2,h3,h4,h5,h6):target{box-shadow:-.25em 0 var(--accent);padding-left:.25em}
+h1{font-size:2.1em}
+h2{margin-top:1.7em}
+img{max-width:100%;height:auto}
+pre,code{font-family:ui-monospace,monospace;font-size:.85em}
+pre{overflow:auto;padding:18px;background:color-mix(in srgb,var(--ink) 5%,var(--paper));border:1px solid var(--rule);border-radius:4px}
+pre code{font-size:1em}
+blockquote{border-left:3px solid var(--accent);margin:24px 0;padding:0 20px}
+hr{border:0;border-top:1px solid var(--accent)}
+details{margin:12px 0}
+summary{cursor:pointer;color:var(--accent);font:500 .9em/1.6 system-ui,sans-serif}
+.contents{font-size:.9em}
+.contents ul{list-style:none;padding:0 1em}
+.contents a{text-decoration:none}
+.contents a:hover{text-decoration:underline}
+dl{margin:4px 0 4px .4em;border-left:1px solid var(--rule);padding-left:.85em}
+dt{font:600 .8em/1.6 ui-monospace,monospace;white-space:pre-wrap}
+dd{margin:0 0 .45em .8em;min-width:0}
+dd details{margin:0}
+.value{white-space:pre-wrap}
+@media(min-width:580px){
+  article>details>dl{display:grid;grid-template-columns:fit-content(36%) minmax(0,1fr);column-gap:1em}
+  article>details>dl>dt{padding-top:.16em}
+  article>details>dl>dd{margin-left:0}
+}
+.table-stats,.tree-limit{font:500 .8em/1.5 system-ui,sans-serif}
+.table-scroll{overflow:auto;max-height:75vh;scroll-padding-top:4em;border:1px solid var(--rule);border-radius:4px}
+table{border-spacing:0;width:max-content;min-width:100%;font:.85em/1.5 system-ui,sans-serif;font-variant-numeric:tabular-nums}
+th,td{border-bottom:1px solid var(--rule);max-width:clamp(18ch,50vw,52ch);text-align:left;vertical-align:top;padding:9px 13px;white-space:pre-wrap}
+thead th{position:sticky;top:0;background:var(--paper);z-index:1}
+tr:nth-child(even){background:color-mix(in srgb,var(--ink) 4%,var(--paper))}
+.row-num{user-select:none;position:sticky;left:0;background:var(--paper);text-align:right;border-right:1px solid var(--rule)}
+thead .row-num{z-index:2}
+.uneven .row-num,.line.error{box-shadow:inset 3px 0 var(--accent);font-weight:bold}
+.uneven .row-num::after{content:" !"}
+.text{padding:12px 8px}
+.text:has(.line){padding-left:7.5ch;background-image:linear-gradient(to right,transparent 6.5ch,var(--rule) 6.5ch calc(6.5ch + 1px),transparent 0)}
+.line{scroll-margin-top:2em}
+.line a{display:inline-block;margin-left:-6.5ch;margin-right:1ch;width:5.5ch;text-align:right;user-select:none;padding-right:.8ch}
+.line a::before{content:attr(data-line)}
+.row-num a,.line a{color:inherit;opacity:.6;text-decoration:none}
+.row-num a:hover,.line a:hover,:target a{opacity:1;color:var(--accent);text-decoration:underline}
+.line:target,.line.error,tr:target,tbody tr:hover{background:var(--tint)}
+@media print{
+  header,.contents{display:none}
+  main{max-width:none}
+  .table-scroll,pre{overflow:visible;max-height:none}
+  table{width:100%}
+}
+"#;
+
+fn document(path: &Path, kind: Kind, body: &str, config: &Config) -> String {
+    let p = &config.prefs;
     let images = format!(
         "{} {}",
         if p.local_images { "file:" } else { "" },
@@ -486,19 +732,9 @@ fn document(path: &Path, kind: Kind, body: &str, config: &Config) -> String {
         images.trim()
     };
     let title = escape(&path.file_name().unwrap_or_default().to_string_lossy());
-    let font = match p.font {
-        Font::Serif => "Georgia,serif",
-        Font::Sans => "system-ui,sans-serif",
-        Font::Mono => "ui-monospace,monospace",
-    };
     format!(
-        r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src {images}; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; object-src 'none'"><title>{title}</title><style>
-:root{{color-scheme:light dark;--paper:{bg};--ink:{fg};--accent:{accent}}}*{{box-sizing:border-box}}html{{background:var(--paper);color:var(--ink)}}body{{margin:0;font:{size}px/{line} {font}}}main{{max-width:{width}px;margin:auto;padding:28px clamp(16px,4vw,48px) 80px;overflow-wrap:anywhere}}header{{border-bottom:1px solid color-mix(in srgb,var(--ink) 22%,transparent);padding-bottom:18px;margin-bottom:30px;font:12px/1.6 system-ui,sans-serif}}header h1{{font-size:16px;margin:4px 0}}header p{{margin:0;opacity:.7}}a{{color:var(--accent)}}a:focus-visible,summary:focus-visible{{outline:2px solid var(--accent);outline-offset:4px}}h1,h2,h3,h4{{line-height:1.2;scroll-margin-top:24px}}h1{{font-size:2.1em}}h2{{margin-top:1.7em}}img{{max-width:100%;height:auto}}pre,code{{font-family:ui-monospace,monospace;font-size:.85em}}pre{{white-space:{wrap};overflow:auto;padding:18px;background:color-mix(in srgb,var(--ink) 5%,var(--paper));border:1px solid color-mix(in srgb,var(--ink) 14%,transparent);border-radius:4px}}pre code{{font-size:1em}}blockquote{{border-left:3px solid var(--accent);margin:24px 0;padding:0 20px}}.table-scroll{{overflow:auto;max-height:75vh}}table{{border-collapse:collapse;width:100%;font-family:system-ui,sans-serif;font-size:.85em}}th,td{{border-bottom:1px solid color-mix(in srgb,var(--ink) 18%,transparent);text-align:left;vertical-align:top;padding:10px 14px;white-space:pre-wrap}}th{{position:sticky;top:0;background:var(--paper)}}tr:nth-child(even){{background:color-mix(in srgb,var(--ink) 4%,var(--paper))}}details{{margin:12px 0}}summary{{cursor:pointer;color:var(--accent);font-family:system-ui,sans-serif}}dl{{margin-left:18px;border-left:1px solid color-mix(in srgb,var(--ink) 20%,transparent);padding-left:16px}}dt{{font:bold .8em/1.5 ui-monospace,monospace}}dd{{margin:4px 0 14px 12px}}.contents{{font-size:.85em}}.value{{white-space:pre-wrap}}hr{{border:0;border-top:1px solid var(--accent)}}@media print{{header,.contents{{display:none}}main{{max-width:none}}details{{display:block}}}}
-</style></head><body><main><header><span>{kind} · FILE VIEWER</span><h1>{title}</h1><p>Right-click to edit source · Customize in Settings → File viewers</p></header><article>{body}</article></main></body></html>"#,
-        size = p.text_size.clamp(12, 28),
-        line = p.line_height.clamp(120, 220) as f32 / 100.0,
-        width = p.width.clamp(520, 1600),
-        wrap = if p.wrap { "pre-wrap" } else { "pre" },
+        r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src {images}; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; object-src 'none'"><title>{title}</title><style id="nus-document-style">{style}</style><style>{LAYOUT}</style></head><body><main><header><span>{kind} · FILE VIEWER</span><h1>{title}</h1><p>Right-click to edit source · Customize in Settings → File viewers</p></header><article>{body}</article></main></body></html>"#,
+        style = document_style(config),
         kind = kind.label()
     )
 }
@@ -591,6 +827,115 @@ mod tests {
         assert!(!h.contains("<img src=x"));
         assert!(h.contains("<details open>"));
     }
+    #[test]
+    fn contents_links_remain_unique_and_wide_markdown_tables_scroll() {
+        let h = markdown(
+            "# Résumé\n## Résumé-1\n## Résumé\n## Résumé\n\n| Name | Note |\n|---|---|\n|Ada|**A**|",
+            &Preferences::default(),
+        );
+        for id in ["résumé", "résumé-1", "résumé-2", "résumé-3"] {
+            assert_eq!(h.matches(&format!("id=\"{id}\"")).count(), 1);
+            assert_eq!(h.matches(&format!("href='#{id}'")).count(), 1);
+        }
+        assert!(h.contains("aria-label='Markdown table'"));
+        assert!(h.contains("<strong>A</strong>"));
+        assert!(h.find("</table>").unwrap() < h.find("</div>").unwrap());
+        let h = markdown(
+            "# Foot\n\nCitation[^foot]\n\n[^foot]: Note",
+            &Preferences::default(),
+        );
+        assert_eq!(h.matches("id=\"foot\"").count(), 1);
+        assert!(h.contains("href='#foot-1'"));
+    }
+
+    #[test]
+    fn file_url_json_preserves_order_duplicates_precision_and_original_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("raw #1.JSON");
+        let source =
+            r#" { "z":18446744073709551619, "a":1.2300000e+1000, "z":["a\",b",false,null,{}] } "#;
+        std::fs::write(&path, format!("\u{feff}{source}")).unwrap();
+        let url = url::Url::from_file_path(path).unwrap();
+        let h = String::from_utf8(load(url.as_str(), &Config::default()).unwrap()).unwrap();
+        assert!(!h.contains("Invalid JSON"));
+        let (tree, raw) = h.split_once("<summary>Source</summary>").unwrap();
+        assert_eq!(tree.matches("<dt>&quot;z&quot;</dt>").count(), 2);
+        assert!(tree.find("18446744073709551619").unwrap() < tree.find("1.2300000e+1000").unwrap());
+        assert!(tree.contains("Array · 4 items"));
+        assert!(tree.contains("Object · 3 keys"));
+        assert!(raw.contains(&format!("<code>{}</code>", escape(source))));
+    }
+
+    #[test]
+    fn json_limits_the_tree_but_validates_and_keeps_the_entire_source() {
+        let source = format!("[{}42]", "0,".repeat(20_000));
+        let html = json_document(&source);
+        assert_eq!(html.matches("<code class='value'>").count(), 19_999);
+        assert_eq!(html.matches("Tree limit reached").count(), 1);
+        assert!(html.contains(&source));
+        let deep = format!("{}1{}", "[".repeat(1_000), "]".repeat(1_000));
+        let html = json_document(&deep);
+        assert!(html.contains("Tree limit reached"));
+        assert!(html.contains(&deep));
+        assert!(json_document(&format!("{source},")).contains("Invalid JSON"));
+    }
+
+    #[test]
+    fn malformed_json_marks_the_reported_line_and_keeps_literal_text() {
+        let h = json_document("{\n  \"x\": true,\n  <bad>\n}");
+        assert!(h.contains("Invalid JSON"));
+        assert!(h.contains("class='line error' id='L3'"));
+        assert!(h.contains("&lt;bad&gt;"));
+    }
+
+    #[test]
+    fn line_links_keep_leading_blanks_and_do_not_add_digits_to_text() {
+        let html = text_document("\r\nsecond\r\n<txt>\r", None);
+        assert!(html.contains("data-line='1'></a>\n</span>"));
+        assert!(html.contains("data-line='2'></a>second\n</span>"));
+        assert!(html.contains("href='#L3'"));
+        assert!(html.contains("&lt;txt&gt;\n</span>"));
+        assert!(!html.contains("L4"));
+        let many = "\n".repeat(20_001);
+        let plain = text_document(&many, None);
+        assert!(plain.contains(&many));
+        assert!(!plain.contains("<span"));
+    }
+
+    #[test]
+    fn tsv_row_links_count_records_and_flag_missing_fields() {
+        let h = csv_table("id\tnote\n1\t\"two\nlines\"\n2\n3\t\n", true, true).unwrap();
+        assert!(h.contains("3 rows · 2 columns · 1 row with a different field count"));
+        assert!(h.contains("<td>two\nlines</td>"));
+        assert!(h.contains("id='R2' title='Expected 2 fields, found 1' class='uneven'"));
+        assert!(h.contains("href='#R3'"));
+        assert!(!h.contains("id='R4'"));
+        let h = csv_table("x,y\n", false, false).unwrap();
+        assert!(h.contains("1 row · 2 columns"));
+        assert!(h.contains("id='R1'"));
+        assert!(!h.contains("<thead>"));
+        let h = csv_table("x,y\n", false, true).unwrap();
+        assert!(h.contains("0 rows · 2 columns"));
+        assert!(!h.contains("</tbody>"));
+        assert!(csv_table("", false, true).unwrap().contains("empty"));
+    }
+
+    #[test]
+    fn initial_and_live_styles_use_the_same_reading_preferences() {
+        let mut config = Config::default();
+        config.prefs.set(Setting::Width(1100));
+        config.prefs.set(Setting::Wrap(false));
+        config.prefs.set(Setting::Size(24));
+        let style = document_style(&config);
+        assert!(style.contains("max-width:1100px"));
+        assert!(style.contains("white-space:pre}"));
+        assert!(style.contains("font:24px/1.7"));
+        let html = render(Path::new("notes.md"), "Example", &config);
+        assert!(html.contains(&format!(
+            r#"<style id="nus-document-style">{style}</style>"#
+        )));
+    }
+
     #[test]
     fn toggles_and_theme_roundtrip() {
         let mut c = Config::default();

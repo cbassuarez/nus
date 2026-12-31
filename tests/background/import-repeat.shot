@@ -1,0 +1,15 @@
+# Wait for durable collection membership before applying the same export again.
+mecard import
+importsource
+importfixture
+wait 180
+shot bookmarks-review
+importapplycheck
+awaitimport
+assertimportfiled https://docs.rs/ https://nus.dev/
+importfixture
+importapplycheck
+awaitimport
+assertimportfiled https://docs.rs/ https://nus.dev/
+wait 180
+shot bookmarks-repeated

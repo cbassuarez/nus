@@ -67,6 +67,9 @@ pub struct Library {
     /// their work only when it moves (keep_side.rs).
     gen: u64,
     scan: Option<(u64, std::sync::mpsc::Receiver<ScanResult>)>,
+    /// A saved sidebar can contain thousands of links that have not yet
+    /// reached the individual library records. Outlives the import dialog.
+    pub(crate) filing: Option<crate::work::Task<std::io::Result<Vec<Entry>>>>,
     pub status: String,
     undo: Option<(String, u64)>,
     pub(crate) access_ids: BTreeMap<String, u64>,
@@ -92,13 +95,19 @@ impl Default for Library {
         Self { entries: BTreeMap::new(), loaded: false, defaults_ready: false,
             defaults_retry: None, defaults_error: None, pending: vec![], dirty: BTreeMap::new(),
             store: Store::new(PathBuf::from("profile/library")), last_scan: crate::clock::now(), serial: 0, gen: 0, scan: None,
-            status: String::new(), undo: None, access_ids: BTreeMap::new(), access_map: BTreeMap::new() }
+            filing: None, status: String::new(), undo: None, access_ids: BTreeMap::new(), access_map: BTreeMap::new() }
     }
 }
 impl Library {
-    /// Only scans run off-thread. The worker owns no App, browser or renderer,
-    /// and never writes. Small, serialized record mutations retain explicit
-    /// success/failure acknowledgement through Store.
+    /// A scan already in flight can contain the state before a pull. Drop
+    /// its receiver and defer sidebar derivation until the fresh scan lands.
+    pub(crate) fn reload_after_pull(&mut self) {
+        self.scan = None;
+        self.loaded = false;
+        self.reload();
+    }
+
+    /// The scan worker owns no App, browser or renderer, and never writes.
     pub fn reload(&mut self) {
         if crate::private::enabled() || self.scan.is_some() { return; }
         if !self.defaults_ready && self.defaults_retry.is_none_or(|at| crate::clock::since(at).as_secs() >= 2) {
@@ -1106,6 +1115,28 @@ fn capture_article(v:&serde_json::Value)->Result<(Article,String),String> {
 #[cfg(test)]
 mod interaction_tests {
     use super::*;
+
+    #[test]
+    fn a_pull_supersedes_an_inflight_library_scan_before_sidebar_derivation() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut library = Library::default();
+        library.store = Store::new(dir.path().canonicalize().unwrap());
+        library.defaults_ready = true;
+        library.loaded = true;
+        let (tx, rx) = std::sync::mpsc::channel();
+        library.scan = Some((library.serial, rx));
+        tx.send(Ok((BTreeMap::new(), vec![]))).unwrap();
+        let (incoming, _) = library.store.keep("https://example.test/incoming", "Incoming", None, 1).unwrap();
+        library.reload_after_pull();
+        assert!(!library.is_loaded());
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        while !library.scan_ready() {
+            assert!(Instant::now() < deadline, "post-pull scan never completed");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(library.is_loaded());
+        assert_eq!(library.entries.get(&incoming.id), Some(&incoming));
+    }
 
     #[test]
     fn reading_options_only_offer_supported_source_actions() {

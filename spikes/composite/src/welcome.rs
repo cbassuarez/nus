@@ -1,8 +1,8 @@
 //! The welcome page: a full tab, not a PTY — the whole of nus laid out
 //! as a ruled document you can act from. Every row has a chord you can
 //! read and, where it makes sense, a TRY button that does the thing:
-//! opens the palette, runs a demo in a shell, lights hints, opens the
-//! studio. The first section is a checklist that reads the real state
+//! opens the palette, runs a demo in a shell, lights hints, opens
+//! Look. The first section is a checklist that reads the real state
 //! (shell integration per profile, default browser, login item, the
 //! look). It opens on first launch, from F1, the palette, and settings.
 
@@ -21,7 +21,8 @@ pub enum Act {
     NewTab,
     Prompt,
     Split,
-    Studio,
+    Preferences,
+    Look(usize),
     Settings(usize),
     Reader,
     Hints,
@@ -48,6 +49,20 @@ pub enum Act {
     Bundle(String),
     /// Slide the hover sidebar in, from the shape on its edge.
     Sidebar,
+}
+
+/// One visible action shared by pointer hit testing and accessibility.
+#[derive(Clone)]
+pub(crate) struct Control {
+    pub bounds: Rect,
+    pub act: Act,
+    pub label: String,
+}
+
+impl Control {
+    fn new(bounds: Rect, act: Act, label: impl Into<String>) -> Self {
+        Self { bounds, act, label: label.into() }
+    }
 }
 
 /// One row: chord (may be empty), title, what it does, an optional action.
@@ -114,7 +129,7 @@ impl App {
 
     /// The sections, with live state folded in.
     fn welcome_sections(&self) -> Vec<(&'static str, &'static str, Vec<Row>)> {
-        use crate::settings::{LOOK_PRESETS, SEC_LOOK, SEC_SOUND, SEC_STARTUP, SEC_TERMINAL, SEC_BROWSER, RULES};
+        use crate::settings::{LOOK_PRESETS, LOOK_FONTS, LOOK_CURSOR, SEC_SOUND, SEC_STARTUP, SEC_TERMINAL, SEC_BROWSER};
         let ink = self.theme.mode == nus_render::Mode::Ink;
         let default_browser = crate::little::registered();
         let login = crate::little::login_item_registered();
@@ -127,9 +142,9 @@ impl App {
             me_row,
             match lead {
                 crate::settings::Lead::Terminal => row("", "Terminal first", "An empty prompt starts a shell. New tabs use the destination chosen in Start/New Tab.", Some(("BROWSER FIRST", Act::Lead(crate::settings::Lead::Browser)))),
-                crate::settings::Lead::Browser => row("", "Browser first", "An empty prompt opens the atlas. New tabs use the destination chosen in Start/New Tab.", Some(("TERMINAL FIRST", Act::Lead(crate::settings::Lead::Terminal)))),
+                crate::settings::Lead::Browser => row("", "Browser first", "Press Enter at an empty prompt to search recent items. New tabs use the destination chosen in Start/New Tab.", Some(("TERMINAL FIRST", Act::Lead(crate::settings::Lead::Terminal)))),
             },
-            row("", "The look", format!("{} · {} · {} carapace · the chip in the footer hot-swaps on hover", self.preset_name.to_lowercase(), if ink { "ink" } else { "paper" }, self.surface.shell.name()), Some(("OPEN THE STUDIO", Act::Studio))),
+            row("", "Look", format!("{} · {} · {} frame", self.preset_name.to_lowercase(), if ink { "ink" } else { "paper" }, self.surface.shell.name()), Some(("OPEN LOOK", Act::Look(LOOK_PRESETS)))),
             row("", "Default browser", if default_browser { "nus is your default browser · links from other apps open in the little window".to_string() } else { "not yet · links from other apps would open here in a little window".to_string() }, if default_browser { None } else { Some(("MAKE DEFAULT", Act::DefaultBrowser)) }),
             row("", "Start on login", if login { "on · nus starts with the system".to_string() } else { "off".to_string() }, Some((if login { "TURN OFF" } else { "TURN ON" }, Act::LoginItem))),
         ];
@@ -157,6 +172,7 @@ impl App {
         ];
         let pages = vec![
             row(k("T"), "New tab", "opens the start page selected in Start/New Tab; hold or right-click NEW TAB to choose a shell or page", Some(("TRY", Act::NewTab))),
+            row("", "Swipe back", "Go back through a page’s history. At the first page of a tab opened by a link, swipe back to close it and return to the original tab.", None),
             row(k("K"), "The palette", "tabs, ports, history, commands to run again, settings, ask an assistant", Some(("TRY", Act::Palette(PaletteMode::Go)))),
             row(if cfg!(target_os = "macos") { "⌘D" } else { "CTRL+D" }, "Keep a page", "the ribbon at the end of the address fills, and a slip says where it went: on the reading list, in a folder, with a copy for when the page won't load", None),
                         row(k("L"), "Address", "history ranked by visits and recency; a search when it isn't a URL", Some(("TRY", Act::Palette(PaletteMode::Url)))),
@@ -194,13 +210,13 @@ impl App {
             row("", "Rules", "profile/rules.luau colors new tabs and windows, boosts pages, picks sounds", Some(("OPEN RULES", Act::Rules))),
         ];
         let look = vec![
-            row("", "The studio", "a live proof of the window, presets as cards, tokens as tiles, a real picker", Some(("OPEN", Act::Settings(SEC_LOOK)))),
+            row("", "Themes", "Choose a fixed theme or follow the system. Hold the preview button to see your workspace.", Some(("OPEN", Act::Look(LOOK_PRESETS)))),
+            row("", "Fonts", "Choose a pairing or change fonts and sizes individually.", Some(("OPEN", Act::Look(LOOK_FONTS)))),
             row("", "Sound", "seventeen cues on fourteen events, synthesised in the app", Some(("OPEN", Act::Settings(SEC_SOUND)))),
-            row("", "Start/New Tab", "how the window comes up, the splash, what follows, the atlas", Some(("OPEN", Act::Settings(SEC_STARTUP)))),
-            row("", "Cursor", "shape, blink, color, glide or comet, the pointer over the chrome", Some(("OPEN", Act::Settings(SEC_LOOK)))),
+            row("", "Start/New Tab", "Choose what opens at launch and in a new tab.", Some(("OPEN", Act::Settings(SEC_STARTUP)))),
+            row("", "Cursor", "Adjust the text cursor and pointer.", Some(("OPEN", Act::Look(LOOK_CURSOR)))),
             row("F11", "Fullscreen", "the sidebar follows the rule you set for it", None),
         ];
-        let _ = (LOOK_PRESETS, RULES);
         // Optional tools: what the machine could have, fetched on request.
         use crate::bundles::State;
         let tools: Vec<Row> = crate::bundles::list()
@@ -226,7 +242,7 @@ impl App {
             ("THE SHELL", "Prompt marks make the shell legible: blocks, jumps, hints, predictions.", shell),
             ("PAGES", "A browser under the same carapace, with the same rules.", pages),
             ("WINDOWS AND TABS", "A window owns its tabs. Everyone knows what a window is.", windows),
-            ("THE LOOK", "Broadsheet's tokens are fixed; everything around them is yours.", look),
+            ("LOOK", "Customize the window, text and controls.", look),
         ]
     }
 
@@ -252,19 +268,29 @@ impl App {
         let narrow = width < self.px(540.0);
         let title = Style { font: self.f.wordmark, px: self.px(if narrow { 38.0 } else { 52.0 }), color: ink, tracking: 0.0 };
         self.fonts.draw(scene, title, x, y + title.px, "nus");
-        let close_text="GET STARTED";
+        // The renderer temporarily takes ownership of the tab list while painting panes.
+        let close_text = if self.previous_install.is_some() {
+            "GET STARTED"
+        } else if self.registered_tabs == 1 {
+            "OPEN HOME"
+        } else {
+            "CLOSE GUIDE"
+        };
         let close_w=(self.fonts.measure(label,close_text)+self.px(20.0)).min(width*0.6);
         let close = Rect::new(x + width - close_w, y+self.px(20.0), close_w, self.px(28.0));
+        let fill = if close.contains(self.mouse.0, self.mouse.1) { ink } else { signal };
+        scene.rect(close, fill);
         scene.outline(close, self.px(1.0), ink);
-        self.fonts.draw(scene, label, close.x+self.px(10.0), close.y+self.px(19.0), close_text);
-        self.welcome_hits.push((close, Act::Close));
+        let text = self.fit(strong, close_text, close.w - self.px(16.0));
+        self.fonts.draw(scene, Style { color: self.on_fill(fill), ..strong }, close.x+(close.w - self.fonts.measure(strong, &text)) * 0.5, close.y+self.px(19.0), &text);
+        self.welcome_hits.push(Control::new(close, Act::Close, close_text));
         y += title.px + self.px(20.0);
         let headline = Style { font: self.f.serif, px: self.px(if narrow {24.0} else {32.0}), color: ink, tracking: 0.0 };
         for line in crate::reader::wrap(&self.fonts,headline,if self.previous_install.is_some() { "Welcome back." } else { "Make yourself at home." },if narrow {width} else {width*0.69}) {
             self.fonts.draw(scene,headline,x,y+headline.px,&line);y+=headline.px+self.px(3.0);
         }
         y += self.px(18.0);
-        for text in crate::reader::wrap(&self.fonts, ui, if self.previous_install.is_some() { "This is a new installation. Start with defaults, or import your previous settings below." } else { "Your profile, your look, your workspace. Choose where to begin." }, if narrow {width} else {width * 0.66}) {
+        for text in crate::reader::wrap(&self.fonts, ui, if self.previous_install.is_some() { "This is a new installation. Start with defaults, or import your previous settings below." } else { "Open Home to browse, search or run a command. Press F1 to come back to this guide." }, if narrow {width} else {width * 0.66}) {
             self.fonts.draw(scene, dim, x, y, &text); y += self.px(21.0);
         }
         // Place the existing vector pieces in page whitespace, not one box.
@@ -287,19 +313,24 @@ impl App {
         let cards = if returning { vec![
             ("IMPORT SETTINGS", "Use settings from your previous installation.", Act::ImportSettings),
             ("USE DEFAULTS", "Continue with this installation’s defaults.", Act::Close),
-            ("START/NEW TAB", "Review new tabs and windows.", Act::Settings(2)),
+            ("STARTUP", "Review new tabs and windows.", Act::Settings(crate::settings::SEC_STARTUP)),
         ] } else { vec![
             ("YOUR PROFILE", "Name, picture and device.", Act::Me),
-            ("PROMPT PALETTE", "Open a page or run a command.", Act::Prompt),
-            ("THEMES", "Try the themes already in nus.", Act::Studio),
-            ("START/NEW TAB", "Choose new tabs and windows.", Act::Settings(2)),
-            ("SETTINGS", "Make your workspace work for you.", Act::Settings(3)),
+            ("HOME", "Open a page or run a command.", Act::Prompt),
+            ("LOOK", "Choose a theme and adjust your fonts.", Act::Look(crate::settings::LOOK_PRESETS)),
+            ("STARTUP", "Choose what opens in new tabs and windows.", Act::Settings(crate::settings::SEC_STARTUP)),
+            ("SETTINGS", "Adjust your workspace preferences.", Act::Preferences),
             ("SHORTCUTS", "Learn the everyday keys.", Act::Settings(11)),
         ] };
         let columns = if width >= self.px(560.0) {3} else if width >= self.px(350.0) {2} else {1};
         let gap = self.px(16.0);
         let cw=(width-gap*(columns-1) as f32)/columns as f32;
-        let ch=self.px(152.0);
+        let note_width = cw - self.px(28.0);
+        let cards: Vec<_> = cards.into_iter().map(|(name, note, act)| {
+            (name, crate::reader::wrap(&self.fonts, ui, note, note_width), act)
+        }).collect();
+        let lines = cards.iter().map(|(_, lines, _)| lines.len()).max().unwrap_or(2).max(2);
+        let ch=self.px(152.0 + (lines - 2) as f32 * 19.0);
         let card_count = cards.len();
         for (i,(name,note,act)) in cards.into_iter().enumerate() {
             let card=Rect::new(x+(i%columns) as f32*(cw+gap),y+(i/columns) as f32*(ch+gap),cw,ch);
@@ -339,17 +370,17 @@ impl App {
                     self.fonts.draw_icon(scene,icon,self.px(32.0),picture.x+(picture.w-self.px(32.0))/2.0,picture.y+self.px(10.0),ink);
                 }
             }
-            let name=self.fit(strong,name,b.w-self.px(28.0));
-            self.fonts.draw(scene,strong,b.x+self.px(14.0),b.y+self.px(91.0),&name);
-            for (j,line) in crate::reader::wrap(&self.fonts,ui,note,b.w-self.px(28.0)).into_iter().take(2).enumerate() {self.fonts.draw(scene,dim,b.x+self.px(14.0),b.y+self.px(115.0)+j as f32*self.px(19.0),&line);}
-            self.welcome_hits.push((card,act));
+            let title=self.fit(strong,name,note_width);
+            self.fonts.draw(scene,strong,b.x+self.px(14.0),b.y+self.px(91.0),&title);
+            for (j,line) in note.into_iter().enumerate() {self.fonts.draw(scene,dim,b.x+self.px(14.0),b.y+self.px(115.0)+j as f32*self.px(19.0),&line);}
+            self.welcome_hits.push(Control::new(card, act, name));
         }
         y += card_count.div_ceil(columns) as f32*(ch+gap)+self.px(22.0);
         self.fonts.draw(scene,strong,x,y,"YOUR PINNED TABS");
         let edit_w=self.px(160.0).min(width);
         let edit=Rect::new(if narrow{x}else{x+width-edit_w},if narrow{y+self.px(8.0)}else{y-self.px(21.0)},edit_w,self.px(30.0));
         self.fonts.draw(scene,Style{color:signal,..label},edit.x+self.px(8.0),edit.y+self.px(20.0),"EDIT IN SIDEBAR →");
-        self.welcome_hits.push((edit,Act::EditPins));
+        self.welcome_hits.push(Control::new(edit, Act::EditPins, "Edit pinned tabs in sidebar"));
         y+=self.px(if narrow{58.0}else{28.0});
         for line in crate::reader::wrap(&self.fonts,ui,"Keep your everyday pages in the sidebar. They open when you click; closing a page keeps its pin.",width) {self.fonts.draw(scene,dim,x,y,&line);y+=self.px(21.0);}
         y+=self.px(12.0);
@@ -368,7 +399,7 @@ impl App {
             let check=Rect::new(cell.right()-self.px(27.0),cell.y+self.px(18.0),self.px(15.0),self.px(15.0));
             scene.outline(check,self.px(1.0),if chosen{signal}else{ink});
             if chosen {self.fonts.draw_icon(scene,nus_render::text::icons::CHECK,self.px(14.0),check.x,check.y,signal);}
-            self.welcome_hits.push((cell,Act::Pins(crate::pins::Act::ToggleDefault(i))));
+            self.welcome_hits.push(Control::new(cell, Act::Pins(crate::pins::Act::ToggleDefault(i)), format!("{} {}", if chosen { "Unpin" } else { "Pin" }, pin.title)));
         }
         y+=pin_count.div_ceil(pin_cols) as f32*self.px(64.0)+self.px(24.0);
 
@@ -395,7 +426,7 @@ impl App {
                     let hot=b.contains(self.mouse.0,self.mouse.1);
                     scene.rect(b,if hot {ink} else {t.paper});scene.outline(b,self.px(1.0),ink);
                     self.fonts.draw(scene,Style{color:if hot {self.on_fill(ink)} else {ink},..strong},b.x+self.px(12.0),b.y+self.px(19.0),text);
-                    self.welcome_hits.push((b,act));y+=self.px(42.0);
+                    self.welcome_hits.push(Control::new(b, act, format!("{} · {}", row.title, text)));y+=self.px(42.0);
                 }
                 y+=self.px(18.0);scene.hline(x,y,width,self.px(1.0),t.tint);y+=self.px(28.0);
             }
@@ -414,7 +445,7 @@ impl App {
                 let (ex,ey)=(if right {r.right()} else {r.x},r.y+r.h*0.5);
                 pieces.push(piece(11.0,ex,ey,radius/(75.0*sc)));
                 let hit=Rect::new(if right {ex-radius} else {ex},ey-radius,radius,radius*2.0);
-                self.welcome_hits.push((hit,Act::Sidebar));
+                self.welcome_hits.push(Control::new(hit, Act::Sidebar, "Show sidebar"));
             }
         }
         let reduced=self.motion.reduced();
@@ -434,8 +465,8 @@ impl App {
         let commands=self.draw_art_cmds_scaled(scene,r,cmds,sc);
         self.welcome_art.as_mut().unwrap().1.recycle_commands(commands);
         if !reduced && !modal && (elapsed<3.0 || self.welcome_anim_until.is_some_and(|until|until>crate::clock::now())) {self.dirty=true;}
-        self.welcome_hits.iter_mut().for_each(|(hit,_)| *hit=hit.intersect(&r));
-        self.welcome_hits.retain(|(hit,_)|hit.w>0.0 && hit.h>0.0);
+        self.welcome_hits.iter_mut().for_each(|hit| hit.bounds=hit.bounds.intersect(&r));
+        self.welcome_hits.retain(|hit|hit.bounds.w>0.0 && hit.bounds.h>0.0);
         scene.layer(None);
         y+scroll-r.y
     }
@@ -450,13 +481,13 @@ impl App {
             })
         });
         if !visible { return false; }
-        let Some((_, act)) = self.welcome_hits.iter().find(|(r, _)| r.contains(x, y)).cloned() else {
+        let Some(hit) = self.welcome_hits.iter().find(|hit| hit.bounds.contains(x, y)) else {
             if !self.motion.reduced() && self.welcome_shapes.iter().any(|r|r.contains(x,y)) {
                 self.welcome_taps.push((x,y));self.welcome_anim_until=Some(crate::clock::now()+std::time::Duration::from_millis(700));self.dirty=true;return true;
             }
             return false;
         };
-        self.welcome_act(act);
+        self.welcome_act(hit.act.clone());
         true
     }
 
@@ -494,19 +525,9 @@ impl App {
                     self.layout();
                 }
             }
-            Act::Studio => {
-                self.open_settings();
-                if let Some(s) = self.settings_pane_mut() {
-                    s.section = crate::settings::SEC_LOOK;
-                }
-                self.look_tab = crate::settings::LOOK_PRESETS;
-            }
-            Act::Settings(k) => {
-                self.open_settings();
-                if let Some(s) = self.settings_pane_mut() {
-                    s.section = k;
-                }
-            }
+            Act::Preferences => self.open_settings(),
+            Act::Look(tab) => self.open_settings_at(crate::settings::SEC_LOOK, Some(tab)),
+            Act::Settings(k) => self.open_settings_at(k, None),
             Act::Reader => {
                 self.open_url("https://en.wikipedia.org/wiki/Monterey_Bay_Aquarium", true);
                 self.welcome_pending = Some((Act::Reader, crate::clock::now()));
@@ -536,7 +557,7 @@ impl App {
                 self.apply_setting(Hit::Lead(l), 0.0);
                 match l {
                     crate::settings::Lead::Terminal => self.notice(nus_render::text::icons::TERMINAL, "Empty Prompt Starts A Shell", ""),
-                    crate::settings::Lead::Browser => self.notice(nus_render::text::icons::GLOBE, "Empty Prompt Opens The Atlas", ""),
+                    crate::settings::Lead::Browser => self.notice(nus_render::text::icons::GLOBE, "Empty Prompt Opens Recent Items", ""),
                 }
             }
             Act::Rename => self.open_palette(PaletteMode::Rename),

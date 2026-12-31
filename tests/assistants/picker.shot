@@ -1,0 +1,42 @@
+newshell
+wait 950
+headerclick assistant
+wait 200
+text chexk
+key left
+key shift+left
+text c
+assertconnection draft check
+key cmd+z
+assertconnection draft chexk
+key cmd+shift+z
+assertconnection draft check
+assistant picker
+wait 150
+key down
+wait 100
+shot choose
+assertconnection ask Recorder
+key escape
+wait 100
+assertconnection draft check
+assertconnection ask Recorder
+assistant no-send
+assistant picker
+wait 100
+key down
+key enter
+wait 100
+assertconnection ask Other
+assertconnection draft check
+assertconnection work Builder
+assistant no-send
+assistant picker
+wait 120
+assistant pick-first
+wait 100
+assertconnection ask Recorder
+assertconnection draft check
+assistant send
+awaitassistant delivered
+assistant sent

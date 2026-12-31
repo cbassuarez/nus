@@ -1,0 +1,77 @@
+# A filtered list always targets a row that is still on screen.
+boardfixture
+boardpage
+wait 450
+key end
+wait 200
+boardselectionvisible
+key enter
+assertboard expanded=3023
+key 3
+key 0
+key 0
+key 4
+wait 300
+assertboard filter=3004 selected=3004 expanded=-
+boardselectionvisible
+key enter
+assertboard expanded=3004
+key 9
+key enter
+wait 200
+assertboard filter=30049 selected=- expanded=-
+key backspace
+key esc
+wait 300
+assertboard filter=- selected=3004
+boardselectionvisible
+boardbounds
+
+# Ports on the right cannot consume a shell's typing on the left.
+newshell
+wait 1300
+activatetab 1
+pane join 2
+wait 400
+focus left
+assertlayout tabs=2 split=yes left=term right=ports focus=left
+key 9
+key 2
+key 7
+key 5
+key 8
+wait 500
+assertshell 92758
+assertboard filter=- selected=3004
+boardpage
+wait 250
+assertlayout tabs=2 split=yes left=term right=ports focus=right
+key 3
+key 0
+key 1
+key 8
+wait 350
+assertboard filter=3018 selected=3018
+boardselectionvisible
+boardbounds
+shot ports-split
+key esc
+key enter
+wait 300
+assertboard expanded=3018
+boardbounds
+shot ports-detail
+
+# Editing the overlay must not type into the shell below it.
+focus left
+board
+wait 350
+key 2
+key 3
+assertboard filter=23
+key cmd+u
+assertboard filter=
+key esc
+key esc
+wait 300
+assertshell 92758

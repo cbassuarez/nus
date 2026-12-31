@@ -1,0 +1,23 @@
+# The signed installer test creates this fixture only on first launch
+# with tests/background/notes-reopen.shot. Never create it on reopen.
+home
+wait 500
+headerclick note
+text tag:FIELD_WORK
+wait 800
+assertpromptfirst Field recording
+key enter
+wait 600
+assertnote
+palette go note history
+wait 300
+assertpromptfirst note history
+enter
+wait 1400
+assertpromptfirst Current
+assertpromptfirst Check the levels
+key down
+enter
+wait 500
+assertpromptfirst Earlier
+shot notes-preview.png

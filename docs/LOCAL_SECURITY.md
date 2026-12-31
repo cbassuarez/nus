@@ -14,7 +14,8 @@ Unlocked keys and plaintext necessarily exist in process memory.
 
 The vault covers session snapshots, recent-history state, assistant memory,
 held-process authentication records, journal records, terminal replay streams,
-replay images, profile notes (`profile/notes/*.md`), the profile-sync encryption
+replay images, profile notes (`profile/notes/*.md`), their saved versions and
+history catalogs, the local Notes enrollment, the profile-sync encryption
 key, and the forge token. The primary
 process migrates recognized legacy files in these locations before starting
 state writers. Migration uses an encrypted temporary file and atomic replacement;

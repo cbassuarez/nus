@@ -58,12 +58,21 @@ fn lost_of(rel_lost: &str) -> Option<(String, String)> {
 }
 
 fn read(profile: &Path, rel: &str) -> Result<Vec<u8>, String> {
-    crate::protected_state::read(&profile.join(rel)).map_err(|e| format!("{rel}: {e}"))
+    let path = profile.join(rel);
+    let original = lost_of(rel).map(|(file, _)| profile.join(file));
+    let value = if crate::protected_state::is_private_path(original.as_deref().unwrap_or(&path)) {
+        crate::protected_state::read(&path)
+    } else {
+        std::fs::read(path)
+    };
+    value.map_err(|e| format!("{rel}: {e}"))
 }
 
 fn write(profile: &Path, rel: &str, bytes: &[u8]) -> Result<(), String> {
     let path = profile.join(rel);
-    if crate::protected_state::is_private_path(&path) {
+    if rel == "settings.json" {
+        nus_sync::restore_settings(profile, bytes)
+    } else if crate::protected_state::is_private_path(&path) {
         crate::protected_state::write(&path, bytes)
     } else {
         std::fs::write(&path, bytes)
@@ -199,11 +208,16 @@ impl App {
         if self.sync.rx.is_some() {
             return Err("a sync is running; try again in a moment".into());
         }
+        let guard = if matches!(name, "rotate" | "restore" | "devices") {
+            Some(crate::syncui::try_profile_write()?)
+        } else { None };
         let (tx, rx) = channel();
         std::thread::Builder::new()
             .name(format!("sync {name}"))
             .spawn(move || {
-                let _ = tx.send(work());
+                let result = work();
+                drop(guard);
+                let _ = tx.send(result);
             })
             .map_err(|e| e.to_string())?;
         self.sync.job = Some(Job { name, rx, started: std::time::Instant::now() });
@@ -218,6 +232,14 @@ impl App {
             // Pairing runs in the CLI; it needs the key (made now on a first
             // device) and what to call this one.
             "device" => Ok(json!({ "device": crate::me::device(), "keyed": crate::syncui::key().is_some() })),
+            "notes" => (|| {
+                if let Some(enabled) = args.get("enabled").and_then(Value::as_bool) {
+                    crate::syncui::set_notes_enabled(enabled)?;
+                    if enabled { self.sync_now(); }
+                }
+                self.refresh_note_conflicts();
+                Ok(json!({ "enabled": crate::syncui::notes_enabled(), "conflicts": self.notes_side.conflicts }))
+            })(),
             // The key as 24 words, to write down. Only the words: the CLI
             // has no use for the key itself.
             "paper" => match crate::syncui::key() {
@@ -228,7 +250,10 @@ impl App {
             // except sealed to the other device. The CLI shows the code and
             // the address, and polls `job`.
             "pair-offer" => {
-                let word = crate::syncui::make_key();
+                let word = match crate::syncui::make_key() {
+                    Ok(word) => word,
+                    Err(e) => return Some(Err(e)),
+                };
                 let device = crate::me::device();
                 let announce = args.get("discover").and_then(Value::as_bool).unwrap_or(false);
                 // Only on this machine's LAN address, not every interface.
@@ -256,7 +281,8 @@ impl App {
             }
             "pair-receive" => {
                 let Some(code) = s("code") else { return Some(Err("pair-receive needs a code".into())) };
-                if crate::syncui::key().is_some() && args.get("replace").and_then(Value::as_bool) != Some(true) {
+                let expected = crate::syncui::key();
+                if expected.is_some() && args.get("replace").and_then(Value::as_bool) != Some(true) {
                     return Some(Err("this device already has a sync key; receiving replaces it (the CLI asks first)".into()));
                 }
                 let direct = match s("to").filter(|t| !t.is_empty()) {
@@ -275,7 +301,7 @@ impl App {
                     if nus_sync::decode_key(&word).is_none() {
                         return Err("the other device sent something that is not a key".into());
                     }
-                    crate::syncui::write_key(&word);
+                    crate::syncui::finish_pairing(&word, expected)?;
                     Ok(json!({ "device": from }))
                 })
             }
@@ -325,6 +351,9 @@ impl App {
                 let session = self.behavior.sync_session;
                 self.library.flush(true);
                 self.start_job("rotate", move || {
+                    if crate::syncui::key() != Some(old) {
+                        return Err("The sync key changed before rotation. Try again.".into());
+                    }
                     let carriers = spec.build(&profile);
                     if carriers.is_empty() {
                         return Err("no carrier to re-seal".into());
@@ -333,15 +362,17 @@ impl App {
                     let roots: Vec<(PathBuf, &dyn nus_sync::Carrier)> = carriers.iter().map(|(r, c)| (r.clone(), c.as_ref())).collect();
                     let refs: Vec<&dyn nus_sync::Carrier> = carriers.iter().map(|(_, c)| c.as_ref()).collect();
                     let before = nus_sync::devices(&old, &refs).len();
-                    let (rep, rotated) = nus_sync::rotate(&profile, &me, &old, &new, session, &roots);
-                    if !rotated {
-                        return Err(format!("{} · nothing changed; the old key still stands", rep.errors.first().map(String::as_str).unwrap_or("the first round failed")));
-                    }
-                    // The new key is this device's from here, written now rather
-                    // than when the CLI collects the answer: a closed terminal
-                    // must not leave the device holding a key that reads nothing.
                     let word = nus_sync::encode_key(&new);
-                    crate::syncui::write_key(&word);
+                    let (rep, rotated) = crate::notes_history::rotate(
+                        &profile, &me, &old, &new, session, &roots,
+                        || crate::syncui::save_key(&word),
+                    );
+                    if !rotated {
+                        if crate::syncui::key() != Some(old) {
+                            return Err("Could not confirm the key change. Old copies were retained. Check the current key and re-enable Notes sync before pairing.".into());
+                        }
+                        return Err(format!("{} · the old key still stands", rep.errors.first().map(String::as_str).unwrap_or("the first round failed")));
+                    }
                     Ok(json!({ "key": word, "words": nus_sync::paper_key(&new), "removed": before.saturating_sub(1), "pushed": rep.pushed.len(), "unfinished": rep.errors }))
                 })
             }
@@ -349,8 +380,8 @@ impl App {
             "conflict" => {
                 let Some(lost) = s("lost") else { return Some(Err("conflict needs lost".into())) };
                 (|| {
-                    let (p, file) = lost_path(&profile, &lost)?;
-                    let mine = crate::protected_state::read(&p).map_err(|e| e.to_string())?;
+                    let (_, file) = lost_path(&profile, &lost)?;
+                    let mine = read(&profile, &lost)?;
                     let theirs = read(&profile, &file).unwrap_or_default();
                     Ok(json!({ "file": file, "mine": String::from_utf8_lossy(&mine), "theirs": String::from_utf8_lossy(&theirs) }))
                 })()
@@ -358,12 +389,13 @@ impl App {
             "resolve" => {
                 let (Some(lost), Some(keep)) = (s("lost"), s("keep")) else { return Some(Err("resolve needs lost and keep".into())) };
                 let done = (|| {
+                    let _guard = crate::syncui::try_profile_write().map_err(str::to_string)?;
                     let (p, file) = lost_path(&profile, &lost)?;
                     match keep.as_str() {
                         // Ours again: the kept copy back in place, newer than
                         // theirs, so the next sync carries it out.
                         "mine" => {
-                            let mine = crate::protected_state::read(&p).map_err(|e| e.to_string())?;
+                            let mine = read(&profile, &lost)?;
                             write(&profile, &file, &mine)?;
                         }
                         "theirs" => {}
@@ -412,13 +444,7 @@ impl App {
                     // What is there now is kept, as sync keeps what it replaces.
                     let dest = profile.join(&file);
                     if dest.is_file() {
-                        let mut lost = profile.join(format!("{file}.{me}.lost"));
-                        let mut n = 2;
-                        while lost.exists() {
-                            lost = profile.join(format!("{file}.{me}.{n}.lost"));
-                            n += 1;
-                        }
-                        std::fs::copy(&dest, &lost).map_err(|e| e.to_string())?;
+                        nus_sync::keep_conflict(&profile, &file, &me).map_err(|e| e.to_string())?;
                     } else if let Some(parent) = dest.parent() {
                         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
                     }

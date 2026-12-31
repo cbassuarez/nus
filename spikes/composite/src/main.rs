@@ -84,6 +84,8 @@ mod folders;
 mod sites;
 mod containers;
 mod ask;
+mod connections;
+mod managed;
 mod smear;
 mod syntax;
 mod panes;
@@ -183,6 +185,7 @@ mod notes;
 mod notes_anchor;
 mod notes_capture;
 mod notes_format;
+mod notes_history;
 mod note_layout;
 mod note_embed;
 mod notes_side;
@@ -248,6 +251,7 @@ pub enum UserEvent {
     HatchShow,
     HatchHide,
     HatchSelect(hatch_work::Target),
+    ManagedEdit(hatch_work::Target, hatch::ReviewAction),
     HatchMain,
     HatchQuit,
     MenuDrawer(Option<menu_drawer::Anchor>),
@@ -283,6 +287,9 @@ struct Host {
     dock: dock::Dock,
     /// Finish Work's one lease for the whole process (finish_work.rs).
     finish: finish_work::FinishWork,
+    urls_rx: std::sync::mpsc::Receiver<little::Inbound>,
+    launch_acknowledged: bool,
+    profile_guard: Option<nus_compat::profile::Guard>,
 }
 
 impl Host {
@@ -307,7 +314,7 @@ impl Host {
     }
 
     fn hatch_index(&self) -> Option<usize> {
-        self.apps.iter().position(|a|a.hatch.as_ref().is_some_and(|h|h.visible&&!h.hiding)).or_else(|| {
+        self.apps.iter().position(|a|a.hatch_request.is_some() || a.hatch_accepts_input()).or_else(|| {
             if self.apps.first().is_some_and(|a|a.behavior.hatch_spaces==settings::HatchSpaces::One) {
                 self.apps.iter().enumerate().filter(|(_,a)|a.hatch_state.summoned.is_some()).max_by_key(|(_,a)|a.hatch_state.summoned).map(|(i,_)|i)
             } else {self.focused.and_then(|id|self.apps.iter().position(|a|a.window.id()==id))}
@@ -373,7 +380,7 @@ impl Host {
             // Dismissed or answered pings must not linger in the badge.
             // Refresh names as well when the user changes privacy settings.
             if let Some((item, at)) = &a.hatch_state.completion {
-                if item.target.window == 0 {
+                if item.target.window == 0 || item.target.is_managed() {
                     a.hatch_state.completion = item.current_notice(&work).map(|live| (live.clone(), *at));
                 }
             }
@@ -641,6 +648,7 @@ impl ApplicationHandler<UserEvent> for Host {
         // Whatever Finish Work holds goes first: a quit is always the user's
         // (or the OS's) word, and nothing outlives it.
         self.release_finish_work();
+        managed::shutdown(self.apps.iter_mut().filter_map(|app| app.managed.as_mut()));
         // AppKit's native Quit can terminate inside the event pump, before
         // main reaches its normal shutdown path.
         self.dock.prepare_quit();
@@ -714,6 +722,16 @@ impl ApplicationHandler<UserEvent> for Host {
                 let i=self.drawer_index();
                 if let Some(a)=self.apps.get_mut(i){a.toggle_menu_drawer(anchor);}
             }
+            UserEvent::ManagedEdit(target, action) => App::commit_review_edit(&mut self.apps, target, action),
+            UserEvent::MenuSelect(target) | UserEvent::HatchSelect(target) if target.is_managed() => {
+                if let Some(i) = self.apps.iter().position(|a| a.managed_target() == Some(target)) {
+                    for (j, a) in self.apps.iter_mut().enumerate() {
+                        if i != j { a.hide_hatch_inner(false); }
+                    }
+                    self.apps[i].show_managed_review();
+                    self.focused = Some(self.apps[i].window.id());
+                }
+            }
             UserEvent::MenuSelect(target) => {
                 if let Some(a)=self.apps.iter_mut().find(|a|u64::from(a.window.id())==target.window) {
                     if let Some(i)=a.tabs.iter().position(|t|t.id==target.tab&&(!target.right||t.right.is_some())) {
@@ -784,7 +802,7 @@ impl ApplicationHandler<UserEvent> for Host {
                 if let Some(a)=i.and_then(|i|self.apps.get_mut(i)) {if show {a.show_hatch();}else{a.toggle_hatch();}}
             }
             UserEvent::HatchHide => {
-                for a in self.apps.iter_mut().filter(|a|a.hatch.as_ref().is_some_and(|h|h.visible)) {a.hide_hatch();}
+                for a in &mut self.apps { a.hide_hatch(); }
             }
             UserEvent::Access(e) => {
                 let Some(i) = self.app_index(e.window_id) else { return };
@@ -1013,6 +1031,19 @@ impl ApplicationHandler<UserEvent> for Host {
         }
 
         }
+
+        // AppKit reports native moves, resizes and closes synchronously, even
+        // when a tick retires PiP or a script resizes a window. winit installs
+        // its callback only during the pump. Keep native work in that scope.
+        #[cfg(target_os = "macos")]
+        if !event_loop.exiting() && !self.apps.iter().any(|a| a.live_resizing) {
+            self.ui_turn();
+        }
+        // Let winit close the windows while it can still deliver Destroyed.
+        if self.shot_done() {
+            background_check::verify();
+            event_loop.exit();
+        }
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
@@ -1060,6 +1091,8 @@ impl ApplicationHandler<UserEvent> for Host {
                 WindowEvent::Focused(f) => { nus_pty::input_log::note(format!("hatch focus {f}")); a.hatch_focus(f) }
                 WindowEvent::Resized(s) => a.hatch_resized(s.width, s.height),
                 WindowEvent::ScaleFactorChanged { .. } => {let s=a.hatch.as_ref().unwrap().window.inner_size();a.hatch_resized(s.width,s.height);},
+                WindowEvent::RedrawRequested => a.hatch_frame(),
+                _ if !a.hatch_accepts_input() => {}
                 WindowEvent::Ime(winit::event::Ime::Commit(text)) => a.hatch_ime(&text),
                 WindowEvent::Ime(winit::event::Ime::Preedit(text, _)) => {
                     a.prompt_composing = !text.is_empty();
@@ -1085,7 +1118,6 @@ impl ApplicationHandler<UserEvent> for Host {
                     let pos = a.hatch.as_ref().map(|h| h.pos).unwrap_or((0.0, 0.0));
                     a.hatch_wheel(delta, pos);
                 }
-                WindowEvent::RedrawRequested => a.hatch_frame(),
                 _ => {}
             }
             return;
@@ -1187,18 +1219,24 @@ impl ApplicationHandler<UserEvent> for Host {
             WindowEvent::ModifiersChanged(m) => { nus_pty::input_log::note(format!("mods {:?}", m.state())); a.modifiers(m.state()) },
             WindowEvent::Ime(winit::event::Ime::Preedit(text, _)) => {
                 a.last_key = clock::now();
+                if a.me_card.open { a.me_ime(&text, false); return; }
+                if a.ask_ime_event(&text, false) { return; }
                 a.prompt_composing = !text.is_empty();
                 if let Some(t) = a.focused_term() { t.prompt_edit_pending = None; t.code_menu = None; }
                 a.dirty = true;
             }
             WindowEvent::Ime(winit::event::Ime::Commit(text)) => {
                 a.last_key = clock::now();
+                if a.me_card.open { a.me_ime(&text, true); return; }
                 if !text.is_empty() { a.carapace.typed = a.carapace.typed.wrapping_add(1); }
+                if a.ask_ime_event(&text, true) { return; }
                 if let Some(t) = a.focused_term() { t.prompt_history.paste(&text); }
                 a.prompt_composing = false;
                 a.dirty = true;
             }
             WindowEvent::Ime(winit::event::Ime::Disabled) => {
+                if a.me_card.open { a.me_ime("", false); }
+                else { a.ask_ime_event("", false); }
                 a.prompt_composing = false;
                 a.dirty = true;
             }
@@ -1457,10 +1495,14 @@ fn run() -> i32 {
     let proxy = event_loop.create_proxy();
     browser_runtime::set_proxy(proxy.clone());
     if !background_check::enabled() { default_browser::init(); }
-    let mut host = Host { proxy, apps: Vec::new(), access: Vec::new(), made: 0, focused: None, inbound: inbound_tx, tray: None, application_menu: None, work_at: None, hatch_owner: None, dock, finish: finish_work::FinishWork::new(finish_work_native::native()) };
-    let mut urls_rx = Some(urls_rx);
+    let mut host = Host {
+        urls_rx, profile_guard, launch_acknowledged: false, proxy,
+        apps: Vec::new(), access: Vec::new(), made: 0, focused: None,
+        inbound: inbound_tx, tray: None, application_menu: None,
+        work_at: None, hatch_owner: None, dock,
+        finish: finish_work::FinishWork::new(finish_work_native::native()),
+    };
     let _ = port;
-    let mut launch_acknowledged = false;
     let code = loop {
         browser_runtime::pump();
         background_check::verify();
@@ -1487,126 +1529,13 @@ fn run() -> i32 {
             host.release_finish_work();
             break code;
         }
-        // A NUS_SHOT script that has run out: leave, the pictures are on disk.
-        if host.apps.iter().any(|a| a.shot.as_ref().is_some_and(|s| s.done)) {
-            if background_check::enabled() {
-                background_check::verify();
-                eprintln!("NUS_SHOT_BACKGROUND_V1 passed");
-            }
-            break 0;
-        }
-        let _turn = perf::scope("ui_turn_work");
-        host.share_registry();
-        host.share_orrery();
-        // One step of the map's warm-up per turn, in the window you're in, while it's idle.
-        let warm = host.focused.and_then(|id| host.apps.iter().position(|a| a.window.id() == id)).unwrap_or(0);
-        if let Some(a) = host.apps.get_mut(warm) {
-            a.orrery_warm();
-        }
-        // URLs from other launches go to the window the user was last in.
-        if let Some(rx) = urls_rx.as_ref() {
-            let focused = host.focused;
-            let idx = host.apps.iter().position(|a| Some(a.window.id()) == focused).or(if host.apps.is_empty() { None } else { Some(0) });
-            let mut rest = Vec::new();
-            for inbound in rx.try_iter() {
-                match inbound {
-                    // An assistant's hook: to whichever window has its pane.
-                    little::Inbound::Request(req) if req.cmd == "agent" => {
-                        let reply = if !req.origin.allows(&req.cmd) {
-                            serde_json::json!({ "ok": false, "error": "agent is not available from the phone" })
-                        } else if private::enabled() {
-                            serde_json::json!({ "ok": false, "error": "unavailable in incognito" })
-                        } else {
-                            match agent::route(&mut host.apps, &req.args) {
-                                Ok(v) => serde_json::json!({ "ok": true, "result": v }),
-                                Err(e) => serde_json::json!({ "ok": false, "error": e }),
-                            }
-                        };
-                        let _ = req.reply.send(reply);
-                    }
-                    // `nus notify`: to the shell it ran in, or the window in front.
-                    little::Inbound::Request(req) if req.cmd == "notify" => {
-                        let reply = if !req.origin.allows(&req.cmd) {
-                            serde_json::json!({ "ok": false, "error": "notify is not available from the phone" })
-                        } else if private::enabled() {
-                            serde_json::json!({ "ok": false, "error": "unavailable in incognito" })
-                        } else {
-                            match notices::route(&mut host.apps, idx, &req.args) {
-                                Ok(v) => serde_json::json!({ "ok": true, "result": v }),
-                                Err(e) => serde_json::json!({ "ok": false, "error": e }),
-                            }
-                        };
-                        let _ = req.reply.send(reply);
-                    }
-                    other => rest.push(other),
-                }
-            }
-            if let Some(a) = idx.and_then(|i| host.apps.get_mut(i)) {
-                for inbound in rest {
-                    match inbound {
-                        little::Inbound::Url(url) => {
-                            a.open_little(&url);
-                        }
-                        little::Inbound::Request(req) => a.remote_request(req),
-                    }
-                    a.dirty = true;
-                }
-            }
-        }
-        // Moving between browsing windows (or their children) stays in nus.
-        if host.apps.len() > 1 && host.apps.iter().any(|a| a.pip_away_pending.is_some()) && host.any_window_focused() {
-            for a in &mut host.apps {
-                if !a.window.is_minimized().unwrap_or(false) { a.pip_away_pending = None; }
-            }
-        }
-        for a in host.apps.iter_mut() {
-            if a.registered_tabs != a.tabs.len() {
-                a.register_window();
-            }
-            a.tick();
-            if !launch_acknowledged {
-                if let Some(guard) = &profile_guard {
-                    match guard.healthy() {
-                        Ok(()) => launch_acknowledged = true,
-                        Err(e) => tracing::warn!("Could not record launch health: {e}"),
-                    }
-                }
-            }
-            a.shot_tick();
-            if !a.arriving() {
-            a.tend_updates();
-            a.poll_deferred();
-            a.poll_page_menus();
-            a.tend_passwords();
-            a.tend_tree();
-            a.tend_touch();
-            a.poll_loop();
-            a.process_requests();
-            a.apply_term_resizes(false);
-            a.begin_frames();
-            a.pip_frame();
-            a.little_frame();
-            a.hatch_frame();
-            if a.dirty {
-                a.hatch_redraw();
-            }
-            // pump() consumes the change it reports, so latch it into dirty
-            // rather than letting redraw() pump a second time and see nothing.
-            if a.pump() {
-                a.dirty = true;
-            }
-            }
-            if a.dirty && !a.hatch_state.main_hidden && a.frame_due() {
-                a.redraw();
-            }
-            if let Some((_, ad, frame)) = host.access.iter_mut().find(|(id, _, _)| *id == a.window.id()) {
-                if a.frames != *frame {
-                    *frame = a.frames;
-                    ad.update_if_active(|| a.library_access_tree());
-                }
-            }
-        }
+        #[cfg(not(target_os = "macos"))]
+        host.ui_turn();
     };
+    if background_check::enabled() && host.shot_done() && code == 0 {
+        background_check::verify();
+        eprintln!("NUS_SHOT_BACKGROUND_V2 passed");
+    }
     host.dock.prepare_quit();
     // Notes unsaved when the loop ended some other way: saved now, as far
     // as the disk allows.
@@ -1670,4 +1599,136 @@ fn see_through(attrs: winit::window::WindowAttributes) -> winit::window::WindowA
     #[cfg(windows)]
     let attrs = winit::platform::windows::WindowAttributesExtWindows::with_no_redirection_bitmap(attrs, true);
     attrs
+}
+
+impl Host {
+    fn shot_done(&self) -> bool {
+        self.apps.iter().any(|a| a.shot.as_ref().is_some_and(|s| s.done))
+    }
+
+    fn ui_turn(&mut self) {
+        let _turn = perf::scope("ui_turn_work");
+        self.share_registry();
+        self.share_orrery();
+        // One step of the map's warm-up per turn, in the window you're in, while it's idle.
+        let warm = self.focused.and_then(|id| self.apps.iter().position(|a| a.window.id() == id)).unwrap_or(0);
+        if let Some(a) = self.apps.get_mut(warm) {
+            a.orrery_warm();
+        }
+        // URLs from other launches go to the window the user was last in.
+        {
+            let focused = self.focused;
+            let idx = self.apps.iter().position(|a| Some(a.window.id()) == focused).or(if self.apps.is_empty() { None } else { Some(0) });
+            let mut rest = Vec::new();
+            for inbound in self.urls_rx.try_iter() {
+                match inbound {
+                    // Bind requests from a nus terminal to its owning window.
+                    // A stale pane must never silently become the front window.
+                    little::Inbound::Request(req) if matches!(req.cmd.as_str(), "ask" | "hands" | "page" | "block" | "ls")
+                        && req.args.get("pane").and_then(|p| p.as_str()).is_some() => {
+                        let uid = req.args["pane"].as_str().unwrap();
+                        if let Some(a) = self.apps.iter_mut().find(|a| a.pane_by_uid(uid).is_some()) {
+                            a.remote_request(req);
+                            a.dirty = true;
+                        } else {
+                            let _ = req.reply.send(serde_json::json!({"ok":false, "error":"The requesting terminal is no longer open."}));
+                        }
+                    }
+                    // An assistant's hook: to whichever window has its pane.
+                    little::Inbound::Request(req) if req.cmd == "agent" => {
+                        let reply = if !req.origin.allows(&req.cmd) {
+                            serde_json::json!({ "ok": false, "error": "agent is not available from the phone" })
+                        } else if private::enabled() {
+                            serde_json::json!({ "ok": false, "error": "unavailable in incognito" })
+                        } else {
+                            match agent::route(&mut self.apps, &req.args) {
+                                Ok(v) => serde_json::json!({ "ok": true, "result": v }),
+                                Err(e) => serde_json::json!({ "ok": false, "error": e }),
+                            }
+                        };
+                        let _ = req.reply.send(reply);
+                    }
+                    // `nus notify`: to the shell it ran in, or the window in front.
+                    little::Inbound::Request(req) if req.cmd == "notify" => {
+                        let reply = if !req.origin.allows(&req.cmd) {
+                            serde_json::json!({ "ok": false, "error": "notify is not available from the phone" })
+                        } else if private::enabled() {
+                            serde_json::json!({ "ok": false, "error": "unavailable in incognito" })
+                        } else {
+                            match notices::route(&mut self.apps, idx, &req.args) {
+                                Ok(v) => serde_json::json!({ "ok": true, "result": v }),
+                                Err(e) => serde_json::json!({ "ok": false, "error": e }),
+                            }
+                        };
+                        let _ = req.reply.send(reply);
+                    }
+                    other => rest.push(other),
+                }
+            }
+            if let Some(a) = idx.and_then(|i| self.apps.get_mut(i)) {
+                for inbound in rest {
+                    match inbound {
+                        little::Inbound::Url(url) => {
+                            a.open_little(&url);
+                        }
+                        little::Inbound::Request(req) => a.remote_request(req),
+                    }
+                    a.dirty = true;
+                }
+            }
+        }
+        // Moving between browsing windows (or their children) stays in nus.
+        if self.apps.len() > 1 && self.apps.iter().any(|a| a.pip_away_pending.is_some()) && self.any_window_focused() {
+            for a in &mut self.apps {
+                if !a.window.is_minimized().unwrap_or(false) { a.pip_away_pending = None; }
+            }
+        }
+        for a in self.apps.iter_mut() {
+            if a.registered_tabs != a.tabs.len() {
+                a.register_window();
+            }
+            a.tick();
+            if !self.launch_acknowledged {
+                if let Some(guard) = &self.profile_guard {
+                    match guard.healthy() {
+                        Ok(()) => self.launch_acknowledged = true,
+                        Err(e) => tracing::warn!("Could not record launch health: {e}"),
+                    }
+                }
+            }
+            a.shot_tick();
+            if !a.arriving() {
+                a.tend_updates();
+                a.poll_deferred();
+                a.poll_page_menus();
+                a.tend_passwords();
+                a.tend_tree();
+                a.tend_touch();
+                a.poll_loop();
+                a.process_requests();
+                a.apply_term_resizes(false);
+                a.begin_frames();
+                a.pip_frame();
+                a.little_frame();
+                a.hatch_frame();
+                if a.dirty {
+                    a.hatch_redraw();
+                }
+                // pump() consumes the change it reports, so latch it into dirty
+                // rather than letting redraw() pump a second time and see nothing.
+                if a.pump() {
+                    a.dirty = true;
+                }
+            }
+            if a.dirty && !a.hatch_state.main_hidden && a.frame_due() {
+                a.redraw();
+            }
+            if let Some((_, ad, frame)) = self.access.iter_mut().find(|(id, _, _)| *id == a.window.id()) {
+                if a.frames != *frame {
+                    *frame = a.frames;
+                    ad.update_if_active(|| a.library_access_tree());
+                }
+            }
+        }
+    }
 }

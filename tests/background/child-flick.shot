@@ -1,0 +1,32 @@
+# Drop a short lift and all following momentum.
+tab {fixture}/child-tab.html?parent
+wait 1500
+pagepoint 90 30
+wait 1500
+assertlayout tabs=3 active=2
+wheel 0.5 0.5 16 0 end
+wait 450
+wheel 0.5 0.5 1000 0
+wait 680
+assertlayout tabs=3 active=2
+
+# Respect pages that consume horizontal gestures.
+eval document.body.style.overscrollBehaviorX='none'
+awaitreply none
+wheel 0.5 0.5 0 0 start
+wheel 0.5 0.5 1000 0 end
+wait 760
+assertlayout tabs=3 active=2
+eval document.body.style.overscrollBehaviorX='auto'
+awaitreply auto
+
+# Release immediately, before Chromium can report overscroll. Only the
+# distance travelled before lift counts, and only the child can close.
+wheel 0.5 0.5 0 0 start
+wheel 0.5 0.5 1000 0 end
+wait 850
+wheel 0.5 0.5 1000 0
+wait 600
+assertlayout tabs=2 active=1
+eval location.search
+awaitreply ?parent

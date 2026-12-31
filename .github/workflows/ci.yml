@@ -53,6 +53,14 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo build --workspace
       - run: cargo test --workspace
+      - name: Verify personal Notes history, recovery and rotation
+        run: cargo test --locked --manifest-path scripts/notes-sync-check/Cargo.toml --lib -- --test-threads=1
+      - name: Recover Notes with Windows Credential Manager
+        if: runner.os == 'Windows' && github.event_name == 'push'
+        shell: bash
+        env:
+          NUS_NOTES_KEYCHAIN_GATE: temporary
+        run: bash scripts/notes-sync-check/check-windows.sh
       - name: Fetch pinned Chromium Embedded Framework
         shell: bash
         run: bash scripts/fetch-cef.sh

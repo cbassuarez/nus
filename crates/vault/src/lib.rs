@@ -66,7 +66,72 @@ pub fn profile_for(path: &Path) -> PathBuf {
         .to_path_buf()
 }
 
+/// Background UI checks can only use a fresh fixture, never the OS store.
+/// A separate one-way latch prevents an unexpected second profile from
+/// falling through to keyring. There is no environment-based key selection.
+#[cfg(target_os = "macos")]
+static DISPOSABLE: std::sync::OnceLock<(PathBuf, VaultKey)> = std::sync::OnceLock::new();
+
+#[cfg(target_os = "macos")]
+pub fn begin_disposable_profile(profile: &Path) -> io::Result<()> {
+    let profile = disposable_root(profile)?;
+    let keys = KEYS.lock().map_err(|_| error("Local vault unavailable"))?;
+    if !keys.is_empty() {
+        return Err(error("A vault is already open"));
+    }
+    DISPOSABLE
+        .set((profile, Arc::new(Zeroizing::new(random()?))))
+        .map_err(|_| error("A disposable profile is already open"))
+}
+
+#[cfg(target_os = "macos")]
+fn disposable_root(profile: &Path) -> io::Result<PathBuf> {
+    let root = profile.canonicalize()?;
+    let parent = root.parent().ok_or_else(|| error("Expected a fixture"))?;
+    let temp = std::env::temp_dir().canonicalize()?;
+    let named = |p: &Path, prefix: &str| {
+        p.file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|s| s.starts_with(prefix))
+    };
+    if root != profile
+        || root.file_name().is_none_or(|n| n != "profile")
+        || !named(parent, "case-")
+        || !parent.parent().is_some_and(|base| {
+            named(base, "nus-background-") && base.parent() == Some(temp.as_path())
+        })
+    {
+        return Err(error("Expected a temporary runner profile"));
+    }
+    // Refuse reused profiles, protected data, directories and symlinks.
+    for item in std::fs::read_dir(&root)? {
+        let item = item?;
+        if !item.file_type()?.is_file()
+            || !matches!(
+                item.file_name().to_str(),
+                Some(
+                    "onboarded"
+                        | "settings.json"
+                        | "assistants.json"
+                        | "assistant-connections.json"
+                )
+            )
+        {
+            return Err(error("Expected only fresh test settings"));
+        }
+    }
+    Ok(root)
+}
+
 fn key(profile: &Path) -> io::Result<Arc<Zeroizing<[u8; 32]>>> {
+    #[cfg(target_os = "macos")]
+    if let Some((root, key)) = DISPOSABLE.get() {
+        return if profile.canonicalize()? == *root {
+            Ok(key.clone())
+        } else {
+            Err(error("Background check cannot open other profiles"))
+        };
+    }
     std::fs::create_dir_all(profile)?;
     let profile = profile.canonicalize()?;
     let mut keys = KEYS.lock().map_err(|_| error("Local vault unavailable"))?;
@@ -181,6 +246,10 @@ pub fn available(profile: &Path) -> io::Result<()> {
 /// Explicit complete-uninstall cleanup. Call only after locking the owning
 /// profile and confirming deletion; this never creates or retrieves a key.
 pub fn erase_key(profile: &Path) -> io::Result<()> {
+    #[cfg(target_os = "macos")]
+    if DISPOSABLE.get().is_some() {
+        return Err(error("Background check cannot erase OS credentials"));
+    }
     erase_key_with(profile, |id| {
         let entry = keyring::Entry::new(SERVICE, id)
             .map_err(|_| error("OS credential store unavailable"))?;
@@ -324,6 +393,108 @@ pub fn write_at(profile: &Path, path: &Path, plain: &[u8]) -> io::Result<()> {
     }
     replace(path, &seal_with(&key, context.as_bytes(), plain)?)
 }
+
+/// A preflushed encrypted temporary file. Preparing one has no effect
+/// on the destination. The writer serializes publication and syncs the
+/// containing directory before proceeding to the next transaction step.
+pub struct PreparedWrite {
+    file: tempfile::NamedTempFile,
+    path: PathBuf,
+    profile: PathBuf,
+    key: VaultKey,
+}
+
+pub fn prepare_at(profile: &Path, path: &Path, plain: &[u8]) -> io::Result<PreparedWrite> {
+    let context = context(profile, path)?;
+    let key = key(profile)?;
+    let sealed = seal_with(&key, context.as_bytes(), plain)?;
+    let parent = path
+        .parent()
+        .ok_or_else(|| error("Missing local state directory"))?;
+    std::fs::create_dir_all(parent)?;
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| error("Missing filename"))?;
+    let mut file = tempfile::Builder::new()
+        .prefix(&format!(".nus-prepared-{name}-"))
+        .suffix(".tmp")
+        .tempfile_in(parent)?;
+    file.write_all(&sealed)?;
+    nus_compat::flush_batch_file(file.as_file())?;
+    Ok(PreparedWrite {
+        file,
+        key,
+        path: path.into(),
+        profile: profile.into(),
+    })
+}
+
+/// The owner must hold its writer lock. Clean up only an unpublished
+/// temporary authenticated for this exact destination, never a file
+/// identified by a name alone. Preserve partial or unreadable data.
+pub fn discard_unpublished(profile: &Path, temp: &Path, destination: &Path) -> io::Result<()> {
+    let name = destination
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| error("Missing filename"))?;
+    let temporary = temp
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default();
+    if temp.parent() != destination.parent()
+        || !temporary.starts_with(&format!(".nus-prepared-{name}-"))
+        || !temporary.ends_with(".tmp")
+    {
+        return Err(error("Invalid temporary filename"));
+    }
+    context(profile, temp)?;
+    let aad = context(profile, destination)?;
+    let metadata = temp.symlink_metadata()?;
+    if !metadata.is_file() || metadata.len() > (MAX + 48) as u64 {
+        return Err(error("Invalid temporary file"));
+    }
+    let key = key(profile)?;
+    let mut bytes = Vec::new();
+    std::fs::File::open(temp)?
+        .take((MAX + 49) as u64)
+        .read_to_end(&mut bytes)?;
+    let _verified = Zeroizing::new(open_with(&key, aad.as_bytes(), &bytes)?);
+    std::fs::remove_file(temp)
+}
+
+impl PreparedWrite {
+    /// Check containment and authenticate the live predecessor at the
+    /// point of replacement. Never overwrite a racing create.
+    pub fn publish(self, previous: Option<&[u8]>) -> io::Result<()> {
+        context(&self.profile, &self.path)?;
+        if !Arc::ptr_eq(&key(&self.profile)?, &self.key) {
+            return Err(error("Local vault changed during save"));
+        }
+        self.file.as_file().sync_all()?;
+        if let Some(expected) = previous {
+            if read_at(&self.profile, &self.path)? != expected {
+                return Err(error("Local state changed during save"));
+            }
+            self.file.persist(&self.path).map_err(|e| e.error)?;
+        } else {
+            self.file
+                .persist_noclobber(&self.path)
+                .map_err(|e| e.error)?;
+        }
+        Ok(())
+    }
+}
+
+/// Stage only a fresh, re-fetchable record. Callers must verify the
+/// resulting file and sync the directory before publishing any reference
+/// to this batch. Never use this for local edits or recovery intents.
+pub fn create_for_batch(profile: &Path, path: &Path, plain: &[u8]) -> io::Result<()> {
+    let pending = prepare_at(profile, path, plain)?;
+    pending.file.persist_noclobber(path).map_err(|e| e.error)?;
+    Ok(())
+}
+
 pub fn read_at(profile: &Path, path: &Path) -> io::Result<Vec<u8>> {
     let context = context(profile, path)?;
     let mut bytes = Vec::new();
@@ -483,6 +654,54 @@ impl Write for StreamWriter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_temporary_filename_alone_never_authorizes_removal() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = dir.path();
+        let target = profile.join("note.md");
+        let temp = profile.join(".nus-prepared-note.md-example.tmp");
+        let other = profile.join("other.md");
+        write_at(profile, &other, b"unrelated").unwrap();
+        std::fs::copy(&other, &temp).unwrap();
+        assert!(discard_unpublished(profile, &temp, &target).is_err());
+        assert_eq!(
+            std::fs::read(&temp).unwrap(),
+            std::fs::read(&other).unwrap()
+        );
+        assert!(discard_unpublished(profile, &other, &other).is_err());
+        assert_eq!(read_at(profile, &other).unwrap(), b"unrelated");
+    }
+
+    #[test]
+    fn preflush_never_publishes_over_changed_state_or_a_different_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = dir.path();
+        let path = profile.join("state");
+        let staged = prepare_at(profile, &path, b"draft").unwrap();
+        assert!(!path.exists());
+        assert!(std::fs::read(staged.file.path())
+            .unwrap()
+            .starts_with(MAGIC));
+        write_at(profile, &path, b"created").unwrap();
+        assert!(staged.publish(None).is_err());
+        assert!(create_for_batch(profile, &path, b"remote").is_err());
+        let staged = prepare_at(profile, &path, b"draft").unwrap();
+        write_at(profile, &path, b"changed").unwrap();
+        assert!(staged.publish(Some(b"created")).is_err());
+        assert_eq!(read_at(profile, &path).unwrap(), b"changed");
+        let staged = prepare_at(profile, &path, b"next").unwrap();
+        staged.publish(Some(b"changed")).unwrap();
+        assert_eq!(read_at(profile, &path).unwrap(), b"next");
+        let fresh = profile.join("intent");
+        let old_key = prepare_at(profile, &fresh, b"proposal").unwrap();
+        KEYS.lock()
+            .unwrap()
+            .remove(&profile.canonicalize().unwrap());
+        assert!(old_key.publish(None).is_err());
+        assert!(!fresh.exists());
+    }
+
     #[test]
     fn uninstall_erases_only_the_valid_profile_key_and_can_retry() {
         let dir = tempfile::tempdir().unwrap();
@@ -671,4 +890,27 @@ mod tests {
         std::fs::write(&path, &bad).unwrap();
         assert!(read(&path).is_err());
     }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn background_vault_requires_a_fresh_isolated_profile() {
+    use std::fs;
+    let temp = tempfile::Builder::new()
+        .prefix("nus-background-")
+        .tempdir()
+        .unwrap();
+    let case = temp.path().canonicalize().unwrap().join("case-probe");
+    let root = case.join("profile");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(root.join("settings.json"), "{}").unwrap();
+    assert_eq!(disposable_root(&root).unwrap(), root);
+    assert!(disposable_root(&case).is_err());
+    for file in [".vault-id", ".vault-lock", ".vault-format", "session.json"] {
+        fs::write(root.join(file), b"kept").unwrap();
+        assert!(disposable_root(&root).is_err());
+        fs::remove_file(root.join(file)).unwrap();
+    }
+    std::os::unix::fs::symlink(root.join("settings.json"), root.join("onboarded")).unwrap();
+    assert!(disposable_root(&root).is_err());
 }

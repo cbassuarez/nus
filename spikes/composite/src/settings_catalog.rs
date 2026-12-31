@@ -15,9 +15,9 @@ fn switch(hit: Hit) -> Option<(&'static str, Hit, Hit, bool)> {
         Highlight => "COMMAND COLORS", Predict => "COMMAND SUGGESTIONS", FormatOnSave => "FORMAT FILES ON SAVE",
         CopyOnSelect => "COPY SELECTED TEXT", MiddlePaste => "PASTE WITH MIDDLE CLICK", PageSmooth => "SMOOTH PAGE SCROLLING",
         PaneDivider => "RESIZE SPLIT PANES", Blocks => "COMMAND STATUS MARKERS", Journal => "REMEMBER COMMANDS I RUN",
-        PortsRemember => "REMEMBER PORT LABELS", ClickToSource => "OPEN SOURCE FROM A PAGE", Remember => "REMEMBER OPEN TABS",
+        ClickToSource => "OPEN SOURCE FROM A PAGE", Remember => "REMEMBER OPEN TABS",
         HandsSubmit => "CONFIRM FORM SUBMISSION", ProgressSidebar => "SIDEBAR PROGRESS", ProgressTaskbar => "TASKBAR PROGRESS",
-        SshIntegration => "SHELL INTEGRATION OVER SSH", Selvedge => "LETTER PLACE EDGES", ForgeGit => "GIT USES THE FORGE SIGN-IN", Dedupe => "DUPLICATE PAGE NOTICE", SyncSession => "SYNC OPEN TABS",
+        SshIntegration => "SHELL INTEGRATION OVER SSH", Selvedge => "LETTER PLACE EDGES", ForgeGit => "GIT USES THE FORGE SIGN-IN", Dedupe => "DUPLICATE PAGE NOTICE", SyncSession => "SYNC OPEN TABS", SyncNotes => "PERSONAL NOTES & HISTORY",
         SyncAtQuit => "SYNC WHEN QUITTING", PortsToast => "NEW PORT NOTIFICATIONS", GithubNotices => "GITHUB NOTIFICATIONS", PortsProbe => "DETECT WEB SERVERS",
         HatchAutohide => "HIDE HATCH WHEN UNFOCUSED", HatchStatus => "COMPACT WORK STATUS", HatchBackground => "KEEP NUS IN BACKGROUND", HatchDim => "DIM BEHIND MODAL", HatchNotify => "COMPLETION NOTICES", Phone => "PHONE ACCESS", SoundOn => "APP SOUNDS",
         StartupSound => "LAUNCH SOUND", MenuEnabled=>if cfg!(target_os="macos"){"MENU BAR ICON"}else{"TRAY ICON"}, MenuNames=>"SHOW TASK & FILE NAMES", MenuRecent=>"INCLUDE FINISHED ITEMS"
@@ -27,8 +27,8 @@ fn switch(hit: Hit) -> Option<(&'static str, Hit, Hit, bool)> {
 pub(super) fn is_action(hit: Hit) -> bool {
     matches!(hit, Hit::UpdateDetails(_) | Hit::UpdateCheck | Hit::UpdateInstall | Hit::UpdateConfirm | Hit::UpdateCancel | Hit::CopySupportDetails | Hit::RecoverPrevious | Hit::ProfileFolder | Hit::Report(_) | Hit::Workspace(_) | Hit::Play(_) | Hit::MeEdit(_) | Hit::MeCard | Hit::MeFolder | Hit::MeForget | Hit::MeWalk(_) |
         Hit::SyncKey | Hit::SyncEdit(_) | Hit::SyncForget | Hit::SyncNow | Hit::ForgeForget |
-        Hit::CopyPhoneUrl | Hit::HandsForget | Hit::ForgetMemory | Hit::PortsHidden | Hit::Starter(_) |
-        Hit::Search | Hit::FooterDefaults | Hit::PlaceEdit | Hit::Welcome | Hit::MenuPreview | Hit::MenuMove(..) | Hit::ReloadRules | Hit::OpenRules | Hit::ResetRules | Hit::MakeDefault | Hit::Unregister | Hit::Widevine |
+        Hit::CopyPhoneUrl | Hit::HandsForget | Hit::ForgetMemory | Hit::PortsHidden | Hit::DefaultDoc(_) | Hit::DefaultDocCheck | Hit::Starter(_) |
+        Hit::Search | Hit::Preview | Hit::FooterDefaults | Hit::PlaceEdit | Hit::Welcome | Hit::MenuPreview | Hit::MenuMove(..) | Hit::ReloadRules | Hit::OpenRules | Hit::ResetRules | Hit::MakeDefault | Hit::Unregister | Hit::Widevine |
         Hit::ReloadAvatar | Hit::OpenProfileDir | Hit::ApplyBlueprint | Hit::Section(_))
 }
 
@@ -147,6 +147,8 @@ fn description(hit: Hit) -> Option<String> {
         Hit::Hands(HandsMode::Ask) => "Ask before assistant actions.", Hit::Hands(HandsMode::Always) => "Allow actions without asking.", Hit::Hands(HandsMode::Never) => "Prevent assistant actions.",
         Hit::HandsSubmit(true) => "Always ask before submitting forms.", Hit::HandsSubmit(false) => "Use the site's existing permission.",
         Hit::AskCtx(c) => return Some(c.words().replace('·', "—")),
+        Hit::SyncNotes(true) => "Sync saved personal notes, sources, revisions and trash with this key.",
+        Hit::SyncNotes(false) => "Stop syncing note history here. Existing copies are kept.",
         Hit::SyncSession(true) => "Include open tabs in profile sync.", Hit::SyncSession(false) => "Keep open tabs on this device.",
         Hit::SyncEvery(n) => return Some(if n == 0 { "Sync only when you choose.".into() } else { format!("Sync every {n} minutes when set up.") }),
         Hit::SyncAtQuit(true) => "Attempt a final sync when quitting.", Hit::SyncAtQuit(false) => "Quit without starting a sync.",
@@ -225,7 +227,7 @@ impl App {
             }
             ordered
         } else {rows};
-        let live = crate::live::has_live(section);
+        let compact = matches!(section, SEC_SOUND | SEC_STARTUP | 3 | 4 | SEC_TERMINAL | SEC_BROWSER | SEC_HATCH | SEC_SYNC | SEC_PROMPT | SEC_ASSISTANTS);
         let mut out = Vec::new();
         for (title, control) in rows {
             let title = match (section, title.as_str()) {
@@ -244,7 +246,7 @@ impl App {
                     // hit used to mean 'invert'; cards now always name a value.
                     let mut groups: Vec<Vec<(String, Hit, bool)>> = Vec::new();
                     for option in options {
-                        let independent = matches!(option.1, Hit::PortsShow(..) | Hit::AskCtx(_)) || is_action(option.1);
+                        let independent = matches!(option.1, Hit::AskCtx(_)) || is_action(option.1);
                         if groups.last().is_some_and(|g| (is_action(g[0].1) && is_action(option.1)) || (!independent && std::mem::discriminant(&g[0].1) == std::mem::discriminant(&option.1))) {
                             groups.last_mut().unwrap().push(option);
                         } else { groups.push(vec![option]); }
@@ -252,13 +254,13 @@ impl App {
                     for group in groups {
                         let (name, hit, selected) = &group[0];
                         // Options the real renderers can draw are chosen by
-                        // picture, on live pages too (real_pics.rs).
-                        if live && !is_action(*hit) && group.iter().all(|o| crate::real_pics::real(o.1)) {
+                        // picture, on compact pages too (real_pics.rs).
+                        if compact && !is_action(*hit) && group.iter().all(|o| crate::real_pics::real(o.1)) {
                             out.push((title.clone(), Control::Pics(group.into_iter().map(|(n,h,on)| (n, description(h).unwrap_or_else(|| self.setting_label(h)), Pic::Setting(h), h, on)).collect())));
                             continue;
                         }
-                        if live {
-                            // Live pages: the choice stays one row of chips, and
+                        if compact {
+                            // Compact pages: the choice stays one row of chips, and
                             // a line under it says what the current one does.
                             if let Some((label, yes, no, value)) = switch(*hit).filter(|_| !is_action(*hit) && group.len() == 1) {
                                 let current = if group.len() == 1 { *selected } else { group.iter().find(|o| o.1 == yes).map(|o| o.2).unwrap_or(!value) };
@@ -281,11 +283,6 @@ impl App {
                                 ("ON".into(), description(yes).unwrap_or_else(|| self.setting_label(yes)), Pic::Setting(yes), yes, current),
                                 ("OFF".into(), description(no).unwrap_or_else(|| self.setting_label(no)), Pic::Setting(no), no, !current),
                             ])));
-                        } else if let Hit::PortsShow(k, _) = hit {
-                            let k = *k;
-                            out.push((["SYSTEM SERVICES", "UDP LISTENERS", "ACTIVE CONNECTIONS", "DOCKER PORTS"][k.min(3) as usize].into(), Control::Pics([true,false].into_iter().map(|v| {
-                                let h = Hit::PortsShow(k,v); ((if v { "SHOW" } else { "HIDE" }).into(), description(h).unwrap(), Pic::Setting(h), h, *selected == v)
-                            }).collect())));
                         } else {
                             let row_title = match hit { Hit::AskCtx(c)=>format!("INCLUDE {}", c.key().to_uppercase()), Hit::FoldOver(_)=>"FOLD LONG OUTPUT".into(), Hit::JournalKeep(_)=>"KEEP HISTORY FOR".into(), _=>title.clone() };
                             let _ = name;
@@ -297,7 +294,7 @@ impl App {
                         }
                     }
                 }
-                Control::Buttons(items) if live => out.push((title, Control::Buttons(items))),
+                Control::Buttons(items) if compact => out.push((title, Control::Buttons(items))),
                 Control::Buttons(items) => out.push((title, Control::Actions(items.into_iter().map(|(n,icon,h)| (n, description(h).unwrap_or_else(|| self.setting_label(h)), icon,h)).collect()))),
                 other => out.push((title, other)),
             }
@@ -425,7 +422,7 @@ impl App {
                 }
                 if matches!(hit,Hit::PortsShow(_,false)) { scene.hline(r.x+self.px(4.0),r.y+r.h*0.56,r.w-self.px(8.0),line,ink); }
             }
-            Hit::SyncSession(_) | Hit::SyncEvery(_) | Hit::SyncAtQuit(_) | Hit::Phone(_) => {
+            Hit::SyncSession(_) | Hit::SyncNotes(_) | Hit::SyncEvery(_) | Hit::SyncAtQuit(_) | Hit::Phone(_) => {
                 let a=Rect::new(r.x,r.y+r.h*0.22,r.w*0.34,r.h*0.55); let b=Rect::new(r.x+r.w*0.7,r.y+r.h*0.13,r.w*0.28,r.h*0.72);
                 window(scene,a); window(scene,b); rows(scene,a.inset(self.px(6.0)),3,faint); rows(scene,b.inset(self.px(6.0)),3,accent);
                 scene.hline(a.right()+self.px(3.0),r.y+r.h*0.5,r.w*0.29,line,accent);
@@ -462,10 +459,11 @@ impl App {
         self.save_prefs();
         let original = crate::prefs::Prefs::load();
         let mut checked = 0;
-        for section in 1..14 {
+        for section in (1..14).chain([SEC_VIEWERS]) {
             if section == 2 { continue; } // Covered by check-startup.py.
             let controls: Vec<_> = self.rows_for(section).into_iter().flat_map(|(_,row)| match row {
                 Control::Pics(cards) => cards.into_iter().map(|(_,_,_,h,_)|h).collect(),
+                Control::Choice(choices) if matches!(section, SEC_PORTS | SEC_VIEWERS) => choices.into_iter().map(|(_,h,_)|h).collect(),
                 _ => Vec::new(),
             }).collect();
             for hit in controls {
@@ -529,13 +527,12 @@ impl App {
         for section in 0..14 {for (title,control) in self.rows_for(section) {
             text.push(title);
             match control {
-                Control::Info(s)|Control::Slider(_,_,s)|Control::Cue(_,_,s)=>text.push(s),
+                Control::Info(s)|Control::Help(s)|Control::Slider(_,_,s)|Control::Cue(_,_,s)=>text.push(s),
                 Control::Keys(keys,s)=>{text.extend(keys);text.push(s);},
                 Control::Choice(v)|Control::Strip(v)=>text.extend(v.into_iter().map(|(s,_,_)|s)),
                 Control::Buttons(v)=>text.extend(v.into_iter().map(|(s,_,_)|s)),
-                Control::Proof(v)=>text.extend(v.into_iter().map(|(_,s)|s)),
                 Control::Tabs(v)=>text.extend(v.into_iter().map(|(_,_,s,_)|s)),
-                Control::Cards(v)=>text.extend(v.into_iter().map(|(s,_,_,_,_,_,_)|s)),
+                Control::Cards(v)=>text.extend(v.into_iter().map(|s|s.name)),
                 Control::Tokens(v,_)=>{for(s,_,caption,_,_)in v{text.extend([s,caption]);}},
                 Control::Art(v)=>{for(_,s,caption,_,_,_)in v{text.extend([s,caption]);}},
                 Control::Pics(v)=>{for(s,caption,_,_,_)in v{text.extend([s,caption]);}},

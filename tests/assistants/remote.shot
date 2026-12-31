@@ -1,0 +1,6 @@
+newshell
+wait 1000
+assistant remote-away
+awaitassistant delivered
+assertlayout active=0 left=home
+assistant sent

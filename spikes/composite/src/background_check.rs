@@ -36,6 +36,13 @@ pub fn prepare() {
         {
             refuse("use scripts/run-background.py with a disposable profile");
         }
+        let profile = dir.unwrap().join("profile");
+        if std::env::var_os("NUS_TEST_REAL_KEYCHAIN").is_some()
+            || crate::private::enabled()
+            || nus_vault::begin_disposable_profile(&profile).is_err()
+        {
+            refuse("background checks require a fresh, disposable vault");
+        }
         ENABLED.store(true, Ordering::Relaxed);
         let app = NSApplication::sharedApplication(objc2::MainThreadMarker::new().unwrap());
         if app.activationPolicy() != Policy::Prohibited

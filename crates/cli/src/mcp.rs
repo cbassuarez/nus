@@ -31,18 +31,18 @@ fn tools() -> Vec<(Value, &'static str, Value)> {
         )
     };
     vec![
-        t("nus_tabs", "The tabs open in nus: shells (with cwd), pages (with url and title), editors. Tab numbers are 1-based.", json!({}), vec![], "ls", json!({})),
-        t("nus_page_info", "The page beside the shell: its url, title, and whether it is loading.", json!({ "tab": tab }), vec![], "page", json!({ "what": "info" })),
-        t("nus_page_text", "The page's readable text (the reader's extraction: headings, paragraphs, code), as the user sees it, logged in as they are.", json!({ "tab": tab }), vec![], "page", json!({ "what": "text" })),
-        t("nus_page_dom", "The outer HTML of the first element matching a CSS selector (default body), up to 200 KB.", json!({ "tab": tab, "selector": { "type": "string", "description": "A CSS selector, e.g. 'main' or '#app form'." } }), vec![], "page", json!({ "what": "dom" })),
-        t("nus_page_console", "The page's console: log, warn, error calls and uncaught exceptions, newest last.", json!({ "tab": tab, "limit": { "type": "integer" } }), vec![], "page", json!({ "what": "console" })),
-        t("nus_page_network", "The page's requests and responses (method, url, status, mime), newest last.", json!({ "tab": tab, "limit": { "type": "integer" } }), vec![], "page", json!({ "what": "network" })),
-        t("nus_page_screenshot", "A screenshot of the page pane as it is drawn right now, from nus's own render target.", json!({ "tab": tab }), vec![], "page", json!({ "what": "screenshot" })),
-        t("nus_page_open", "Open a URL in nus, beside the shell (default) or as a new tab.", json!({ "url": { "type": "string" }, "beside": { "type": "boolean", "description": "true: in the split beside the shell; false: a new tab." } }), vec!["url"], "page", json!({ "what": "open" })),
-        t("nus_page_click", "Click the page at a CSS selector (its centre) or at x,y in CSS pixels. A hand: subject to ASSISTANTS · HANDS; the user can take over at any time.", json!({ "tab": tab, "selector": { "type": "string" }, "x": { "type": "number" }, "y": { "type": "number" } }), vec![], "hands", json!({ "what": "click" })),
-        t("nus_page_type", "Type text into the page's focused element (a hand).", json!({ "tab": tab, "text": { "type": "string" }, "enter": { "type": "boolean", "description": "Press Enter after the text." } }), vec!["text"], "hands", json!({ "what": "type" })),
-        t("nus_page_scroll", "Scroll the page by dy CSS pixels (a hand).", json!({ "tab": tab, "dy": { "type": "number" } }), vec!["dy"], "hands", json!({ "what": "scroll" })),
-        t("nus_page_navigate", "Navigate the page beside the shell to a URL (a hand).", json!({ "tab": tab, "url": { "type": "string" } }), vec!["url"], "hands", json!({ "what": "navigate" })),
+        t("nus_tabs", "The tabs open in nus: shells (with cwd), pages (request info separately), editors. Tab numbers are 1-based.", json!({}), vec![], "ls", json!({})),
+        t("nus_page_info", "The page beside the shell: its url, title, and whether it is loading.", json!({ "tab": tab, "right":{"type":"boolean","description":"Select the right page when both panes are web pages."} }), vec![], "page", json!({ "what": "info" })),
+        t("nus_page_text", "The page's readable text (the reader's extraction: headings, paragraphs, code), as the user sees it, logged in as they are.", json!({ "tab": tab, "right":{"type":"boolean","description":"Select the right page when both panes are web pages."} }), vec![], "page", json!({ "what": "text" })),
+        t("nus_page_dom", "The outer HTML of the first element matching a CSS selector (default body), up to 200 KB.", json!({ "tab": tab, "right":{"type":"boolean","description":"Select the right page when both panes are web pages."}, "selector": { "type": "string", "description": "A CSS selector, e.g. 'main' or '#app form'." } }), vec![], "page", json!({ "what": "dom" })),
+        t("nus_page_console", "The page's console: log, warn, error calls and uncaught exceptions, newest last.", json!({ "tab": tab, "right":{"type":"boolean","description":"Select the right page when both panes are web pages."}, "limit": { "type": "integer" } }), vec![], "page", json!({ "what": "console" })),
+        t("nus_page_network", "The page's requests and responses (method, url, status, mime), newest last.", json!({ "tab": tab, "right":{"type":"boolean","description":"Select the right page when both panes are web pages."}, "limit": { "type": "integer" } }), vec![], "page", json!({ "what": "network" })),
+        t("nus_page_screenshot", "A screenshot of the page pane as it is drawn right now, from nus's own render target.", json!({ "tab": tab, "right":{"type":"boolean","description":"Select the right page when both panes are web pages."} }), vec![], "page", json!({ "what": "screenshot" })),
+        t("nus_page_open", "Open an HTTP(S) URL in an assistant browser tab in the background. Returns its 1-based tab number. Page reads require one-time sharing.", json!({ "url": { "type": "string" } }), vec!["url"], "page", json!({ "what": "open" })),
+        t("nus_page_click", "Click the page at a CSS selector (its centre) or at x,y in CSS pixels. A hand: subject to ASSISTANTS · HANDS; the user can take over at any time.", json!({ "tab": tab, "right":{"type":"boolean","description":"Select the right page when both panes are web pages."}, "selector": { "type": "string" }, "x": { "type": "number" }, "y": { "type": "number" } }), vec![], "hands", json!({ "what": "click" })),
+        t("nus_page_type", "Type text into the page's focused element (a hand).", json!({ "tab": tab, "right":{"type":"boolean","description":"Select the right page when both panes are web pages."}, "text": { "type": "string" }, "enter": { "type": "boolean", "description": "Press Enter after the text." } }), vec!["text"], "hands", json!({ "what": "type" })),
+        t("nus_page_scroll", "Scroll the page by dy CSS pixels (a hand).", json!({ "tab": tab, "right":{"type":"boolean","description":"Select the right page when both panes are web pages."}, "dy": { "type": "number" } }), vec!["dy"], "hands", json!({ "what": "scroll" })),
+        t("nus_page_navigate", "Navigate the page beside the shell to a URL (a hand).", json!({ "tab": tab, "right":{"type":"boolean","description":"Select the right page when both panes are web pages."}, "url": { "type": "string" } }), vec!["url"], "hands", json!({ "what": "navigate" })),
         t("nus_block", "A shell's last command block (or all of them): command, exit code, and output.", json!({ "tab": tab, "which": { "type": "string", "enum": ["last", "all"] } }), vec![], "block", json!({})),
         t("nus_ports", "What is listening on this machine right now, with the process that owns each port.", json!({}), vec![], "ports", json!({})),
         t("nus_log", "The journal: commands that ran in a folder, across restarts, with when, how long, and exit codes.", json!({ "cwd": { "type": "string" }, "limit": { "type": "integer" } }), vec![], "log", json!({})),
@@ -100,11 +100,19 @@ fn call_tool(
         } else {
             "the assistant"
         };
-    merged.insert("who".into(), Value::String(who.into()));
     if let Some(o) = args.as_object() {
         for (k, v) in o {
-            merged.insert(k.clone(), v.clone());
+            if !merged.contains_key(k) {
+                merged.insert(k.clone(), v.clone());
+            }
         }
+    }
+    // These routing fields belong to the local bridge, never to model arguments.
+    merged.insert("who".into(), Value::String(who.into()));
+    merged.insert("_mcp".into(), Value::Bool(true));
+    merged.remove("pane");
+    if let Ok(uid) = std::env::var("NUS_PANE") {
+        merged.insert("pane".into(), Value::String(uid));
     }
     match call(cmd, Value::Object(merged)) {
         Ok(v) => {

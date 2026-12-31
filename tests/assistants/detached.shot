@@ -1,0 +1,22 @@
+newshell
+wait 950
+tab {fixture}/fixture.html
+awaitpage Checkout fixture
+pane join 1
+wait 650
+assertlayout split=yes left=term right=web
+focus left
+headerclick assistant
+wait 350
+assertask open
+assistant off
+assistant prepare
+assistant page
+wait 150
+assistant detach
+wait 400
+assertlayout active=2 left=web
+activatetab 1
+awaitassistant withheld
+assistant no-send
+shot held

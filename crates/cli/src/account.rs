@@ -10,6 +10,7 @@
 //!   nus sync pair [<code>] [--to ADDR] [--discover] [--qr] [--yes]
 //!   nus sync key --paper [--force]
 //!   nus sync devices
+//!   nus sync notes [on|off]
 //!   nus sync rotate [--yes]
 //!   nus sync conflicts [diff <n> | keep <n> mine|theirs]
 //!   nus sync restore <file> [--at 3h|2d|2026-10-01|2026-10-01T14:30]
@@ -121,6 +122,30 @@ pub fn run(args: &[String]) -> Option<ExitCode> {
         "pair" => pair(rest),
         "key" if flag(rest, "--paper") => paper(rest),
         "devices" => devices(),
+        "notes" => {
+            let ui = Ui::new();
+            let on = match rest {
+                [] => None,
+                [v] if v == "on" => Some(true),
+                [v] if v == "off" => Some(false),
+                _ => return Some(fail(&ui, "nus sync notes [on|off]")),
+            };
+            match sync(json!({"do":"notes", "enabled":on})) {
+                Ok(v) => {
+                    let enabled = v["enabled"].as_bool().unwrap_or(false);
+                    let conflicts = v["conflicts"].as_u64().unwrap_or(0);
+                    println!(
+                        "Personal note history sync is {}",
+                        if enabled { "on" } else { "off" }
+                    );
+                    if conflicts > 0 {
+                        println!("Review {conflicts} in Notes → History");
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => fail(&ui, &e),
+            }
+        }
         "rotate" => rotate(rest),
         "conflicts" => conflicts(rest),
         "restore" => restore(rest),
@@ -459,10 +484,10 @@ fn rotate(args: &[String]) -> ExitCode {
         if !interactive() {
             return fail(&ui, "rotating the key needs a yes (add --yes)");
         }
-        println!("  A new key is made and everything is sealed again under it. Every other");
-        println!("  device's folder comes off the carriers: they read nothing new until they");
-        println!("  pair again (nus sync pair). A git carrier's history keeps the old blobs,");
-        println!("  sealed with the old key.");
+        println!("  Sync your devices first and pause edits during rotation.");
+        println!("  This makes a new key and re-seals the shared profile and note history.");
+        println!("  Pair your other devices again and turn Notes sync back on where needed.");
+        println!("  Git history and provider backups can retain old encrypted copies.");
         if ask("  Type rotate to go on: ") != "rotate" {
             println!("  Nothing changed.");
             return ExitCode::SUCCESS;
@@ -490,11 +515,11 @@ fn rotate(args: &[String]) -> ExitCode {
             );
             if let Some(left) = r["unfinished"].as_array().filter(|a| !a.is_empty()) {
                 ui.hint(&format!(
-                    "not finished: {} · the next sync carries on",
+                    "Rotation needs attention · {}",
                     left.iter()
                         .filter_map(Value::as_str)
                         .collect::<Vec<_>>()
-                        .join("; ")
+                        .join(" · ")
                 ));
             }
             ui.hint(&format!(
@@ -502,6 +527,9 @@ fn rotate(args: &[String]) -> ExitCode {
                 ui.bold("nus sync pair"),
                 ui.bold("nus sync key --paper")
             ));
+            ui.hint(
+                "After pairing, run nus sync notes on for each device that shares personal notes.",
+            );
             ExitCode::SUCCESS
         }
         Err(e) => fail(&ui, &e),

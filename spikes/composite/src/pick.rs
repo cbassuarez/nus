@@ -18,22 +18,23 @@ const SIDE: u32 = 256;
 /// Selection and image processing are both asynchronous to the UI.
 pub struct Pending {
     dialog: Option<platform::Dialog>,
-    writing: Option<std::sync::mpsc::Receiver<Result<(), String>>>,
+    writing: Option<std::sync::mpsc::Receiver<Result<tempfile::TempPath, String>>>,
     dest: PathBuf,
 }
 impl Pending {
-    /// None is pending; Ok(false) is cancellation, Ok(true) is a saved image.
-    pub fn poll(&mut self) -> Option<Result<bool, String>> {
+    /// Keep ownership of the temporary file through decoding and review.
+    /// A closed dialog or dropped receiver leaves the old avatar untouched.
+    pub fn poll(&mut self) -> Option<Result<Option<tempfile::TempPath>, String>> {
         if let Some(dialog)=self.dialog.as_mut() {
             let picked=dialog.poll()?;
             self.dialog=None;
             match picked {
                 Err(e)=>return Some(Err(e)),
-                Ok(None)=>return Some(Ok(false)),
+                Ok(None)=>return Some(Ok(None)),
                 Ok(Some(src))=> {
                     let dest=self.dest.clone();
                     let (tx,rx)=std::sync::mpsc::channel();
-                    match std::thread::Builder::new().name("avatar-image".into()).spawn(move || {let _=tx.send(write_avatar(&src,&dest));}) {
+                    match std::thread::Builder::new().name("avatar-image".into()).spawn(move || {let _=tx.send(stage_avatar(&src,&dest));}) {
                         Ok(_)=>self.writing=Some(rx),
                         Err(e)=>return Some(Err(short(&e.to_string()))),
                     }
@@ -41,7 +42,7 @@ impl Pending {
             }
         }
         match self.writing.as_ref()?.try_recv() {
-            Ok(result)=>Some(result.map(|()|true)),
+            Ok(result)=>Some(result.map(Some)),
             Err(std::sync::mpsc::TryRecvError::Empty)=>None,
             Err(_)=>Some(Err("picture processing stopped".into())),
         }
@@ -74,6 +75,7 @@ pub fn folder(window: &winit::window::Window, title: &str) -> Result<Picker, Str
     Ok(Picker { dialog: platform::Dialog::open(window, title, Kind::Folder)? })
 }
 pub fn file(window: &winit::window::Window, title: &str) -> Result<Picker, String> {
+    if crate::background_check::enabled() { crate::background_check::refuse("choose file"); }
     Ok(Picker { dialog: platform::Dialog::open(window, title, Kind::File)? })
 }
 
@@ -83,6 +85,8 @@ pub fn save_as(window: &winit::window::Window, title: &str, dir: PathBuf, name: 
 }
 
 pub fn image_file(window: &winit::window::Window, title: &str, dest: PathBuf) -> Result<Pending,String> {
+    // Keys and AccessKit can reach this chooser without the pickavatar verb.
+    if crate::background_check::enabled() { crate::background_check::refuse("choose profile photo"); }
     Ok(Pending{dialog:Some(platform::Dialog::open(window,title,Kind::Picture)?),writing:None,dest})
 }
 
@@ -225,6 +229,15 @@ pub fn write_square_png(src: &Path, dest: &Path, side: u32) -> Result<(), String
     Ok(())
 }
 
+fn stage_avatar(src: &Path, dest: &Path) -> Result<tempfile::TempPath, String> {
+    // Same filesystem as the final path so accepting the preview is atomic.
+    let dir = dest.parent().unwrap_or(Path::new("."));
+    std::fs::create_dir_all(dir).map_err(|e| short(&e.to_string()))?;
+    let staged = tempfile::NamedTempFile::new_in(dir).map_err(|e| short(&e.to_string()))?.into_temp_path();
+    write_avatar(src, &staged)?;
+    Ok(staged)
+}
+
 /// The same, at the size the avatar is kept at.
 pub fn write_avatar(src: &Path, dest: &Path) -> Result<(), String> {
     write_square_png(src, dest, SIDE)
@@ -246,6 +259,22 @@ fn short(e: &str) -> String {
 mod tests {
     use super::*;
     use image::GenericImageView;
+
+    #[test]
+    fn cancelled_avatar_preview_preserves_the_saved_photo() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("choice.png");
+        let dst = dir.path().join("avatar.png");
+        image::RgbaImage::from_pixel(24, 24, image::Rgba([10, 20, 30, 255])).save(&src).unwrap();
+        std::fs::write(&dst, b"old photo").unwrap();
+        let staged = stage_avatar(&src, &dst).unwrap();
+        let path = staged.to_path_buf();
+        drop(staged);
+        assert!(!path.exists());
+        assert_eq!(std::fs::read(&dst).unwrap(), b"old photo");
+        stage_avatar(&src, &dst).unwrap().persist(&dst).unwrap();
+        assert_eq!(image::open(&dst).unwrap().dimensions(), (SIDE, SIDE));
+    }
 
     #[test]
     fn a_wide_picture_comes_back_square() {

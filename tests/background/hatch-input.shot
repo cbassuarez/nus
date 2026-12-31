@@ -1,0 +1,35 @@
+settingsat 7
+assertsection 7
+hatchwork
+wait 500
+hatchassertvisible true
+hatchmenu new
+wait 650
+asserthatchzoom 100
+hatchkey esc
+assertsection 7
+hatchmenu zoom
+asserthatchzoom 110
+hatchwork
+wait 250
+hatchmenu zoom
+asserthatchzoom 110
+hatchmenu close
+hatchmenu zoom
+wait 500
+hatchassertvisible false
+asserthatchzoom 110
+assertsection 7
+key esc
+boardfixture
+board
+key 3
+hatchterminal
+wait 500
+hatchkey 9
+hatchkey 8
+assertboard filter=3
+hatchcheckblur
+wait 500
+hatchassertvisible false
+assertboard filter=3

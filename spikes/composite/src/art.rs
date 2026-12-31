@@ -994,7 +994,11 @@ impl App {
             API,
             TEMPLATE
         );
-        self.ask_send_task("an art for the prompt · the canvas is described, a luau file comes back", &task);
+        if !self.ask_send_task("an art for the prompt · the canvas is described, a luau file comes back", &task) {
+            self.layout();
+            self.notice_problem("Art request held", "Finish your draft or choose an available assistant first.");
+            return;
+        }
         if let Some(ask) = self.ask_term().and_then(|t| t.ask.as_mut()) {
             ask.art = true;
         }

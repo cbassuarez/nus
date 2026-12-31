@@ -1,10 +1,6 @@
-//! Start: the modal that greets a launch — the icon's band completes one
-//! orbit as the panel rises — with the last session to restore and recent
-//! pages and shells to pick from. Esc starts fresh. The planet icon in the
-//! header calls it up later. Also: the session and recent files it reads,
-//! and the optional startup sound (off by default).
-
-use std::time::Instant;
+//! Start is the recent-items picker on an empty browser-first prompt.
+//! The optional launch Atlas is a separate surface in orrery_ui.rs.
+//! This module also stores sessions and recent items.
 
 use nus_render::text::icons;
 use nus_render::theme::metric as m;
@@ -13,7 +9,7 @@ use winit::event::{ElementState, MouseButton};
 use winit::keyboard::{Key as WKey, NamedKey};
 
 use crate::anim::{base, Anim};
-use crate::app::{Caps, App, Pane};
+use crate::app::{App, Pane};
 
 // ── Session and recent ───────────────────────────────────────────────────
 
@@ -274,80 +270,137 @@ pub fn save_recent(list: &[Recent]) {
 pub struct Start {
     pub input: String,
     pub sel: usize,
-    pub opened: Instant,
-    pub rise: Anim,
-    /// Row rects from the last frame.
-    pub rows: Vec<Rect>,
+    cur: crate::field::Cursor,
+    rise: Anim,
+    // Snapshot the choices once. A newly visited page or a held shell
+    // exiting between paint and Enter must not change the chosen action.
+    choices: Vec<(StartRow, String, String)>,
+    matches: Vec<usize>,
+    pub(crate) panel: Option<Rect>,
+    close: Option<Rect>,
+    pub(crate) field: Option<(Rect, f32)>,
+    pub(crate) rows: Vec<(Rect, usize)>,
+    pages: Vec<(Rect, usize)>,
 }
 
 #[derive(Clone, Debug)]
-pub enum StartRow {
+enum StartRow {
     Restore,
     Recent(Saved),
-    /// A held shell still running, with no tab: attach.
     Held(nus_pty::hold::Info),
-    Fresh,
+}
+
+fn recent_text(item: &Saved) -> (String, String) {
+    match item {
+        Saved::Shell { profile } => (profile.clone(), "Shell".into()),
+        Saved::Ports => ("Ports".into(), "Local servers".into()),
+        Saved::Downloads => ("Downloads".into(), "Files".into()),
+        Saved::File { path } | Saved::Layout { path } => {
+            let file = std::path::Path::new(path);
+            let name = file.file_name().and_then(|s| s.to_str()).unwrap_or(path);
+            if matches!(item, Saved::Layout { .. }) {
+                (name.trim_end_matches(".nus.luau").to_string(), "Layout".into())
+            } else {
+                let dir = file.parent().and_then(|p| p.file_name()).and_then(|d| d.to_str()).unwrap_or("File");
+                (name.to_string(), dir.to_string())
+            }
+        }
+        Saved::Page { url, title } => {
+            let parsed = url::Url::parse(url).ok();
+            let host = parsed.as_ref().and_then(|u| u.host_str()).unwrap_or("").trim_start_matches("www.");
+            let name = if title.trim().is_empty() {
+                if host.is_empty() { "Untitled page" } else { host }
+            } else { title.trim() };
+            let detail = if host.is_empty() || name == host { "Page" } else { host };
+            (name.to_string(), detail.to_string())
+        }
+    }
+}
+
+impl Start {
+    fn new(choices: Vec<(StartRow, String, String)>) -> Self {
+        Self {
+            input: String::new(), sel: 0, cur: Default::default(), rise: Anim::at(0.0),
+            matches: (0..choices.len()).collect(), choices,
+            panel: None, close: None, field: None, rows: Vec::new(), pages: Vec::new(),
+        }
+    }
+
+    fn filter(&mut self) {
+        let q = self.input.trim().to_lowercase();
+        let hit = |s: &str| q.is_empty() || s.to_lowercase().contains(&q);
+        self.matches = self.choices.iter().enumerate().filter_map(|(i, (action, name, detail))| {
+            let extra = match action {
+                StartRow::Recent(Saved::Page { url, .. }) => url.as_str(),
+                StartRow::Recent(Saved::File { path } | Saved::Layout { path }) => path.as_str(),
+                StartRow::Held(_) => "held shell",
+                _ => "",
+            };
+            (hit(name) || hit(detail) || hit(extra)).then_some(i)
+        }).collect();
+        self.sel = 0;
+        self.rows.clear();
+        self.pages.clear();
+    }
+
+    fn step(&mut self, down: bool, wrap: bool) {
+        let end = self.matches.len().saturating_sub(1);
+        self.sel = match (down, wrap) {
+            (true, true) if self.sel == end => 0,
+            (false, true) if self.sel == 0 => end,
+            (true, _) => (self.sel + 1).min(end),
+            (false, _) => self.sel.saturating_sub(1),
+        };
+    }
+
+    fn selected(&self) -> Option<&StartRow> {
+        self.matches.get(self.sel).map(|&i| &self.choices[i].0)
+    }
 }
 
 impl App {
-    /// Rows the modal offers, filtered by what is typed.
-    fn start_rows(&self) -> Vec<(StartRow, String, String)> {
-        let q = self.start.as_ref().map(|s| s.input.to_lowercase()).unwrap_or_default();
-        let hit = |s: &str| q.is_empty() || s.to_lowercase().contains(&q);
-        let mut rows = Vec::new();
-        if let Some(sess) = &self.last_session {
-            if !sess.tabs.is_empty() && hit("restore last session") {
-                rows.push((StartRow::Restore, "restore last session".to_string(), sess.summary()));
+    pub fn open_start(&mut self) {
+        if crate::private::enabled() { return; }
+        self.palette = None;
+        let mut choices = Vec::new();
+        if let Some(session) = &self.last_session {
+            let count = session.tabs.iter().filter(|t| !t.anchor && !t.hatch && t.left.is_some()).count();
+            if count > 0 && !self.atlas_used && !self.restores_at_launch() {
+                let detail = format!("{count} tab{}", if count == 1 { "" } else { "s" });
+                choices.push((StartRow::Restore, "Restore last session".into(), detail));
             }
         }
-        // Shells still running in their holders, with no tab of ours.
         for info in self.held_loose() {
             let title = format!("{} · still running", info.program);
-            let detail = info.cwd.clone().unwrap_or_else(|| "held".into());
-            if hit(&title) || hit(&detail) || hit("held") {
-                rows.push((StartRow::Held(info), title, detail));
-            }
+            let detail = info.cwd.clone().unwrap_or_else(|| "Held shell".into());
+            choices.push((StartRow::Held(info), title, detail));
         }
+        let mut seen = std::collections::HashSet::new();
         for r in &self.recent {
-            let (title, detail) = match &r.item {
-                Saved::Shell { profile } => (profile.clone(), "shell".to_string()),
-                Saved::File { path } => (std::path::Path::new(path).file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(), "file".to_string()),
-                Saved::Ports => ("ports".to_string(), "board".to_string()),
-            Saved::Downloads => ("downloads".into(), "files".into()),
-                Saved::Layout { path } => (std::path::Path::new(path).file_name().map(|s| s.to_string_lossy().trim_end_matches(".nus.luau").to_string()).unwrap_or_default(), "layout".to_string()),
-                Saved::Page { url, title } => {
-                    let host = url.split("//").nth(1).unwrap_or(url).split('/').next().unwrap_or("").trim_start_matches("www.").to_string();
-                    (if title.is_empty() { host.clone() } else { title.clone() }, host)
-                }
+            let key = match &r.item {
+                Saved::Shell { profile } => profile.as_str(),
+                Saved::Page { url, .. } => url.as_str(),
+                Saved::File { path } | Saved::Layout { path } => path.as_str(),
+                _ => "",
             };
-            if hit(&title) || hit(&detail) {
-                rows.push((StartRow::Recent(r.item.clone()), title, detail));
-            }
-            if rows.len() >= 9 {
-                break;
-            }
+            if !seen.insert((std::mem::discriminant(&r.item), key)) { continue; }
+            let (title, detail) = recent_text(&r.item);
+            choices.push((StartRow::Recent(r.item.clone()), title, detail));
         }
-        rows.push((StartRow::Fresh, "start fresh".to_string(), "a new shell".to_string()));
-        rows
-    }
-
-    pub fn open_start(&mut self) {
-        self.palette = None;
-        self.start = Some(Start { input: String::new(), sel: 0, opened: crate::clock::now(), rise: Anim::at(0.0), rows: Vec::new() });
-        if let Some(s) = self.start.as_mut() {
-            s.rise.replay(0.0, 1.0, self.motion.dur(base::PALETTE) * 2.5);
-        }
+        let mut state = Start::new(choices);
+        state.rise.replay(0.0, 1.0, self.motion.dur(base::PALETTE));
+        self.start = Some(state);
         self.dirty = true;
     }
 
     fn start_commit(&mut self) {
-        let Some(s) = self.start.as_ref() else { return };
-        let rows = self.start_rows();
-        let Some((row, _, _)) = rows.get(s.sel) else { return };
-        let row = row.clone();
+        let Some(row) = self.start.as_ref().and_then(Start::selected).cloned() else { return };
         self.start = None;
         match row {
-            StartRow::Restore => self.restore_session(),
+            StartRow::Restore => {
+                self.atlas_used = true;
+                self.restore_session();
+            }
             StartRow::Recent(Saved::Page { url, .. }) => self.open_url(&url, true),
             StartRow::Recent(Saved::File { path }) => self.open_file(std::path::Path::new(&path), false),
             StartRow::Recent(Saved::Ports) => self.expand_board(),
@@ -358,7 +411,6 @@ impl App {
                 self.new_tab(idx);
             }
             StartRow::Held(info) => self.attach_held(info),
-            StartRow::Fresh => {}
         }
         self.dirty = true;
     }
@@ -646,54 +698,54 @@ impl App {
     }
 
     pub fn start_key(&mut self, ev: &crate::app::KeyIn) -> bool {
-        let mods = self.mods;
         let Some(s) = self.start.as_mut() else { return false };
-        if ev.state != ElementState::Pressed {
-            return true;
-        }
-        // The line's own editing: typing, erasing, paste, copy (field.rs).
-        let took = crate::field::edit(&mut s.input, ev, mods, 2000);
-        if took.changed() {
-            s.sel = 0;
-        }
-        if took.taken() {
-            self.dirty = true;
-            return true;
-        }
-        let shift = mods.shift_key();
+        if ev.state != ElementState::Pressed { return true; }
+        self.dirty = true;
+        let took = crate::field::edit_at(&mut s.input, &mut s.cur, ev, self.mods, 2000);
+        if took.changed() { s.filter(); }
+        if took.taken() { return true; }
         match &ev.logical_key {
-            WKey::Named(NamedKey::Escape) => {
-                // Persistent at launch: Esc only clears the filter.
-                if self.behavior.atlas == crate::settings::AtlasMode::Persistent && !self.atlas_used {
-                    s.input.clear();
-                } else {
+            WKey::Named(NamedKey::Escape) if !ev.repeat => {
+                if s.input.is_empty() {
+                    self.page_menu_keys.insert(ev.physical_key);
                     self.start = None;
+                } else {
+                    s.input.clear();
+                    s.cur = Default::default();
+                    s.filter();
                 }
             }
-            WKey::Named(NamedKey::Enter) => {
-                self.atlas_used = true;
-                self.start_commit()
+            WKey::Named(NamedKey::Enter) if !ev.repeat && s.selected().is_some() => {
+                self.page_menu_keys.insert(ev.physical_key);
+                self.start_commit();
             }
-            // Tab walks the rows like the arrows; Shift+Tab back.
-            WKey::Named(NamedKey::ArrowDown) | WKey::Named(NamedKey::Tab) if !(shift && matches!(ev.logical_key, WKey::Named(NamedKey::Tab))) => s.sel += 1,
-            WKey::Named(NamedKey::ArrowUp) | WKey::Named(NamedKey::Tab) => s.sel = s.sel.saturating_sub(1),
+            WKey::Named(NamedKey::ArrowDown) => s.step(true, false),
+            WKey::Named(NamedKey::ArrowUp) => s.step(false, false),
+            WKey::Named(NamedKey::Tab) => s.step(!self.mods.shift_key(), true),
             _ => {}
         }
-        self.dirty = true;
         true
     }
 
     pub fn start_mouse(&mut self, button: MouseButton, state: ElementState, x: f32, y: f32) -> bool {
         let Some(s) = self.start.as_ref() else { return false };
-        if state != ElementState::Pressed || button != MouseButton::Left {
-            return true;
-        }
-        if let Some(i) = s.rows.iter().position(|r| r.contains(x, y)) {
-            if let Some(st) = self.start.as_mut() {
-                st.sel = i;
-            }
+        if state != ElementState::Pressed || button != MouseButton::Left { return true; }
+        if let Some(&(_, i)) = s.rows.iter().find(|(r, _)| r.contains(x, y)) {
+            self.start.as_mut().unwrap().sel = i;
             self.start_commit();
-        } else {
+        } else if let Some(&(_, i)) = s.pages.iter().find(|(r, _)| r.contains(x, y)) {
+            self.start.as_mut().unwrap().sel = i;
+        } else if let Some((_, origin)) = s.field.filter(|(r, _)| r.contains(x, y)) {
+            let style = self.ui();
+            let prefix = |i| self.fonts.measure_as_is(style, &s.input[..crate::field::byte_at(&s.input, i)]);
+            let (mut lo, mut hi) = (0, s.input.chars().count());
+            while lo < hi {
+                let mid = (lo + hi) / 2;
+                if x - origin > (prefix(mid) + prefix(mid + 1)) / 2.0 { lo = mid + 1; } else { hi = mid; }
+            }
+            let s = self.start.as_mut().unwrap();
+            s.cur.move_to(&s.input, lo, self.mods.shift_key());
+        } else if s.panel.is_some_and(|r| !r.contains(x, y)) || s.close.is_some_and(|r| r.contains(x, y)) {
             self.start = None;
         }
         self.dirty = true;
@@ -708,121 +760,156 @@ impl App {
         scene.outline(r,self.px(m::FLOATING),ink);
     }
 
-    /// Draw the modal: masthead with the orbiting band, the typed line,
-    /// the rows, and a foot with the keys.
     pub fn draw_start(&mut self, scene: &mut Scene) {
-        let Some(st) = self.start.as_ref() else { return };
+        let Some(mut st) = self.start.take() else { return };
         let (w, h) = (self.target.size.0 as f32, self.target.size.1 as f32);
-        let t: Theme = self.theme.clone();
-        let ink = t.ink;
+        let t = self.theme.clone();
+        let (ui, strong) = (self.ui(), self.ui_strong());
+        let dim = Style { color: t.dim, ..self.label() };
+        let pad = self.px(16.0).min(w * 0.05).min(h * 0.05);
+        let width = self.px(560.0).min(w - pad * 2.0);
+        let gap = self.px(10.0);
+        let icon = self.px(16.0);
+        let line = self.px(48.0).max(ui.px + gap * 2.0);
+        let foot = self.px(36.0).max(dim.px + gap * 2.0);
+        let row = self.px(38.0).max(ui.px + gap * 2.0);
+        let capacity = (((h - pad * 2.0 - line - foot) / row).floor() as usize).clamp(1, 9);
+        let page = st.sel / capacity * capacity;
+        let end = (page + capacity).min(st.matches.len());
+        let height = |n: usize| line + foot + n.clamp(1, capacity) as f32 * row;
+        // Keep the field still while results come and go below it.
+        let top = ((h - height(st.choices.len())) * 0.38).max(pad);
         let rise = st.rise.value();
-        let label = self.label();
-        let strong = self.label_strong();
-        let ui = self.ui();
-        let ui_strong = self.ui_strong();
-        let dim = Style { color: t.dim, ..label };
-        let rows = self.start_rows();
-        let sel = st.sel.min(rows.len().saturating_sub(1));
-
+        let bh = height(end - page);
+        let y = (top + (1.0 - rise) * gap).min(h - pad - bh).max(pad);
+        let r = Rect::new(((w - width) / 2.0).round(), y.round(), width, bh);
+        st.panel = Some(r);
+        st.rows.clear();
+        st.pages.clear();
         scene.layer(None);
         scene.rect(Rect::new(0.0, 0.0, w, h), Theme::with_alpha(t.scrim, t.scrim[3] * rise));
-        let pw = self.px(560.0).min(w - 2.0 * self.px(16.0));
-        let head_h = self.px(56.0);
-        let line_h = self.px(14.0) * 2.0 + self.px(16.0) + self.px(2.0);
-        let row_h = self.px(10.0) * 2.0 + self.px(m::UI_PX) + self.px(m::HAIRLINE);
-        let foot_h = self.px(8.0) * 2.0 + self.px(m::LABEL_PX) + self.px(2.0);
-        let bh = head_h + line_h + row_h * rows.len() as f32 + foot_h;
-        let bx = ((w - pw) / 2.0).round();
-        let by = ((h - bh) * 0.38).round() + (1.0 - rise) * self.px(14.0);
-        let r = Rect::new(bx, by, pw, bh);
-        self.draw_atlas_frame(scene,r,1.0);
+        self.draw_atlas_frame(scene, r, 1.0);
 
-        // Header: the planet, the word, and what last time held.
-        let isz = self.px(18.0);
-        let hx = r.x + self.px(18.0);
-        self.fonts.draw_icon(scene, icons::PLANET, isz, hx, r.y + (head_h - isz) / 2.0, self.surface.signal);
-        let big = Style { font: self.f.wordmark, px: self.px(26.0), color: ink, tracking: 0.0 };
-        let ww = self.fonts.draw(scene, big, hx + isz + self.px(12.0), r.y + head_h / 2.0 + self.px(9.0), "atlas");
-        let greet = match &self.last_session {
-            Some(s) if !s.tabs.is_empty() => format!("LAST TIME · {}", s.summary().caps()),
-            _ => "LAST SESSION · RECENT PAGES AND SHELLS".to_string(),
-        };
-        let gx = hx + isz + self.px(12.0) + ww + self.px(16.0);
-        self.fonts.draw(scene, dim, gx, r.y + head_h / 2.0 + self.px(4.0), &self.fit(dim, &greet, r.right() - self.px(18.0) - gx));
-        scene.hline(r.x, r.y + head_h - self.px(2.0), r.w, self.px(2.0), ink);
+        let close = Rect::new(r.right() - line, r.y, line, line);
+        st.close = Some(close);
+        let inset = (line - icon) / 2.0;
+        self.fonts.draw_icon(scene, icons::SEARCH, icon, r.x + pad, r.y + inset, t.ink);
+        self.fonts.draw_icon(scene, icons::CLOSE, icon, close.x + inset, close.y + inset, t.ink);
+        let x = r.x + pad + icon + gap;
+        let field = Rect::new(x, r.y, (close.x - x).max(1.0), line);
+        let base = r.y + line * 0.5 + ui.px * 0.35;
+        let prefix = |i| self.fonts.measure_as_is(ui, &st.input[..crate::field::byte_at(&st.input, i)]);
+        let caret = prefix(st.cur.at(&st.input));
+        let origin = x - (caret + gap - field.w).max(0.0);
+        st.field = Some((field, origin));
+        scene.layer(Some(field));
+        if let Some((a, b)) = st.cur.range(&st.input) {
+            scene.rect(Rect::new(origin + prefix(a), r.y + inset * 0.5, prefix(b) - prefix(a), line - inset),
+                Theme::with_alpha(self.surface.signal, 0.35));
+        }
+        if st.input.is_empty() {
+            let placeholder = self.fit(ui, "Search recent items", field.w - gap);
+            self.fonts.draw(scene, Style { color: t.dim, ..ui }, x + self.px(3.0), base, &placeholder);
+        } else {
+            self.fonts.draw_as_is(scene, ui, origin, base, &st.input);
+        }
+        self.draw_line_caret(scene, origin + caret, base, ui.px, 1.0, self.last_key);
+        scene.layer(Some(r));
+        scene.hline(r.x, r.y + line - self.px(2.0), width, self.px(2.0), t.ink);
+        if st.matches.is_empty() {
+            let message = if st.choices.is_empty() { "No recent items yet" } else { "No matching items" };
+            let shown = self.fit(ui, message, width - pad * 2.0);
+            self.fonts.draw(scene, Style { color: t.dim, ..ui }, r.x + pad, base + row, &shown);
+        }
 
-        // Typed line.
-        let ly = r.y + head_h;
-        let base_y = ly + self.px(14.0) + self.px(16.0);
-        let big_in = Style { font: self.f.ui, px: self.px(16.0), color: ink, tracking: 0.0 };
-        let shown = if st.input.is_empty() { "type to filter · Enter opens · Esc starts fresh".to_string() } else { st.input.clone() };
-        let st_in = if st.input.is_empty() { Style { color: t.dim, ..big_in } } else { big_in };
-        let tw = self.fonts.draw(scene, st_in, r.x + self.px(18.0), base_y, &shown);
-        let caret_x = r.x + self.px(18.0) + if st.input.is_empty() { 0.0 } else { tw + self.px(2.0) };
-        self.draw_line_caret(scene, caret_x, base_y, big_in.px, 1.0, self.last_key);
-        scene.hline(r.x, ly + line_h - self.px(2.0), r.w, self.px(2.0), ink);
-
-        // Rows.
-        let mut y = ly + line_h;
-        let mut rects = Vec::new();
-        for (i, (row, title, detail)) in rows.iter().enumerate() {
-            let on = i == sel;
-            let (fg, bg) = if on { (t.paper, Some(ink)) } else { (ink, None) };
-            if let Some(bg) = bg {
-                scene.rect(Rect::new(r.x, y, r.w, row_h), bg);
-            }
-            let icon = match row {
+        for i in page..end {
+            let (action, title, detail) = &st.choices[st.matches[i]];
+            let area = Rect::new(r.x, r.y + line + (i - page) as f32 * row, width, row);
+            st.rows.push((area, i));
+            let on = i == st.sel;
+            let fg = if on { t.paper } else { t.ink };
+            if on { scene.rect(area, t.ink); }
+            else if area.contains(self.mouse.0, self.mouse.1) { scene.rect(area, t.tint); }
+            let glyph = match action {
                 StartRow::Restore => icons::HISTORY,
                 StartRow::Recent(Saved::Page { .. }) => icons::GLOBE,
-                StartRow::Recent(Saved::Shell { .. }) => icons::TERMINAL,
+                StartRow::Recent(Saved::Shell { .. }) | StartRow::Held(_) => icons::TERMINAL,
                 StartRow::Recent(Saved::File { .. }) => icons::CODE,
                 StartRow::Recent(Saved::Ports) => icons::PORTS,
-            StartRow::Recent(Saved::Downloads) => icons::DOWNLOAD,
+                StartRow::Recent(Saved::Downloads) => icons::DOWNLOAD,
                 StartRow::Recent(Saved::Layout { .. }) => icons::STACK,
-                StartRow::Held(_) => icons::TERMINAL,
-                StartRow::Fresh => icons::PLUS,
             };
-            let base_r = y + self.px(10.0) + self.px(m::UI_PX) - self.px(3.0);
-            let mut x = r.x + self.px(18.0);
-            self.fonts.draw_icon(scene, icon, self.px(16.0), x, base_r - self.px(16.0) + self.px(3.0), fg);
-            x += self.px(16.0) + self.px(12.0);
-            let ds = Style { color: if on { Theme::with_alpha(t.paper, 0.7) } else { t.dim }, ..label };
-            let dw = if detail.is_empty() { 0.0 } else { self.fonts.measure(ds, &detail.caps()) + self.px(12.0) };
-            let st_row = if matches!(row, StartRow::Restore) { Style { color: fg, ..ui_strong } } else { Style { color: fg, ..ui } };
-            let tfit = self.fit(st_row, title, r.right() - self.px(18.0) - dw - x);
-            self.fonts.draw(scene, st_row, x, base_r, &tfit);
-            if !detail.is_empty() {
-                self.fonts.draw(scene, ds, r.right() - self.px(18.0) - dw + self.px(12.0), base_r, &detail.caps());
+            let cy = area.y + row * 0.5;
+            self.fonts.draw_icon(scene, glyph, icon, r.x + pad, cy - icon * 0.5, fg);
+            let room = (r.right() - pad - x).max(0.0);
+            let ds = Style { color: if on { t.paper } else { t.dim }, ..dim };
+            let detail = self.fit_as_is(ds, detail, room * 0.4);
+            let dw = self.fonts.measure_as_is(ds, &detail);
+            let ty = Style { color: fg, ..if matches!(action, StartRow::Restore) { strong } else { ui } };
+            let title = self.fit_as_is(ty, title, (room - dw - gap).max(0.0));
+            self.fonts.draw_as_is(scene, ty, x, cy + ty.px * 0.35, &title);
+            self.fonts.draw_as_is(scene, ds, r.right() - pad - dw, cy + ds.px * 0.35, &detail);
+        }
+
+        let fy = r.bottom() - foot;
+        scene.hline(r.x, fy, width, self.px(m::HAIRLINE), t.ink);
+        let base = fy + foot * 0.5 + dim.px * 0.35;
+        let mut right = r.right() - pad;
+        if st.matches.len() > capacity {
+            for (glyph, dest) in [(icons::FORWARD, (end < st.matches.len()).then_some(end)),
+                                  (icons::BACK, page.checked_sub(capacity))] {
+                let hit = Rect::new(right - foot, fy, foot, foot);
+                if let Some(i) = dest { st.pages.push((hit, i)); }
+                let color = if dest.is_some() { t.ink } else { t.dim };
+                self.fonts.draw_icon(scene, glyph, icon, hit.x + (foot - icon) * 0.5, fy + (foot - icon) * 0.5, color);
+                right -= foot;
             }
-            if !on {
-                scene.hline(r.x, y + row_h - self.px(m::HAIRLINE), r.w, self.px(m::HAIRLINE), t.tint);
-            }
-            rects.push(Rect::new(r.x, y, r.w, row_h));
-            y += row_h;
+            let count = format!("{} / {}", st.sel + 1, st.matches.len());
+            right -= self.fonts.measure(dim, &count);
+            self.fonts.draw(scene, dim, right, base, &count);
+            right -= gap;
         }
-        // Foot.
-        let fb = y + self.px(8.0) + self.px(m::LABEL_PX);
-        let mut x = r.x + self.px(18.0);
-        for (k, v) in [("ENTER", "OPEN"), ("ESC", "FRESH"), ("↑↓", "MOVE")] {
-            x += self.fonts.draw(scene, strong, x, fb, k) + self.px(6.0);
-            x += self.fonts.draw(scene, dim, x, fb, v) + self.px(16.0);
-        }
-        let note = match self.behavior.atlas {
-            crate::settings::AtlasMode::Planet => "THE PLANET BRINGS IT BACK",
-            crate::settings::AtlasMode::AtLaunch => "AT LAUNCH · OFF IN START/NEW TAB",
-            crate::settings::AtlasMode::Persistent => "PICK ONE TO CONTINUE",
-        };
-        let nw = self.fonts.measure(dim, note);
-        self.fonts.draw(scene, dim, r.right() - self.px(18.0) - nw, fb, note);
-        if let Some(st) = self.start.as_mut() {
-            st.rows = rects;
-        }
+        let esc = if st.input.is_empty() { "Esc Close" } else { "Esc Clear" };
+        let hint = format!("↑↓ Move    Enter Open    {esc}");
+        let room = right - r.x - pad;
+        let hint = if !st.matches.is_empty() && self.fonts.measure(dim, &hint) <= room { &hint } else { esc };
+        if self.fonts.measure(dim, hint) <= room { self.fonts.draw(scene, dim, r.x + pad, base, hint); }
+        scene.layer(None);
+        self.dirty |= st.rise.active();
+        self.start = Some(st);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn start_filter_never_commits_an_unseen_row() {
+        let mut picker = Start::new(vec![
+            (StartRow::Restore, "Restore last session".into(), "3 tabs".into()),
+            (StartRow::Recent(Saved::File { path: "/project-a/report.md".into() }), "report.md".into(), "project-a".into()),
+        ]);
+        for _ in 0..12 { picker.step(true, false); }
+        assert_eq!(picker.sel, 1);
+        picker.step(true, true);
+        assert_eq!(picker.sel, 0);
+        picker.step(false, true);
+        assert_eq!(picker.sel, 1);
+        picker.input = " PROJECT-A/REPORT ".into();
+        picker.filter();
+        assert!(matches!(picker.selected(), Some(StartRow::Recent(Saved::File { .. }))));
+        picker.input = "missing".into();
+        picker.filter();
+        picker.step(true, true);
+        assert!(picker.selected().is_none());
+    }
+
+    #[test]
+    fn start_untitled_pages_do_not_repeat_hosts_or_show_url_credentials() {
+        let page = Saved::Page { url: "https://user:secret@www.example.com/work".into(), title: String::new() };
+        assert_eq!(recent_text(&page), ("example.com".into(), "Page".into()));
+    }
 
     #[test]
     fn session_json_roundtrip() {

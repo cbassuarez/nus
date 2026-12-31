@@ -13,17 +13,15 @@
 //!
 //! Back on a page with nowhere to go closes a tab that was opened onto
 //! that page — a link's new tab, a popup, one from the prompt, a new tab
-//! (its page or the Home it shows) — and returns to the tab before it, the
-//! way a browser does. Only then: a
-//! page that may have history (Chromium's answer trails navigations, so
-//! nus counts the page's moves itself) goes back, and a tab whose history
-//! was lost to sleep or a restart stays.
+//! (its page or the Home it shows) — and returns to its opener. A page
+//! that may have history goes back first. A tab whose history was lost
+//! to sleep or a restart stays.
 
 use std::time::{Duration, Instant};
 
 use nus_render::{Rect, Scene};
 
-use crate::app::{fade, App, Pane, Tab, WebPane};
+use crate::app::{fade, App, Closed, Pane, Tab, WebPane};
 use crate::settings::SwipeLook;
 
 /// How long after the last movement the overlay lingers.
@@ -102,13 +100,86 @@ impl Swipe {
     }
 }
 
-/// Back on this tab's first page closes it: a tab opened onto that page
-/// (or a new tab), on its own, not pinned, and not the last.
-pub(crate) fn closes_on_back(tab: &Tab, right: bool, tabs: usize) -> bool {
-    tab.closes_on_back && !right && tab.right.is_none() && !tab.pinned && !tab.hatch && tabs > 1
+/// Resolve only live sidebar tabs. An explicit opener wins over MRU and
+/// its disappearance is not permission to close to an unrelated tab.
+fn return_tab(opener: Option<u64>, mut candidates: impl Iterator<Item = (usize, u64)>) -> Option<usize> {
+    candidates.find(|&(_, id)| opener.is_none_or(|target| id == target)).map(|(i, _)| i)
 }
 
 impl App {
+    fn back_target(&self, i: usize, require_opener: bool) -> Option<usize> {
+        let tab = self.tabs.get(i)?;
+        let opener = match &tab.left {
+            Pane::Web(w) => w.tab.shared.borrow().opener_tab,
+            _ => None,
+        };
+        let candidates = self.mru.iter().copied().chain(0..self.tabs.len()).filter_map(|j| {
+            let t = self.tabs.get(j)?;
+            (i != j && !t.hatch && t.peek.is_none()).then_some((j, t.id))
+        });
+        // If the opener disappears during an asynchronous close the page
+        // has already gone, so choose another visible tab.
+        return_tab(opener, candidates.clone()).or_else(|| {
+            if require_opener { None } else { return_tab(None, candidates) }
+        })
+    }
+
+    pub(crate) fn closes_on_back(&self, tab: &Tab, right: bool) -> bool {
+        if right || tab.right.is_some() || tab.held_right.is_some() || tab.pinned || tab.hatch || tab.peek.is_some() {
+            return false;
+        }
+        let linked = matches!(&tab.left, Pane::Web(w) if w.tab.shared.borrow().opener_tab.is_some());
+        (linked || tab.closes_on_back) && self.back_target(self.active, true).is_some()
+    }
+
+    /// A swipe is a request to leave this page only. Chromium completes
+    /// asynchronously via take_away_gone_pages, possibly after a Leave
+    /// dialog. A cancelled request leaves the page and selection intact.
+    fn request_back_close(&mut self) {
+        let i = self.active;
+        if self.settings_view.is_some() { return; }
+        if let Pane::Web(w) = &self.tabs[i].left {
+            {
+                let s = w.tab.shared.borrow();
+                if s.closing || s.gone || s.dialog.is_some() { return; }
+            }
+            if !w.tab.ask_to_close() { return; }
+        }
+        self.finish_page_close(i);
+    }
+
+    /// A lone page closed, synchronously or via Chromium. Never expand
+    /// the target to the selection or stack. Resolve the opener now since
+    /// the user can move, close, or switch tabs while the page unloads.
+    pub(crate) fn finish_page_close(&mut self, i: usize) {
+        let target = self.back_target(i, false);
+        let active = self.active == i;
+        self.anchor_release(i);
+        if let Some(next) = target {
+            let tab = self.tabs.remove(i);
+            self.tile_forget(tab.id);
+            if let Pane::Web(w) = &tab.left {
+                self.closed.push(Closed::Web(w.tab.shared.borrow().url.clone()));
+            }
+            for child in self.tabs.iter_mut().filter(|t| t.parent == Some(tab.id)) {
+                child.parent = tab.parent;
+            }
+            self.tab_removed(i);
+            if active {
+                self.activate_without_pip(if next > i { next - 1 } else { next });
+            } else if self.active > i {
+                self.active -= 1;
+            }
+            self.play_event("tab.close");
+        } else {
+            let tab = &mut self.tabs[i];
+            tab.left = Pane::Home(crate::home::HomePane::new());
+            tab.closes_on_back = false;
+        }
+        self.layout();
+        self.dirty = true;
+    }
+
     /// BACK & FORWARD · SWIPE DISTANCE, in logical px.
     pub(crate) fn swipe_reach(&self) -> f32 {
         (self.behavior.swipe_reach as f32).clamp(80.0, 400.0)
@@ -121,7 +192,7 @@ impl App {
         let Some(Pane::Web(w)) = pane else { return Dest::Nowhere };
         match back {
             true if w.tab.may_go_back() => Dest::Back,
-            true if closes_on_back(tab, right, self.tabs.len()) => Dest::CloseTab,
+            true if self.closes_on_back(tab, right) => Dest::CloseTab,
             false if w.tab.can_go_forward() => Dest::Forward,
             _ => Dest::Nowhere,
         }
@@ -132,12 +203,14 @@ impl App {
     pub(crate) fn tend_swipe(&mut self) {
         let now = crate::clock::now();
         let mut steps = Vec::new();
+        let blocked = self.settings_view.is_some() || self.palette.is_some();
         let Some(tab) = self.tabs.get_mut(self.active) else { return };
         for (right, p) in std::iter::once((false, &mut tab.left)).chain(tab.right.as_mut().map(|p| (true, p))) {
             let Pane::Web(w) = p else { continue };
             let free = std::mem::take(&mut w.tab.shared.borrow_mut().overscroll_side);
             match w.swipe_pending {
-                Some((sx, _)) if free > 0 => {
+                Some(_) if blocked || w.tab.shared.borrow().dialog.is_some() => w.swipe_pending = None,
+                Some((sx, at)) if free > 0 && now.duration_since(at) < HOLD => {
                     w.swipe_pending = None;
                     // The page had no room: the rest of this gesture is the swipe's.
                     w.swipe_free = Some(now);
@@ -155,9 +228,22 @@ impl App {
         }
     }
 
+    /// Gate gesture input before it queues for the renderer. A long swipe
+    /// may finish while Chromium is still answering. Its queued distance
+    /// counts, but nothing from the glide after it can be added.
+    pub(crate) fn accept_swipe_input(&mut self) -> bool {
+        let now = crate::clock::now();
+        // Closing a child swaps out its WebPane, including its fired
+        // marker. Spend the rest of this gesture at window scope too.
+        if self.swipe_closed.is_some_and(|t| now.duration_since(t) < COOLDOWN) {
+            self.swipe_closed = Some(now);
+            return false;
+        }
+        !self.wheel_lifted.is_some_and(|t| now.duration_since(t) < GLIDE_MAX)
+    }
+
     /// A sideways wheel step `sx` (logical px) on the page: the gesture
-    /// grows, and past the distance it fires once — momentum after that
-    /// is spent, not a second navigation.
+    /// grows, and past the distance it fires once.
     pub(crate) fn swipe_step(&mut self, right: bool, sx: f32) {
         let now = crate::clock::now();
         let reach = self.swipe_reach();
@@ -167,21 +253,7 @@ impl App {
             let Some(Pane::Web(w)) = pane else { return };
             w.swipe.filter(Swipe::live)
         };
-        // Fingers up: until new fingers touch, sideways wheel is the glide,
-        // and the glide is spent, however slowly it arrives. (A cap, in case
-        // a mouse's tilt wheel comes after a trackpad gesture.)
-        let gliding = self.wheel_lifted.is_some_and(|t| now.duration_since(t) < GLIDE_MAX);
-        if gliding && prev.is_none() {
-            if let Some(tab) = self.tabs.get_mut(self.active) {
-                let pane = if right { tab.right.as_mut() } else { Some(&mut tab.left) };
-                if let Some(Pane::Web(w)) = pane {
-                    w.swipe = Some(Swipe { far: 0.0, at: now, fired: false, dest: Dest::Nowhere, fired_at: None, released: true, shown: 0.0, drawn: None });
-                }
-            }
-            return;
-        }
-        // Fired, let go, or the glide after either: the rest is spent.
-        if let Some(s) = prev.filter(|s| s.fired || s.released || gliding) {
+        if let Some(s) = prev.filter(|s| s.fired || s.released) {
             if let Some(tab) = self.tabs.get_mut(self.active) {
                 let pane = if right { tab.right.as_mut() } else { Some(&mut tab.left) };
                 if let Some(Pane::Web(w)) = pane {
@@ -207,6 +279,7 @@ impl App {
             tracing::info!("swipe fired: {dest:?} (far {far:.0} of {reach:.0})");
         }
         if fire && dest != Dest::Nowhere {
+            if dest == Dest::CloseTab { self.swipe_closed = Some(now); }
             self.navigate(right, back);
         }
     }
@@ -217,6 +290,7 @@ impl App {
     pub(crate) fn wheel_phase(&mut self, phase: winit::event::TouchPhase) {
         use winit::event::TouchPhase;
         let now = crate::clock::now();
+        let reach = self.swipe_reach();
         let glide = self.wheel_lifted.is_some_and(|t| now.duration_since(t) < MOMENTUM_GAP);
         let lifted = matches!(phase, TouchPhase::Ended | TouchPhase::Cancelled);
         match phase {
@@ -230,8 +304,11 @@ impl App {
             let Pane::Web(w) = p else { continue };
             if lifted {
                 w.bounce.let_go();
-                // Short of the distance, or not yet started (the page was still
-                // answering): the glide that follows is spent either way.
+                // A quick flick can end before the page reports overscroll.
+                // Keep only complete gestures until its answer or timeout.
+                if phase == TouchPhase::Ended && w.swipe_pending.is_some_and(|(sx, _)| sx.abs() >= reach) {
+                    continue;
+                }
                 match w.swipe.as_mut() {
                     Some(s) if s.fired => {}
                     Some(s) => s.released = true,
@@ -240,7 +317,9 @@ impl App {
                 w.swipe_pending = None;
             } else {
                 w.bounce.touch();
+                w.swipe_pending = None;
                 w.swipe_free = None;
+                w.tab.shared.borrow_mut().overscroll_side = 0;
                 if w.swipe.is_some_and(|s| !s.fired_at.is_some_and(|t| now.duration_since(t) < COOLDOWN)) {
                     w.swipe = None;
                 }
@@ -257,27 +336,18 @@ impl App {
         let pane = if right { tab.right.as_ref() } else { Some(&tab.left) };
         // Home opened as a new tab: back closes it, as a new tab's page does.
         if matches!(pane, Some(Pane::Home(_))) {
-            if back && closes_on_back(tab, right, self.tabs.len()) {
-                self.selected.clear();
-                self.close_tabs(true);
+            if back && self.closes_on_back(tab, right) {
+                self.request_back_close();
                 self.dirty = true;
             }
             return;
         }
         let Some(Pane::Web(w)) = pane else { return };
         if back {
-            // Chromium's own answer can trail a navigation that just
-            // happened (a link, a single-page app's history): go back
-            // whenever there may be somewhere to go, and close only a tab
-            // that was opened onto this page and has certainly not moved.
             if w.tab.may_go_back() {
                 w.tab.back();
-            } else if closes_on_back(tab, right, self.tabs.len()) {
-                // The first page of a tab of its own: the tab goes, and the
-                // one before it comes back. Reopen-closed brings it again.
-                self.selected.clear();
-                self.close_tabs(true);
-                self.notice(nus_render::text::icons::BACK, "Tab Closed", "reopen-closed brings it back");
+            } else if self.closes_on_back(tab, right) {
+                self.request_back_close();
             }
         } else if w.tab.can_go_forward() {
             w.tab.forward();
@@ -390,5 +460,26 @@ impl App {
         }
         scene.layer(None);
         self.dirty = true;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::return_tab;
+
+    #[test]
+    fn back_uses_the_opener_even_after_a_switch_or_reorder() {
+        let before = [(3, 88), (0, 12), (1, 42)];
+        let after = [(1, 88), (2, 42), (0, 12)];
+        assert_eq!(return_tab(Some(42), before.into_iter()), Some(1));
+        assert_eq!(return_tab(Some(42), after.into_iter()), Some(2));
+    }
+
+    #[test]
+    fn a_missing_opener_never_turns_into_an_unrelated_tab() {
+        let remaining = [(2, 88), (1, 12)];
+        assert_eq!(return_tab(Some(42), remaining.into_iter()), None);
+        assert_eq!(return_tab(None, remaining.into_iter()), Some(2));
+        assert_eq!(return_tab(None, std::iter::empty()), None);
     }
 }

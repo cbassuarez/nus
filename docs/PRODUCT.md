@@ -188,14 +188,22 @@ parent closes the stack (asks first). A stack is one ⌘-number; ⌘⇧[ ] walk
 inside it. Terminal → URL opens the split beside the terminal; a link from a
 page opens in the same stack, unfocused.
 
+**Back from a link.** A back swipe first uses the current page’s history.
+At the first entry of a link-opened tab it requests closure of that page
+and returns to the tab that opened it, even after reordering tabs. A page
+can still ask about unsaved changes. Pinned tabs, split panes and tabs
+whose opener is gone stay open. Closing one link this way leaves tabs it
+opened intact.
+
 **Settings, v1 scope.** Terminal: scrollback, cursor, copy-on-select, bell →
 OS notification when unfocused. Tabs: new-tab position, ⌘W inside a stack,
 auto-collapse. Browser: per-site zoom, downloads directory, third-party
 cookie exceptions. Assistants: router table (default tool, model per tool,
 args vs stdin, web fallbacks).
 
-**Intelligence (built 2026-09-25).** One level, Instant · Quick · Balanced ·
-Deep · Max, for every assistant launch, shown as an atom: the fused-mercury
+**Terminal effort.** Claude and Codex each remember their own launch level,
+from Instant to Max. Ollama and custom connections do not inherit an effort
+setting. The launch review shows the selection as an atom. The fused-mercury
 nucleus is the model (nucleons = size) and the provider (chrome Claude, brass
 Codex, gunmetal local), flat hairline orbits and electrons are the level,
 the graduated dial reads it. It is set on an aperture ring (the scale turns
@@ -209,9 +217,9 @@ low/medium/high/max (not for Haiku); Codex gets `model_reasoning_effort`
 minimal/low/medium/high/high; Ollama runs as installed. A model the person
 chose is never replaced. No cost meter, no labels on the atom.
 
-**Onboarding.** First launch opens a real shell with a ruled panel beside
-it: five things to try (⌘K, ⌘T + URL, a URL at the prompt, hover the edge,
-⌥⌘T), each ticked off as you do it. No wizard, no modal.
+**Onboarding.** First launch opens the profile setup modal, followed by
+the Welcome guide. The guide links to Home, profile settings, Look, startup
+preferences and keyboard shortcuts. Press F1 to return to the guide.
 
 ## Surface, rules, sidebar rules (settled 2026-09-16, sixth pass)
 
@@ -319,7 +327,7 @@ The original frame retains its animated texture option. Shell:
 band or frame, width, radius. Presets (Broadsheet, Midnight, Ledger,
 Darkroom) plus `profile/surfaces/*.json`; SAVE PRESET writes one.
 
-**Carapace materials.** LOOK → SURFACE offers Ink pool, Enamel, Interference,
+**Carapace materials.** Look → Frame offers Ink pool, Enamel, Interference,
 Single seam, Open corners, Overprint and Edge light alongside Plain. Ink is
 a continuous matte pool with an irregular outline and a few small floating
 blots at one end. Materials support a top band or a perimeter, and grain
@@ -394,24 +402,35 @@ bob, swing. No icon is ever a bare glyph you have to guess at.
 **Look chip.** Paper · ink · signal in the footer, fanned on hover;
 opens the look pages. Settings are grouped LOOK · FEEL · WORK · SYSTEM.
 
-## The look studio (settled 2026-09-16, tenth pass)
+## Look and previewing changes
 
-**One roof.** Appearance, surface, theme and cursor are one section,
-LOOK: a live **proof** of the window at the top (carapace with its ramp
-and texture, chrome, sidebar, a shell with coloured runs and the cursor,
-a page), a tab strip beneath — PRESETS · SURFACE · TOKENS · TYPE &
-MOTION · CURSOR — and the rows of the tab you're on. What you change,
-you see change in the proof and in the window around it.
+Settings → Look contains Themes, Frame, Colors, Fonts, Cursor, App Icon
+and Motion. Hold the preview button to see the active workspace at its
+normal scale. Space does the same when no other control has keyboard
+focus. Release to return to the same settings and scroll position.
+While previewing, input stays with Settings. The tool strip stays visible
+as rows scroll. With a tool focused, use the left and right arrows to
+switch tools. The underline moves at the chosen animation speed and
+snaps directly into place when Reduce Motion is enabled.
 
-**Neobrutal tokens.** Presets are cards faced with their own ramp, the
-signal as a chip, the name in Newsreader; a hard offset shadow, a 2px
-ink outline, the current one ringed. Tokens are big tiles with name and
-hex under them; ANSI as a row of small tiles. Tiles lift on hover.
+**Themes.** Choose Apply Now to apply a fixed look. Choose System Light
+or System Dark to assign a theme for that system mode, then enable Follow
+System to switch automatically. Explicit assignments survive changes to
+the fixed look. Footer changes which themes appear in the quick switcher.
+Each of these choices uses the same gallery. A checkmark identifies a
+selection. Save Current as a Copy creates a new file beside the existing
+themes without replacing imports.
 
-**A real picker.** Pick a tile and hue / saturation / lightness sliders
-appear with a tray of candidates (the signal's family, the swatches, the
-mode's papers or inks). Any token can be any colour; the tray is a
-shortcut, not a limit.
+**Colors.** Select a color tile to see hue, saturation and lightness
+controls and suggested colors. This page also holds the background tint,
+gradient stops for the plain frame, contrast readings and ANSI palette.
+Frame controls the window outline, material, texture and transparency.
+Its samples use the window material shader. Changing frames or themes
+can retire a selected gradient stop. In that case Colors edits Accent.
+
+**Fonts.** Compare the actual typefaces and weights before choosing one.
+Picking a pairing also resets sizes, spacing and weights. Choose individual
+fonts below the pairings to change one role at a time.
 
 **Icon and text.** The icon is embedded in the exe and set on every
 window from the first frame — never the default exe glyph. Sidebar text
@@ -809,8 +828,9 @@ Rules: `on_progress({ state, tab })`.
 
 **The assistant sees tabs and shells.** Chips above the field, as icons —
 shell · block · page · tabs · editor · memory — lit when they go along;
-shell + the block in focus + the page beside are the default (ASSISTANTS ·
-GOES ALONG). The page's text comes through the reader. Skills are rules
+The default is the shell and its selected command block. Page and Tabs are
+one-time choices, including after migration. Review the exact snapshot before
+sending it. A skill cannot enable either choice on its own. Skills are rules
 (`skills = { name = { prompt, context } }`): text chips in the panel and
 `ask <name>` in the palette. Memory is `profile/memory.md`: the book icon
 on an answer keeps its first line; ASSISTANTS shows and forgets it. Insert
@@ -886,10 +906,10 @@ Tools: `nus_tabs` · `nus_page_info` · `nus_page_text` (the reader) ·
 `nus_page_dom` · `nus_page_console` · `nus_page_network` ·
 `nus_page_screenshot` (the pane's texture — the NUS_SHOT path, never the
 OS) · `nus_page_open` · `nus_block` · `nus_ports` · `nus_log` · `nus_hold`.
-The assistant in the shell reads the page beside it as you see it, logged
-in as you. Console and network are kept per page from the moment it opens
-(`Runtime` and `Network` enabled on creation), capped. Not yet: the eye on
-the row, and a switch to turn eyes off.
+The bundled bridge requests a one-time decision on the target page for
+each read, including title and URL, console, network and screenshots. A past
+host grant for actions does not grant a read. A new page opened through
+this bridge goes to a background tab with a separate in-memory cookie jar.
 
 **Hands.** `nus_page_click` (a selector, or x and y) · `nus_page_type` ·
 `nus_page_scroll` · `nus_page_navigate`, by CDP on the pane. Every hand
@@ -897,8 +917,8 @@ leaves an icon chip under the URL row for a minute — click, keyboard,
 caret, globe; ink when it ran, signal when it was denied or taken over —
 with the words in its tooltip, and a `hand` line in the page's log. ASK
 draws a band over the page: *claude wants to scroll down · ALLOW · DENY ·
-ALLOW ON THIS HOST*; y/enter, n/esc, h answer it, and any other key or a
-click on the page takes over: the tool is told *taken over by the user*.
+ALLOW ON THIS HOST*. Escape declines. Choose an approval with the pointer.
+Typing takes over and reaches the page, including the first keystroke.
 ASSISTANTS · HANDS: ASK (default) · ALWAYS · NEVER · CONFIRM SUBMIT (a
 submit, an Enter or a navigation asks even on an allowed host) · the
 allowed hosts, forgettable. The assistant's name comes from its
@@ -1071,10 +1091,13 @@ thing that never syncs. A file in a folder is the whole account: no server
 behind it, nothing counted, nothing sent, and the card says so in words.
 **The card** rises from the avatar in the footer (a signal dot sits on the
 avatar until the profile exists; the tooltip is *name · 12 days with nus*).
-The first time it walks you through — *hello* (what this is and isn't),
-name, face, this device, sync or not — and ends on *day 1, everything here
-stays here*; someone who was here before the card gets the day their
-profile really began (the oldest of its files). After that the card is the
+The first-run modal covers welcome, name, avatar, device, optional sync,
+optional import, and privacy and terms. Back preserves drafts.
+Choose Emoji to open the avatar picker. Search by name or use Tab to
+change groups. The arrow keys move through results and Enter chooses one.
+You can also paste a complete emoji, including skin tones and joined
+sequences. Escape cancels the picker without changing the avatar. A photo preview is staged separately until acceptance.
+The Welcome guide opens after setup. After that the card is the
 profile at a glance: the face, the name, *on <device> · local*, a
 calendar badge with the day count (the words in its tooltip), rows for
 NAME · FACE · DEVICE · SYNC · PRIVATE (each opens its edit in place, Esc
@@ -1471,12 +1494,12 @@ regressions as well when changing initial pane creation.
 
 The footer theme picker has three columns and three visible rows. Its viewport
 clips previews and click targets; additional chosen themes scroll below those
-nine slots. Look → Presets → Footer theme slots lets users add or remove stock,
-ported and saved themes, or restore the curated default nine.
+nine slots. Look → Themes → Footer lets users add or remove stock, ported
+and saved themes, or restore the default shortcuts.
 
 Every settings page exposes Search settings (Cmd+F on macOS, Ctrl+F elsewhere).
 The search index is built from the rendered controls, option captions and nearby
-explanations, including all five Look tabs. It ranks exact labels, then prefixes,
+explanations, including all seven Look tabs. It ranks exact labels, then prefixes,
 feature synonyms and single-character typos/transpositions; all query words must
 match. Results identify their section and navigate to the actual row with a
 brief highlight. An unmatched query says so instead of returning random rows.
@@ -1495,7 +1518,7 @@ introduction and guide sections. They are individual polygons, lines and circles
 not a raster image or a miniature composition. Hover and tap reactions respect
 Reduce Motion; the profile setup remains part of first launch.
 
-Look → Type & Motion has independent interface and terminal family/weight choices.
+Look → Fonts has independent interface and terminal family and weight choices.
 Bundled families: IBM Plex Mono, Victor Mono, JetBrains Mono, ABC Areal, ABC Areal
 Semi Mono and ABC Areal Mono. Terminal choices include only fixed-width families.
 Regular (400), Medium (500) and Bold (700) load the corresponding supplied files;
@@ -1680,7 +1703,9 @@ all test downloads there, leaving the user's Downloads folder untouched.
 
 ## Assistants, typography, and the shared prompt (2026-09-19)
 
-Settings → Assistants is a CLI connection and session hub for Claude, Codex and
+[Working with assistants](ASSISTANTS.md) describes the native Ask, Work and
+terminal paths. Settings → Assistants supports compatible endpoints, custom
+commands, ACP agents and the built-in terminal launchers for Claude, Codex and
 Ollama. Connections checks installed executables, CLI versions, sign-in presence
 and Ollama service/model availability without sending a model prompt. It does
 not claim that a paid request, a selected model, or every tool is working merely
@@ -1721,11 +1746,11 @@ website setting. Startup distinguishes Home/prompt from Website. Background
 Welcome hit targets cannot intercept settings clicks. All settings content,
 including navigation actions inside a page, is clipped to the visible region.
 
-Settings → Fonts has curated pairings and a live specimen, with independent UI,
-terminal and editor families, weights and sizes; terminal/editor line spacing;
-and terminal column spacing. It supports bundled and installed fonts, restricts
-terminal/editor choices to monospaced faces, persists changes and updates live
-terminal grid metrics. Settings controls wrap in narrow windows and support Tab,
+Settings → Look → Fonts has curated pairings and type samples. The
+interface, terminal, editor and notes each have a family, weight and size.
+Terminal and editor choices keep fixed-width columns. Adjust line spacing
+for terminal, editor and notes and column spacing for terminal and notes.
+Changes update the terminal grid immediately. Settings controls wrap in narrow windows and support Tab,
 Shift+Tab, Enter/Space and Page Up/Down. Reduced motion samples a completed Home
 art composition instead of leaving artwork at an empty entrance frame.
 
@@ -1979,9 +2004,10 @@ note that moved on keeps every version. Nothing chooses by modification
 time. A note changed elsewhere is a conflict. Both versions are kept; in
 the palette, `note conflict` lets you keep yours, take theirs, or see
 theirs beside, and the version you don't pick is kept as a checkpoint.
-History keeps a checkpoint at most every five minutes, a hundred per note,
-thirty days, 256 MiB a home (Details shows the size). Trash is a revision
-plus a tombstone; `notes trash` restores.
+Local recovery checkpoints have a five-minute interval, a hundred per note,
+thirty days and a 256 MiB budget per home. Personal Notes separately keeps
+every committed version, including rapid saves, outside that budget. Trash
+is a saved version. Use `notes trash` to restore a note.
 
 **Closing never discards.** Closing a note's last view (its strip ×, its
 tab, its window, quitting) saves it first. If that fails, the note stays
@@ -2061,17 +2087,20 @@ Areal Mono Medium, 14 pt, 1.25 line, 0.25 px column spacing, set in a
 numbers, and code keeps the editor's face. Apply Blueprint sets these
 too.
 
-**Sync.** Older personal notes sync as before. Notes in the new format
-stay on this device until sync can carry their history and sources as a
-whole, so a device that only knows whole files never overwrites one.
-Sync no longer replaces a note it could not back up first, and a second
-conflict keeps its own `.lost` copy.
+**History and sync.** Choose History in a personal note to preview a
+saved version and restore it as a new edit. Enable Personal Notes & History
+in Sync settings on each device to share saved versions, inline sources
+and trash. When two devices edit independently, the conflict badge opens
+the notes that need review. Keeping either side records the choice and
+retains both histories. Drafts and recovery checkpoints stay local.
+Earlier gaps in older notes are labelled. Legacy Markdown still uses
+ordinary file sync. See [history and recovery](NOTES_HISTORY_SYNC.md).
 
 Not yet, and to be verified natively: soft wrap and a Read view (the
 column is set, but long lines still scroll sideways); opening a
 reading-list citation whose item was deleted (it says so rather than
 opening a newer copy); moving the reading list's `note:` items into notes;
-versioned sync of the new format; composed (IME) input in the hatch; and
+composed (IME) input in the hatch; and
 every window, crash and screen-reader path in the running app. The logic
 is covered by unit tests of the model, store (crash injection at each
 commit step), sessions, capture, search and migration.

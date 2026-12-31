@@ -1,0 +1,15 @@
+newshell
+wait 900
+headerclick assistant
+wait 200
+text check
+key enter
+awaitassistant running
+text next draft
+wait 250
+assertconnection draft next draft
+shot running
+assistant stop
+awaitassistant stopped
+assertconnection draft next draft
+shot stopped

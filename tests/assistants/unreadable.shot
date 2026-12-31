@@ -1,0 +1,23 @@
+newshell
+wait 950
+tab {fixture}/unreadable.html
+awaitpage Empty fixture
+pane join 1
+wait 650
+assertlayout split=yes left=term right=web
+focus left
+headerclick assistant
+wait 350
+assertask open
+assistant off
+assistant prepare
+assistant page
+wait 150
+assistant send
+awaitassistant withheld
+assistant no-send
+assistant off
+shot held
+focus right
+eval document.getElementById('draft').value
+awaitreply orchid draft

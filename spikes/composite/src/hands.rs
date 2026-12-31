@@ -24,6 +24,7 @@ use nus_render::theme::metric as m;
 /// What a hand does.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Do {
+    Read { name: &'static str, args: Value },
     Click { selector: Option<String>, x: Option<f64>, y: Option<f64> },
     Type { text: String, enter: bool },
     Scroll { dy: f64 },
@@ -34,6 +35,7 @@ impl Do {
     /// The words for the band and the tooltip: *click "Submit"*, *type 12 characters*.
     pub fn label(&self) -> String {
         match self {
+            Do::Read { name, .. } => format!("read {name} once"),
             Do::Click { selector: Some(s), .. } => format!("click {s}"),
             Do::Click { x: Some(x), y: Some(y), .. } => format!("click at {x:.0}, {y:.0}"),
             Do::Click { .. } => "click".into(),
@@ -63,6 +65,9 @@ pub struct Ask {
     pub what: Do,
     pub reply: Sender<Value>,
     pub since: Instant,
+    // Keep the decision bound to the document that prompted it.
+    document: Option<Instant>,
+    url: String,
 }
 
 /// A hand that ran (or did not), shown as a chip for a while.
@@ -87,6 +92,7 @@ pub struct Hands {
     pub ask: Option<Ask>,
     pub done: Vec<Done>,
     pub hits: Vec<(Rect, Answer)>,
+    band: Option<Rect>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -115,7 +121,97 @@ fn parse(args: &Value) -> Result<Do, String> {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HandKey { Ignore, Decline, TakeOver }
+
+fn hand_key(key: &winit::keyboard::Key) -> HandKey {
+    use winit::keyboard::{Key as K, NamedKey};
+    match key {
+        K::Named(NamedKey::Shift | NamedKey::Control | NamedKey::Alt | NamedKey::Super
+            | NamedKey::Meta | NamedKey::CapsLock | NamedKey::Fn) => HandKey::Ignore,
+        K::Named(NamedKey::Escape) => HandKey::Decline,
+        _ => HandKey::TakeOver,
+    }
+}
+
+// Deliberately no "open" here. An approved read cannot change the page.
+fn page_read(args: &Value) -> Option<Do> {
+    let name = match args.get("what").and_then(Value::as_str).unwrap_or("text") {
+        "text" => "the page text",
+        "info" => "the page title and URL",
+        "dom" => "the page HTML",
+        "console" => "the console log",
+        "network" => "the network log",
+        "screenshot" => "a screenshot including visible form fields",
+        _ => return None,
+    };
+    Some(Do::Read { name, args: args.clone() })
+}
+
 impl App {
+    /// Release abandoned requests in background tabs too. Leave time for the
+    /// browser to return the result before the instance connection times out.
+    pub(crate) fn tend_hands(&mut self) {
+        for tab in &mut self.tabs {
+            for pane in std::iter::once(&mut tab.left).chain(tab.right.iter_mut()) {
+                let Pane::Web(w) = pane else { continue };
+                let Some(ask) = w.hands.ask.as_ref() else { continue };
+                let reason = if crate::clock::since(ask.since).as_secs() >= 150 {
+                    "page request expired"
+                } else {
+                    let page = w.tab.shared.borrow();
+                    if !page.gone && !page.closing && page.opened_at == ask.document && page.url == ask.url {
+                        continue;
+                    }
+                    "page changed before approval"
+                };
+                let Some(ask) = w.hands.ask.take() else { continue };
+                w.hands.hits.clear();
+                let _ = ask.reply.send(json!({"ok":false, "error":reason}));
+                self.dirty = true;
+            }
+        }
+    }
+
+    /// Model-initiated page sharing is always a separate one-time decision.
+    /// Neither the Hands setting nor an old host grant opts in to a read.
+    pub(crate) fn ask_page_read(&mut self, args: &Value, reply: Sender<Value>) {
+        let Some(what) = page_read(args) else {
+            let _ = reply.send(json!({"ok": false, "error": "unsupported page read"}));
+            return;
+        };
+        let (tab, right) = match self.page_pane(args) {
+            Ok(pane) => pane,
+            Err(error) => {
+                let _ = reply.send(json!({"ok": false, "error": error}));
+                return;
+            }
+        };
+        let who = args.get("who").and_then(Value::as_str).unwrap_or("the assistant").to_string();
+        self.wait_for_hand(tab, right, who, what, reply);
+    }
+
+    fn wait_for_hand(&mut self, tab: usize, right: bool, who: String, what: Do, reply: Sender<Value>) {
+        let Some(w) = self.web_pane_mut(tab, right) else {
+            let _ = reply.send(json!({"ok": false, "error": "no page"}));
+            return;
+        };
+        if w.hands.ask.is_some() {
+            let _ = reply.send(json!({"ok": false, "error": "a hand is already waiting on the user"}));
+            return;
+        }
+        let (document, url) = {
+            let page = w.tab.shared.borrow();
+            (page.opened_at, page.url.clone())
+        };
+        w.hands.hits.clear();
+        w.hands.band = None;
+        w.hands.ask = Some(Ask { who, what, reply, document, url, since: crate::clock::now() });
+        self.band_anim.replay(0.0, 1.0, self.motion.dur(crate::anim::base::BAND));
+        self.play_event("toggle");
+        self.dirty = true;
+    }
+
     /// The `hands` verb: policy, then the band or the act.
     pub(crate) fn hands_request(&mut self, args: &Value, reply: Sender<Value>) {
         let answer = |reply: &Sender<Value>, mut v: Value| {
@@ -127,7 +223,7 @@ impl App {
             Err(e) => return answer(&reply, json!({ "ok": false, "error": e })),
         };
         let who = args.get("who").and_then(Value::as_str).unwrap_or("the assistant").to_string();
-        let (tab, right) = match self.page_pane_for(args) {
+        let (tab, right) = match self.page_pane(args) {
             Ok(p) => p,
             Err(e) => return answer(&reply, json!({ "ok": false, "error": e })),
         };
@@ -146,13 +242,7 @@ impl App {
             }
         }
         if must_ask {
-            if let Some(w) = self.web_pane_mut(tab, right) {
-                w.hands.ask = Some(Ask { who, what, reply, since: crate::clock::now() });
-                self.band_anim.replay(0.0, 1.0, self.motion.dur(crate::anim::base::BAND));
-                self.play_event("toggle");
-                self.dirty = true;
-            }
-            return;
+            return self.wait_for_hand(tab, right, who, what, reply);
         }
         let outcome = self.hands_do(tab, right, &who, &what);
         answer(&reply, outcome);
@@ -160,8 +250,47 @@ impl App {
 
     /// The band's answer, from a chip or a key.
     pub(crate) fn hands_answer(&mut self, tab: usize, right: bool, a: Answer) {
-        let host = self.web_pane_ref(tab, right).map(|w| crate::sites::host_of(&w.tab.shared.borrow().url)).unwrap_or_default();
-        let Some(ask) = self.web_pane_mut(tab, right).and_then(|w| w.hands.ask.take()) else { return };
+        let Some(w) = self.web_pane_mut(tab, right) else { return };
+        let Some(ask) = w.hands.ask.take() else { return };
+        w.hands.hits.clear();
+        if a != Answer::Deny {
+            let page = w.tab.shared.borrow();
+            if page.opened_at != ask.document || page.url != ask.url || page.gone || page.closing || page.loading
+                || crate::clock::since(ask.since).as_secs() >= 150 {
+                let _ = ask.reply.send(json!({ "ok": false, "error": "page changed, loading or request expired. Ask again" }));
+                drop(page);
+                self.dirty = true;
+                return;
+            }
+        }
+        if let Do::Read { args, .. } = &ask.what {
+            if a != Answer::Deny {
+                self.dirty = true;
+                if a != Answer::Allow {
+                    let _ = ask.reply.send(json!({"ok": false, "error": "page sharing requires a one-time decision"}));
+                    return;
+                }
+                let mut args = args.clone();
+                let Some(obj) = args.as_object_mut() else {
+                    let _ = ask.reply.send(json!({"ok": false, "error": "invalid page request"}));
+                    return;
+                };
+                obj.remove("_mcp");
+                obj.remove("who");
+                obj.remove("pane");
+                // Resolve the tab position only after the user answers.
+                args["tab"] = json!(tab + 1);
+                args["right"] = json!(right);
+                if self.page_pane(&args) != Ok((tab, right)) {
+                    let _ = ask.reply.send(json!({"ok": false, "error": "page moved; request a new share"}));
+                    return;
+                }
+                self.remote_request(crate::remote::Request {
+                    cmd: "page".into(), args, reply: ask.reply, origin: crate::remote::Origin::Cli,
+                });
+                return;
+            }
+        }
         match a {
             Answer::Deny => {
                 let _ = ask.reply.send(json!({ "ok": false, "error": "denied by the user" }));
@@ -170,6 +299,7 @@ impl App {
                 }
             }
             Answer::Allow | Answer::AllowHost => {
+                let host = crate::sites::host_of(&ask.url);
                 if a == Answer::AllowHost && !host.is_empty() && !self.behavior.hands_hosts.iter().any(|h| h == &host) {
                     self.behavior.hands_hosts.push(host);
                     self.save_prefs();
@@ -188,6 +318,7 @@ impl App {
         let Some(ask) = self.web_pane_mut(tab, right).and_then(|w| w.hands.ask.take()) else { return };
         let _ = ask.reply.send(json!({ "ok": false, "error": "taken over by the user" }));
         if let Some(w) = self.web_pane_mut(tab, right) {
+            w.hands.hits.clear();
             w.hands.done.push(Done { who: ask.who, what: ask.what, outcome: Outcome::TakenOver, at: crate::clock::now() });
         }
         self.dirty = true;
@@ -199,6 +330,7 @@ impl App {
         let Some(w) = self.web_pane_mut(tab, right) else { return json!({ "ok": false, "error": "no page" }) };
         let (pw, ph) = (w.page.w / scale, w.page.h / scale);
         match what {
+            Do::Read { .. } => return json!({"ok": false, "error": "page sharing requires a one-time decision"}),
             Do::Click { selector: Some(sel), .. } => {
                 // The element's centre, then a real click there; a JS click as the fallback.
                 let expr = format!(
@@ -244,18 +376,6 @@ impl App {
         json!({ "ok": true, "result": { "did": what.label() } })
     }
 
-    fn page_pane_for(&self, args: &Value) -> Result<(usize, bool), String> {
-        let i = args.get("tab").and_then(|t| t.as_u64()).map(|t| (t as usize).saturating_sub(1)).unwrap_or(self.active);
-        let tab = self.tabs.get(i).ok_or("no such tab")?;
-        if matches!(tab.left, Pane::Web(_)) {
-            return Ok((i, false));
-        }
-        if matches!(tab.right, Some(Pane::Web(_))) {
-            return Ok((i, true));
-        }
-        Err("no page on that tab".into())
-    }
-
     pub(crate) fn web_pane_ref(&self, tab: usize, right: bool) -> Option<&WebPane> {
         self.tabs.get(tab).and_then(|t| if right { t.right.as_ref() } else { Some(&t.left) }).and_then(|p| match p {
             Pane::Web(w) => Some(w),
@@ -279,37 +399,60 @@ impl App {
         let strong = self.label_strong();
         let label = self.label();
         w.hands.hits.clear();
+        w.hands.band = None;
         if let Some(ask) = w.hands.ask.as_ref() {
             let bh = self.header_h();
-            let drop = self.band_anim.value();
-            let br = Rect::new(page.x, page.y - (1.0 - drop) * bh, page.w, bh);
-            scene.layer(Some(Rect::new(page.x, page.y, page.w, bh)));
-            scene.rect(br, ink);
             let inv = Style { color: t.paper, ..strong };
             let inv_l = Style { color: t.paper, ..label };
-            let by = br.y + self.px(m::HEADER_PAD_Y) + self.px(m::UI_PX) - self.px(3.0);
-            let mut x = br.x + self.px(m::HEADER_PAD_X);
+            let inset = self.px(10.0);
+            let gap = self.px(8.0);
             let isz = self.px(13.0);
+            let request = format!("{} wants to {}", ask.who, ask.what.label());
+            let read = matches!(ask.what, Do::Read { .. });
+            let allow = if read { "SHARE ONCE" } else { "ALLOW ONCE" };
+            let room = (page.w - inset * 2.0).max(0.0);
+            let width = |word: &str| self.fonts.measure(inv, word) + inset * 2.0;
+            let compact = width("DENY") + gap + width(allow) > room;
+            let allow = if !compact { allow } else if read { "SHARE" } else { "ALLOW" };
+            let host = !read && !crate::sites::host_of(&ask.url).is_empty();
+            let buttons = [("DENY", Answer::Deny), (allow, Answer::Allow), ("ALWAYS ON HOST", Answer::AllowHost)]
+                .map(|(word, answer)| (word, answer, width(word)));
+            let buttons = &buttons[..if host { 3 } else { 2 }];
+            let controls_w = buttons.iter().map(|(_, _, ww)| ww + gap).sum::<f32>() - gap;
+            let stacked = isz + gap * 3.0 + self.fonts.measure(inv_l, &request) + controls_w > room;
+            let height = if stacked { 2.0 * bh } else { bh };
+            let br = Rect::new(page.x, page.y - (1.0 - self.band_anim.value()) * height, page.w, height);
+            w.hands.band = Some(br);
+            scene.layer(Some(Rect::new(page.x, page.y, page.w, height)));
+            scene.rect(br, ink);
+            let baseline = self.px(m::HEADER_PAD_Y + m::UI_PX - 3.0);
+            let mut x = br.x + inset;
             self.fonts.draw_icon(scene, nus_render::text::icons::ASSISTANT, isz, x, br.y + (bh - isz) / 2.0, t.paper);
-            x += isz + self.px(8.0);
-            x += self.fonts.draw(scene, inv, x, by, &ask.who.to_uppercase()) + self.px(8.0);
-            x += self.fonts.draw(scene, inv_l, x, by, &format!("WANTS TO {}", ask.what.label().to_uppercase())) + self.px(18.0);
-            for (word, a) in [("ALLOW", Answer::Allow), ("DENY", Answer::Deny), ("ALLOW ON THIS HOST", Answer::AllowHost)] {
-                let ww = self.fonts.measure(inv, word) + self.px(20.0);
-                if x + ww > br.right() - self.px(8.0) {
-                    break;
-                }
-                let chip = Rect::new(x, br.y + self.px(6.0), ww, bh - self.px(12.0));
+            x += isz + gap;
+            let shown = self.fit(inv_l, &request, (room - isz - gap).max(0.0));
+            self.fonts.draw(scene, inv_l, x, br.y + baseline, &shown);
+            let mut y = br.y;
+            if stacked {
+                x = br.x + inset;
+                y += bh;
+            } else {
+                x = br.right() - inset - controls_w;
+            }
+            for &(word, a, ww) in buttons {
+                // Widths are subpixel. Right-aligning the controls can add an ULP.
+                if x + ww > br.right() - inset + 0.5 { break; }
+                let chip = Rect::new(x, y + self.px(4.0), ww, bh - self.px(8.0));
                 scene.outline(chip, self.px(m::HAIRLINE), t.paper);
-                if a == Answer::Allow {
-                    scene.rect(Rect::new(chip.x + self.px(1.0), chip.y + self.px(1.0), chip.w - self.px(2.0), chip.h - self.px(2.0)), self.surface.signal);
-                }
-                self.fonts.draw(scene, inv, x + self.px(10.0), by, word);
-                w.hands.hits.push((chip, a));
-                x += ww + self.px(8.0);
+                self.fonts.draw(scene, inv, x + inset, y + baseline, word);
+                // Never let a click queued on the page activate a moving button.
+                if br.y >= page.y - 0.5 { w.hands.hits.push((chip, a)); }
+                x += ww + gap;
+            }
+            if shown.len() < request.len() && br.contains(self.mouse.0, self.mouse.1) {
+                self.tip_words(br, &request);
             }
             scene.layer(None);
-            self.dirty = true;
+            if self.band_anim.active() { self.dirty = true; }
         }
         // Recent hands: an icon chip each, newest first, fading out over a minute.
         w.hands.done.retain(|d| crate::clock::since(d.at).as_secs() < 60);
@@ -330,6 +473,7 @@ impl App {
                     Outcome::Denied | Outcome::TakenOver => fade(self.surface.signal, alpha),
                 };
                 let icon = match d.what {
+                    Do::Read { .. } => nus_render::text::icons::GLOBE,
                     Do::Click { .. } => nus_render::text::icons::CURSOR,
                     Do::Type { .. } => nus_render::text::icons::KEYBOARD,
                     Do::Scroll { .. } => nus_render::text::icons::CARET_DOWN,
@@ -377,45 +521,63 @@ impl App {
                 true
             }
             Some((right, None)) => {
+                // A click in the band should never hit the underlying page.
+                // Outside the band the user's first click is still theirs.
+                let in_band = self.web_pane_ref(i, right).and_then(|w| w.hands.band).is_some_and(|r| r.contains(x, y));
                 self.hands_taken_over(i, right);
-                true
+                in_band
             }
             None => false,
         }
     }
 
-    /// A key while a hand waits on the focused page: y/enter · n/esc · h.
-    /// Returns true when it was one of those.
+    /// Escape explicitly declines. A regular key cancels the pending action,
+    /// then continues through the normal page input path, including key repeat.
     pub(crate) fn hands_key(&mut self, key: &winit::keyboard::Key) -> bool {
-        use winit::keyboard::{Key as K, NamedKey};
         let i = self.active;
         let Some(tab) = self.tabs.get(i) else { return false };
         let right = tab.focus_right;
-        let Some(w) = self.web_pane_ref(i, right) else { return false };
-        if w.hands.ask.is_none() {
+        if !self.web_pane_ref(i, right).is_some_and(|w| w.hands.ask.is_some()) {
             return false;
         }
-        let a = match key {
-            // Modifiers on their own are not a take-over.
-            K::Named(NamedKey::Shift | NamedKey::Control | NamedKey::Alt | NamedKey::Super | NamedKey::Meta | NamedKey::CapsLock | NamedKey::Fn) => return false,
-            K::Named(NamedKey::Enter) => Answer::Allow,
-            K::Named(NamedKey::Escape) => Answer::Deny,
-            K::Character(c) if c.eq_ignore_ascii_case("y") => Answer::Allow,
-            K::Character(c) if c.eq_ignore_ascii_case("n") => Answer::Deny,
-            K::Character(c) if c.eq_ignore_ascii_case("h") => Answer::AllowHost,
-            _ => {
-                self.hands_taken_over(i, right);
-                return true;
+        match hand_key(key) {
+            HandKey::Ignore => false,
+            HandKey::Decline => {
+                self.hands_answer(i, right, Answer::Deny);
+                true
             }
-        };
-        self.hands_answer(i, right, a);
-        true
+            HandKey::TakeOver => {
+                self.hands_taken_over(i, right);
+                false
+            }
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn page_typing_never_answers_a_hands_request() {
+        use winit::keyboard::{Key as K, NamedKey};
+        for text in ["y", "Y", "h", "H", "n", "N", "a", "が"] {
+            assert_eq!(hand_key(&K::Character(text.into())), HandKey::TakeOver);
+        }
+        assert_eq!(hand_key(&K::Named(NamedKey::Enter)), HandKey::TakeOver);
+        assert_eq!(hand_key(&K::Named(NamedKey::Shift)), HandKey::Ignore);
+        assert_eq!(hand_key(&K::Named(NamedKey::Escape)), HandKey::Decline);
+    }
+
+    #[test]
+    fn page_sharing_only_accepts_read_operations() {
+        for kind in ["text", "info", "dom", "console", "network", "screenshot"] {
+            let read = page_read(&json!({"what": kind})).unwrap();
+            assert!(read.label().ends_with(" once"));
+        }
+        assert!(page_read(&json!({"what": "open"})).is_none());
+        assert!(page_read(&json!({"what": "click"})).is_none());
+    }
 
     #[test]
     fn parse_and_label() {

@@ -143,6 +143,8 @@ impl App {
             }
         }
         self.folders = v;
+        self.folders_filed = false;
+        self.kept_side_seen = None;
         self.sync_live_folders();
         self.next_folder_id = next;
         self.refresh_rules_folders();
@@ -276,6 +278,12 @@ impl App {
     }
 
     pub(crate) fn remove_from_folder(&mut self, fi: usize, k: usize) {
+        // The worker already owns a snapshot of the pending memberships.
+        // Removing one only from memory now would let it reappear on return.
+        if self.library.filing.is_some() {
+            self.notice_problem("Still filing saved links", "Try removing this link once filing finishes.");
+            return;
+        }
         // A plain folder is a collection: the item leaves it (keep_side.rs).
         if let Some((url, name)) = self.folders.get(fi).filter(|f| f.kind == Kind::Plain).and_then(|f| f.items.get(k).map(|it| (it.url.clone(), f.name.clone()))) {
             self.uncollect(&url, &name);
@@ -389,7 +397,9 @@ impl App {
             let hot = cell.contains(mx, my) && self.sidebar_visible();
             match r {
                 FRow::Head(fi) => {
-                    let f = self.folders[fi].clone();
+                    // A closed imported folder can contain thousands of links.
+                    // Drawing its header needs only the name and count.
+                    let f = &self.folders[fi];
                     if hot {
                         scene.rect(cell, fade(t.tint, 0.6));
                     }
@@ -407,6 +417,7 @@ impl App {
                         Kind::Plain => icons::FOLDER_SIMPLE,
                     };
                     self.icon_button(scene, icon, isz, x, iy, ink, cell, hover_key("folder", f.id as usize), IconMotion::Bob);
+                    let f = &self.folders[fi];
                     x += isz + self.px(8.0);
                     x += self.fonts.draw(scene, Style { color: ink, ..strong }, x, base, &f.name) + self.px(8.0);
                     // The note, dim, fitted to what's left.

@@ -8,7 +8,7 @@
 //! a new port lights the status icon with a line beside it for six
 //! seconds.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
@@ -33,13 +33,25 @@ pub struct Snapshot {
 }
 
 /// What the worker is told.
-#[derive(Clone)]
 pub struct Wants {
     pub interval: Duration,
     pub docker: bool,
     pub probe: bool,
-    /// Ports to probe now (new ones); cleared by the worker.
-    pub probe_ports: Vec<u16>,
+    /// Dequeued one at a time so a settings change can cancel outstanding work.
+    pub probe_ports: VecDeque<u16>,
+}
+
+impl Wants {
+    pub(crate) fn set_probe(&mut self, enabled: bool) {
+        self.probe = enabled;
+        if !enabled {
+            self.probe_ports.clear();
+        }
+    }
+
+    fn next_probe(&mut self) -> Option<u16> {
+        if self.probe { self.probe_ports.pop_front() } else { None }
+    }
 }
 
 pub enum Update {
@@ -227,6 +239,21 @@ impl Row {
         }
     }
 
+    // Keyboard commands and the detail strip must offer the same actions.
+    fn offers(&self, act: Act) -> bool {
+        if self.group == Group::Remembered {
+            return act == Act::Again && self.command.is_some();
+        }
+        match act {
+            Act::Jump => self.tab.is_some(),
+            Act::Kill => self.pid != 0 && self.dying.is_none() && !matches!(self.key, Key::Docker { .. }),
+            Act::Name => true,
+            Act::Open | Act::Copy => self.port != 0 && !matches!(self.key, Key::Conn { .. }),
+            Act::Again => matches!(self.key, Key::Port { .. }) && self.command.is_some(),
+            Act::Tunnel | Act::Watch => matches!(self.key, Key::Port { .. }) && self.port != 0,
+        }
+    }
+
     pub fn url(&self) -> String {
         format!("http://localhost:{}/", self.port)
     }
@@ -279,6 +306,8 @@ pub enum Act {
 }
 
 impl Act {
+    const ALL: [Act; 8] = [Act::Open, Act::Copy, Act::Jump, Act::Kill, Act::Again, Act::Tunnel, Act::Watch, Act::Name];
+
     pub fn label(self) -> &'static str {
         match self {
             Act::Open => "OPEN IN BROWSER",
@@ -342,7 +371,7 @@ pub struct Board {
 
 impl Board {
     pub fn new() -> Board {
-        let wants = Arc::new(Mutex::new(Wants { interval: Duration::from_secs(10), docker: true, probe: true, probe_ports: Vec::new() }));
+        let wants = Arc::new(Mutex::new(Wants { interval: Duration::from_secs(10), docker: true, probe: true, probe_ports: VecDeque::new() }));
         let (tx, rx) = channel();
         if !(std::env::var_os("NUS_SHOT").is_some() && std::env::var_os("NUS_PORTS_FIXTURE").is_some()) {spawn_worker(tx, wants.clone());}
         let (names, watched) = load_names();
@@ -405,10 +434,43 @@ impl Board {
         self.rows.iter_mut().find(|r| &r.key == key)
     }
 
+    // Polls, renames and filters can all remove a row between key presses.
+    // A replacement may inherit selection, never the old row's edit or prompt.
+    fn reconcile(&mut self, entries: &[Entry]) {
+        let visible = |k: &Key| entries.iter().any(|e| matches!(e, Entry::Row(r) if r == k));
+        if !self.sel.as_ref().is_some_and(visible) {
+            self.sel = entries.iter().find_map(|e| match e {
+                Entry::Row(k) => Some(k.clone()),
+                _ => None,
+            });
+            self.reveal = self.sel.is_some();
+        }
+        if self.expanded.as_ref().is_some_and(|k| !visible(k)) {
+            self.expanded = None;
+        }
+        if self.confirm != self.sel || self.confirm != self.expanded {
+            self.confirm = None;
+        }
+        if self.rename.as_ref().is_some_and(|(k, _)| Some(k) != self.sel.as_ref()) {
+            self.rename = None;
+        }
+    }
+
+    fn filter_changed(&mut self, grouping: PortsGrouping) {
+        self.reconcile(&self.listing(grouping));
+        self.reveal = true;
+        if self.sel.is_none() { self.scroll = 0.0; }
+    }
+
     /// The rows in display order with their group heads, filtered.
     pub fn listing(&self, grouping: PortsGrouping) -> Vec<Entry> {
         listing(&self.rows, &self.ghosts, self.filter.as_deref(), grouping)
     }
+}
+
+fn confirms_stop(key: &WKey) -> bool {
+    matches!(key, WKey::Named(NamedKey::Enter))
+        || matches!(key, WKey::Character(c) if c.eq_ignore_ascii_case("y"))
 }
 
 fn listing(live: &[Row], ghosts: &[Row], filter: Option<&str>, grouping: PortsGrouping) -> Vec<Entry> {
@@ -509,18 +571,18 @@ fn spawn_worker(tx: Sender<Update>, wants: Arc<Mutex<Wants>>) {
             let mut last_docker = crate::clock::now() - Duration::from_secs(60);
             let mut docker: Vec<(u16, String, String)> = Vec::new();
             loop {
-                let w = wants.lock().map(|w| w.clone()).unwrap_or(Wants { interval: Duration::from_secs(10), docker: false, probe: false, probe_ports: Vec::new() });
-                if !w.probe_ports.is_empty() {
-                    if let Ok(mut g) = wants.lock() {
-                        g.probe_ports.clear();
-                    }
-                    for port in w.probe_ports {
-                        let p = nus_pty::ports::probe(port, Duration::from_millis(400));
-                        if tx.send(Update::Probe(port, p)).is_err() {
-                            return;
-                        }
+                // Release the lock before each request. A new setting can
+                // cancel the rest of the queue even during a slow request.
+                loop {
+                    let next = wants.lock().ok().and_then(|mut w| w.next_probe());
+                    let Some(port) = next else { break };
+                    let p = nus_pty::ports::probe(port, Duration::from_millis(400));
+                    if tx.send(Update::Probe(port, p)).is_err() {
+                        return;
                     }
                 }
+                let (interval, scan_docker) = wants.lock().map(|w| (w.interval, w.docker))
+                    .unwrap_or((Duration::from_secs(10), false));
                 let sockets = nus_pty::ports::sockets();
                 let tree = nus_pty::ports::process_tree();
                 // Refresh process birth identities too: a PID can be reused between polls.
@@ -543,7 +605,7 @@ fn spawn_worker(tx: Sender<Update>, wants: Arc<Mutex<Wants>>) {
                 }
                 // Forget pids that are gone, so a reused pid gets fresh facts.
                 known.retain(|pid, _| tree.contains_key(pid));
-                if w.docker && crate::clock::since(last_docker) >= Duration::from_secs(15) {
+                if scan_docker && crate::clock::since(last_docker) >= Duration::from_secs(15) {
                     last_docker = crate::clock::now();
                     docker = nus_pty::ports::docker_ports();
                 }
@@ -551,7 +613,7 @@ fn spawn_worker(tx: Sender<Update>, wants: Arc<Mutex<Wants>>) {
                     sockets,
                     tree,
                     info: known.clone(),
-                    docker: if w.docker { docker.clone() } else { Vec::new() },
+                    docker: if scan_docker { docker.clone() } else { Vec::new() },
                     at: crate::clock::now(),
                 };
                 if tx.send(Update::Snapshot(snap)).is_err() {
@@ -559,11 +621,11 @@ fn spawn_worker(tx: Sender<Update>, wants: Arc<Mutex<Wants>>) {
                 }
                 // Sleep in small steps so a shorter interval takes hold soon.
                 let mut slept = Duration::ZERO;
-                while slept < w.interval {
+                while slept < interval {
                     std::thread::sleep(Duration::from_millis(250));
                     slept += Duration::from_millis(250);
-                    let now = wants.lock().map(|w| w.interval).unwrap_or(w.interval);
-                    if now < w.interval && slept >= now {
+                    let now = wants.lock().map(|w| w.interval).unwrap_or(interval);
+                    if now < interval && slept >= now {
                         break;
                     }
                     if wants.lock().map(|w| !w.probe_ports.is_empty()).unwrap_or(false) {
@@ -583,7 +645,7 @@ impl App {
         if let Ok(mut w) = self.board.wants.lock() {
             w.interval = interval;
             w.docker = self.behavior.ports_show_docker;
-            w.probe = self.behavior.ports_probe;
+            w.set_probe(self.behavior.ports_probe);
         }
         let mut updates = Vec::new();
         while let Ok(u) = self.board.rx.try_recv() {
@@ -946,13 +1008,7 @@ impl App {
         self.board.rename = None;
         let d = self.motion.dur(crate::anim::base::PALETTE);
         self.board.rise.replay(0.0, 1.0, d);
-        if self.board.sel.is_none() {
-            let first = self.board.listing(self.behavior.ports_grouping).into_iter().find_map(|e| match e {
-                Entry::Row(k) => Some(k),
-                _ => None,
-            });
-            self.board.sel = first;
-        }
+        self.board.filter_changed(self.behavior.ports_grouping);
         // Wake the worker now rather than on its clock.
         if let Ok(mut w) = self.board.wants.lock() {
             w.interval = Duration::from_millis(100);
@@ -971,7 +1027,10 @@ impl App {
     /// The board as a page: a tab with a Ports pane.
     pub(crate) fn expand_board(&mut self) {
         self.board.open = false;
-        if let Some(i) = self.tabs.iter().position(|t| matches!(t.left, Pane::Ports(_))) {
+        self.board.confirm = None;
+        self.board.rename = None;
+        if let Some(i) = self.tabs.iter().position(|t| matches!(t.left, Pane::Ports(_)) || matches!(t.right, Some(Pane::Ports(_)))) {
+            self.tabs[i].focus_right = !matches!(self.tabs[i].left, Pane::Ports(_));
             self.activate(i);
             return;
         }
@@ -1007,6 +1066,7 @@ impl App {
     /// One of the strip's actions on a row.
     pub(crate) fn ports_act(&mut self, key: &Key, act: Act) {
         let Some(r) = self.board.row(key).cloned() else { return };
+        if !r.offers(act) { return; }
         match act {
             Act::Open => {
                 let how = self.behavior.ports_open;
@@ -1031,11 +1091,12 @@ impl App {
                     KillConfirm::Never => false,
                     KillConfirm::System => r.group != Group::Mine,
                 };
-                if needs_ask && self.board.confirm.as_ref() != Some(key) {
+                if needs_ask {
                     // The question is drawn in the open row; the hover ×
                     // asks from a closed one, so open it or nothing shows.
                     self.board.confirm = Some(key.clone());
                     self.board.expanded = Some(key.clone());
+                    self.board.reveal = true;
                     self.dirty = true;
                     return;
                 }
@@ -1141,9 +1202,17 @@ impl App {
         self.dirty = true;
     }
 
+    pub(crate) fn board_focused(&self) -> bool {
+        self.board.open || self.tabs.get(self.active).is_some_and(|t| matches!(t.focused_ref(), Pane::Ports(_)))
+    }
+
+    pub(crate) fn board_editing(&self) -> bool {
+        self.board_focused() && (self.board.filter.is_some() || self.board.rename.is_some())
+    }
+
     /// Keys while the board is up (overlay or page). Returns true when consumed.
     pub(crate) fn board_key(&mut self, ev: &crate::app::KeyIn) -> bool {
-        if !self.board.open && !self.ports_page_open() {
+        if !self.board_focused() {
             return false;
         }
         if ev.state != ElementState::Pressed {
@@ -1153,6 +1222,7 @@ impl App {
         let shift = self.mods.shift_key();
         let mods = self.mods;
         let key = ev.logical_key.clone();
+        self.board.reconcile(&self.board.listing(self.behavior.ports_grouping));
         // Rename in progress.
         if let Some((k, s)) = self.board.rename.as_mut() {
             // The name's own editing: typing, erasing, paste (field.rs).
@@ -1183,13 +1253,9 @@ impl App {
             return true;
         }
         // A kill waiting on yes.
-        if let Some(k) = self.board.confirm.clone() {
-            match &key {
-                WKey::Named(NamedKey::Enter) | WKey::Character(_) if matches!(key.to_text(), Some("y") | Some("Y") | None) => {
-                    self.board.confirm = None;
-                    self.ports_kill(&k);
-                }
-                _ => self.board.confirm = None,
+        if let Some(k) = self.board.confirm.take() {
+            if !ev.repeat && confirms_stop(&key) {
+                self.ports_kill(&k);
             }
             self.dirty = true;
             return true;
@@ -1203,12 +1269,17 @@ impl App {
                 self.dirty = true;
                 return true;
             }
-            if crate::field::edit(f, ev, mods, 200).taken() {
+            let edit = crate::field::edit(f, ev, mods, 200);
+            if edit.taken() {
+                if edit.changed() { self.board.filter_changed(self.behavior.ports_grouping); }
                 self.dirty = true;
                 return true;
             }
             match &key {
-                WKey::Named(NamedKey::Escape) => self.board.filter = None,
+                WKey::Named(NamedKey::Escape) => {
+                    self.board.filter = None;
+                    self.board.filter_changed(self.behavior.ports_grouping);
+                }
                 WKey::Named(NamedKey::Enter) | WKey::Named(NamedKey::ArrowDown) | WKey::Named(NamedKey::ArrowUp) => {
                     // Fall through to selection with the filter kept.
                     return self.board_nav(&key, ctrl, shift);
@@ -1233,14 +1304,15 @@ impl App {
                     return true;
                 }
                 if let Some(sel) = self.board.sel.clone() {
-                    let act = [Act::Open, Act::Copy, Act::Jump, Act::Kill, Act::Again, Act::Tunnel, Act::Watch, Act::Name].into_iter().find(|a| a.key().eq_ignore_ascii_case(&c));
+                    let act = Act::ALL.into_iter().find(|a| a.key().eq_ignore_ascii_case(&c));
                     if let Some(a) = act {
-                        self.ports_act(&sel, a);
+                        if !ev.repeat { self.ports_act(&sel, a); }
                         return true;
                     }
                 }
                 if c.chars().all(|ch| ch.is_ascii_digit()) {
                     self.board.filter = Some(c);
+                    self.board.filter_changed(self.behavior.ports_grouping);
                     self.dirty = true;
                     return true;
                 }
@@ -1309,6 +1381,8 @@ impl App {
         if button != MouseButton::Left {
             return true;
         }
+        if !matches!(hit, Hit::Confirm(..)) { self.board.confirm = None; }
+        self.board.rename = None;
         match hit {
             Hit::Row(k) => {
                 self.board.sel = Some(k.clone());
@@ -1324,8 +1398,7 @@ impl App {
                 self.ports_act(&k, a);
             }
             Hit::Confirm(k, yes) => {
-                self.board.confirm = None;
-                if yes {
+                if self.board.confirm.take().as_ref() == Some(&k) && yes {
                     self.ports_kill(&k);
                 }
             }
@@ -1470,6 +1543,7 @@ impl App {
         scene.layer(Some(body));
         let mut y = top - self.board.scroll;
         let listing = self.board.listing(grouping);
+        self.board.reconcile(&listing);
         let expanded = self.board.expanded.clone();
         let mut selected_bounds=None;
         let sel = self.board.sel.clone();
@@ -1559,7 +1633,9 @@ impl App {
                     let name_fit = self.fit(mono, &name, name_w);
 
 
-                    self.board.hits.push((Rect::new(col_name, y, name_w, row_h), Hit::Name(k.clone())));
+                    if row.offers(Act::Name) {
+                        self.board.hits.push((Rect::new(col_name, y, name_w, row_h), Hit::Name(k.clone())));
+                    }
                     let proc_s = match &row.key {
                         Key::Conn { .. } => row.remotes.first().cloned().unwrap_or_default(),
                         Key::Docker { .. } => row.container.as_ref().map(|c| c.1.clone()).unwrap_or_default(),
@@ -1608,7 +1684,7 @@ impl App {
                     // without opening the row first. Only where KILL is
                     // on offer at all — docker rows and dead ones have
                     // nothing to stop.
-                    let killable = !matches!(row.key, Key::Docker { .. }) && row.pid > 0 && row.lamp() != Lamp::Gone;
+                    let killable = row.offers(Act::Kill);
                     if killable && rr.contains(mx, my) && confirm.as_ref() != Some(k) {
                         let isz = self.px(12.0);
                         let kr = Rect::new(r.right() - pad - isz, base - isz + self.px(1.0), isz, isz);
@@ -1692,24 +1768,6 @@ impl App {
                         // The action strip.
                         ly += self.px(6.0);
                         let mut ax = lx;
-                        let acts: Vec<Act> = match &row.key {
-                            Key::Conn { .. } => vec![Act::Jump, Act::Kill, Act::Name],
-                            Key::Docker { .. } => vec![Act::Open, Act::Copy, Act::Name],
-                            Key::Port { .. } => {
-                                let mut v = vec![Act::Open, Act::Copy];
-                                if row.tab.is_some() {
-                                    v.push(Act::Jump);
-                                }
-                                v.push(Act::Kill);
-                                if row.command.is_some() {
-                                    v.push(Act::Again);
-                                }
-                                v.push(Act::Tunnel);
-                                v.push(Act::Watch);
-                                v.push(Act::Name);
-                                v
-                            }
-                        };
                         if confirm.as_ref() == Some(k) {
                             let q = self.fit(strong,format!("Stop {} ({})?", row.process, row.pid),r.w-pad*2.0);
                             self.fonts.draw(scene,Style{color:ansi(1),..strong},ax,ly+self.px(16.0),&q);ly+=self.px(24.0);
@@ -1728,7 +1786,7 @@ impl App {
                                 ax += ww + self.px(18.0);
                             }
                         } else {
-                            for a in acts {
+                            for a in Act::ALL.into_iter().filter(|&a| row.offers(a)) {
                                 let on = match a {
                                     Act::Watch => row.watch,
                                     Act::Tunnel => row.tunnel.is_some(),
@@ -1774,7 +1832,7 @@ impl App {
             scene.layer(Some(body));
         }
         self.board.reach = (y + self.board.scroll - top) + self.px(8.0);
-        if std::mem::take(&mut self.board.reveal) {
+        if (overlay || !self.board.open) && std::mem::take(&mut self.board.reveal) {
             if let Some((start,end))=selected_bounds {
                 let shift=if start<body.y {start-body.y}else if end>body.bottom(){(end-body.bottom()).min(start-body.y)}else{0.0};
                 self.board.scroll=(self.board.scroll+shift).clamp(0.0,(self.board.reach-body.h).max(0.0));
@@ -1787,7 +1845,20 @@ impl App {
         // Foot: the keys.
         let fy = r.bottom() - self.px(34.0);
         scene.hline(r.x + pad, fy, r.w - 2.0 * pad, hair, ink);
-        let foot = if r.w<self.px(480.0){"ENTER DETAILS · / FILTER · G GROUP"}else if self.board.sel.is_some(){"ENTER DETAILS · O OPEN · K STOP · / FILTER"}else{"↑↓ PICK · ENTER DETAILS · / FILTER · G GROUP"};
+        let selected = self.board.sel.as_ref().and_then(|k| self.board.row(k));
+        let foot = if self.board.rename.is_some() {
+            "ENTER SAVE · ESC CANCEL"
+        } else if self.board.confirm.is_some() {
+            "ENTER STOP · ESC CANCEL"
+        } else if self.board.filter.is_some() {
+            "ESC CLEAR FILTER · ↑↓ PICK · ENTER DETAILS"
+        } else if selected.is_some_and(|r| r.group == Group::Remembered) {
+            "R RUN SAVED COMMAND · / FILTER"
+        } else if r.w >= self.px(480.0) && selected.is_some_and(|r| r.offers(Act::Open) && r.offers(Act::Kill)) {
+            "ENTER DETAILS · O OPEN · K STOP · / FILTER"
+        } else {
+            "ENTER DETAILS · / FILTER · G GROUP"
+        };
         self.fonts.draw(scene, dim, r.x + pad, fy + self.px(20.0), &self.fit(dim, foot, r.w - 2.0 * pad));
         scene.layer(outer);
     }
@@ -1821,6 +1892,50 @@ fn wrap_detail(fonts:&nus_render::FontSystem,style:Style,text:&str,width:f32)->V
     fn remembered(port: u16) -> Row {
         Remembered {port, process:"node".into(),command:"npm start".into(),cwd:"/tmp".into(),last_seen:0}.row()
     }
+    #[test]
+    fn shortcuts_match_actionable_rows() {
+        let mut row = remembered(3000);
+        let offered = |r: &Row| Act::ALL.into_iter().filter(|&a| r.offers(a)).collect::<Vec<_>>();
+        assert_eq!(offered(&row), vec![Act::Again]);
+        row.group = Group::Connections;
+        row.key = Key::Conn { pid: 42 };
+        row.pid = 42;
+        assert_eq!(offered(&row), vec![Act::Kill, Act::Name]);
+        row.tab = Some(1);
+        assert!(row.offers(Act::Jump));
+        row.dying = Some(crate::clock::now());
+        assert!(!row.offers(Act::Kill));
+        row.key = Key::Docker {port: 3000};
+        row.group = Group::Docker;
+        row.tab = None;
+        assert_eq!(offered(&row), vec![Act::Open, Act::Copy, Act::Name]);
+    }
+
+    #[test]
+    fn stop_prompt_accepts_enter_and_yes_only() {
+        assert!(confirms_stop(&WKey::Named(NamedKey::Enter)));
+        assert!(confirms_stop(&WKey::Character("Y".into())));
+        assert!(!confirms_stop(&WKey::Named(NamedKey::Escape)));
+        assert!(!confirms_stop(&WKey::Character("k".into())));
+    }
+
+    #[test]
+    fn disabling_detection_cancels_queued_http_requests() {
+        let mut w = Wants {
+            interval: Duration::from_secs(1),
+            docker: false,
+            probe: true,
+            probe_ports: VecDeque::from([3000, 3001, 3002]),
+        };
+        assert_eq!(w.next_probe(), Some(3000));
+        w.set_probe(false);
+        assert_eq!(w.next_probe(), None);
+        w.set_probe(true);
+        assert_eq!(w.next_probe(), None);
+        w.probe_ports.push_back(4000);
+        assert_eq!(w.next_probe(), Some(4000));
+    }
+
     #[test]
     fn remembered_entries_survive_every_grouping_and_filter() {
         let mut r = remembered(3000);

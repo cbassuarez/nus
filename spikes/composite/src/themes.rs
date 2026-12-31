@@ -400,16 +400,49 @@ pub fn find(name: &str) -> Option<StockTheme> {
     all().into_iter().chain(legacy()).find(|t| t.name.eq_ignore_ascii_case(name))
 }
 
-pub fn save(t: &StockTheme) -> std::io::Result<()> {
-    std::fs::create_dir_all(themes_dir())?;
-    let safe: String = t.name.chars().map(|c| if c.is_alphanumeric() || c == '-' { c } else { '-' }).collect();
-    std::fs::write(themes_dir().join(format!("{safe}.json")), serde_json::to_string_pretty(t).unwrap_or_default())
+/// Save a new copy alongside user-provided imports. A display name need
+/// not match its filename, and an unreadable import still belongs to its owner.
+pub fn save_copy(theme: StockTheme) -> std::io::Result<String> {
+    save_copy_in(&themes_dir(), theme, &all())
+}
+
+fn save_copy_in(dir: &std::path::Path, mut theme: StockTheme, existing: &[StockTheme]) -> std::io::Result<String> {
+    use std::io::{ErrorKind, Write};
+    std::fs::create_dir_all(dir)?;
+    for number in 1u64.. {
+        theme.name = format!("mine-{number}");
+        if existing.iter().any(|t| t.name.eq_ignore_ascii_case(&theme.name)) { continue; }
+        let dest = dir.join(format!("{}.json", theme.name));
+        let mut temp = tempfile::NamedTempFile::new_in(dir)?;
+        serde_json::to_writer_pretty(&mut temp, &theme)?;
+        temp.flush()?;
+        match temp.persist_noclobber(dest) {
+            Ok(_) => return Ok(theme.name),
+            Err(e) if e.error.kind() == ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.error),
+        }
+    }
+    Err(std::io::Error::other("No available theme names"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::theme_edit::contrast;
+
+    #[test]
+    fn saving_a_copy_preserves_imports_and_skips_existing_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let import = dir.path().join("mine-1.json");
+        std::fs::write(&import, b"unrecognized theme").unwrap();
+        let mut existing = stock().remove(0);
+        existing.name = "Mine-2".into();
+        let name = save_copy_in(dir.path(), stock().remove(1), &[existing]).unwrap();
+        assert_eq!(name, "mine-3");
+        assert_eq!(std::fs::read(import).unwrap(), b"unrecognized theme");
+        let data = std::fs::read(dir.path().join("mine-3.json")).unwrap();
+        assert_eq!(serde_json::from_slice::<StockTheme>(&data).unwrap().name, name);
+    }
 
     /// A button or chip filled with the signal (LET'S BEGIN, a toast's
     /// action, a ticked box) is labelled with `App::on_fill`: paper or ink,

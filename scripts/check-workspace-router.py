@@ -58,7 +58,7 @@ for section in range(18):
 steps += ['home','wait 100','homelook art memphis','homeclear','hometype home','homeenter','assertpane home','assertprofile closed','promptcheck','homeclear','wait 100','shot home']
 run('pointer-navigation','\n'.join(steps),prefs)
 
-steps=['settingsat 9','wait 3500','shot assistants','assertconnections','settingclick Workspace(AssistantTab(1))','wait 100','shot work','settingclick Workspace(AssistantTab(2))','wait 100','shot context']
+steps=['settingsat 9','wait 150','settingseek Workspace(Check)','settingclick Workspace(Check)','wait 3500','shot assistants','assertconnections','settingclick Workspace(AssistantTab(1))','wait 100','shot work','settingclick Workspace(AssistantTab(2))','wait 100','shot context']
 run('connections','\n'.join(steps),prefs)
 
 # Change through pointer controls and verify after a separate launch.

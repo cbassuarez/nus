@@ -128,7 +128,7 @@ impl App {
     }
     pub(crate) fn font_pairing(&mut self,k:u8) {
         self.behavior.typography=Typography::default();
-        let (ui,term)=match k {1=>(Family::Areal,Family::JetBrains),2=>(Family::ArealSemiMono,Family::ArealMono),3=>(Family::Areal,Family::Victor),_=>(Family::Plex,Family::Plex)};
+        let (ui,term)=crate::settings::workspace::pairing(k);
         self.behavior.ui_font=ui;self.behavior.term_font=term;self.behavior.ui_weight=Weight::Regular;self.behavior.term_weight=Weight::Regular;
         self.behavior.typography.editor_family=term;self.apply_fonts();
     }

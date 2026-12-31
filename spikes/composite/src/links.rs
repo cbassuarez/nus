@@ -143,7 +143,7 @@ impl App {
                 self.activate(tab);
                 self.open_url(&url, false);
             }
-            crate::settings::Links::NewTab => self.open_url(&url, true),
+            crate::settings::Links::NewTab => self.open_url_from(&url, true, self.tabs.get(tab).map(|t| t.id)),
         }
         self.dirty = true;
     }

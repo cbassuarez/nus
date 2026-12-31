@@ -55,7 +55,27 @@ pub struct Request {
 pub struct Deferred {
     pub reply: Sender<Value>,
     pub what: DeferredWhat,
+    source: std::rc::Weak<std::cell::RefCell<crate::browser::Shared>>,
+    document: Option<std::time::Instant>,
+    url: String,
     pub since: std::time::Instant,
+}
+
+impl Deferred {
+    // A CDP id and a tab index can both be reused by a different page.
+    pub(crate) fn still_matches(&self, app: &App) -> bool {
+        let (tab, right) = self.what.target();
+        let Some(web) = app.web_pane(tab, right) else { return false };
+        if !self.source.ptr_eq(&std::rc::Rc::downgrade(&web.tab.shared)) { return false; }
+        let state = web.tab.shared.borrow();
+        state.opened_at == self.document && state.url == self.url && !state.gone && !state.closing
+    }
+}
+
+impl DeferredWhat {
+    fn target(&self) -> (usize, bool) {
+        match *self { Self::Cdp(i, right, ..) | Self::Shot(i, right) => (i, right) }
+    }
 }
 
 pub enum DeferredWhat {
@@ -85,12 +105,20 @@ impl App {
     /// palette or a chord would do; nothing is only reachable this way.
     /// A request from the instance port: answered now, or parked in
     /// `deferred` until the page answers (a CDP reply, a capture).
-    pub fn remote_request(&mut self, req: Request) {
+    pub fn remote_request(&mut self, mut req: Request) {
         if crate::private::enabled() { let _ = req.reply.send(json!({"ok":false,"error":"Remote control is unavailable in incognito"})); return; }
         // The door decides what may be asked, before anything is done.
         if !req.origin.allows(&req.cmd) {
             let _ = req.reply.send(json!({"ok":false,"error":format!("{} is not available from the phone", req.cmd)}));
             return;
+        }
+        // The previously shipped stdio bridge identified itself with "who".
+        // Keep consent and tab metadata rules when only the app was upgraded.
+        if matches!(req.cmd.as_str(),"page"|"ls") && req.args["who"].is_string() {
+            req.args["_mcp"] = Value::Bool(true);
+        }
+        if req.cmd == "page" && req.args["_mcp"] == true && req.args["what"] != "open" {
+            return self.ask_page_read(&req.args, req.reply);
         }
         // Hands answer through the band, on their own time.
         if req.cmd == "hands" {
@@ -101,7 +129,19 @@ impl App {
                 // `remote` left the description of what to wait for.
                 let what = self.take_deferred_what(&v);
                 match what {
-                    Some(what) => self.deferred.push(Deferred { reply: req.reply, what, since: crate::clock::now() }),
+                    Some(what) => {
+                        let (tab, right) = what.target();
+                        let Some(web) = self.web_pane(tab, right) else {
+                            let _ = req.reply.send(json!({"ok":false,"error":"The page closed."}));
+                            return;
+                        };
+                        let source = std::rc::Rc::downgrade(&web.tab.shared);
+                        let (document, url) = {
+                            let state = web.tab.shared.borrow();
+                            (state.opened_at, state.url.clone())
+                        };
+                        self.deferred.push(Deferred { reply: req.reply, what, source, document, url, since: crate::clock::now() });
+                    },
                     None => {
                         let _ = req.reply.send(json!({ "ok": false, "error": "nothing to wait for" }));
                     }
@@ -141,6 +181,10 @@ impl App {
         }
         let mut still = Vec::new();
         for d in std::mem::take(&mut self.deferred) {
+            if !d.still_matches(self) {
+                let _ = d.reply.send(json!({"ok":false,"error":"The requested page moved or changed."}));
+                continue;
+            }
             match &d.what {
                 DeferredWhat::Cdp(tab, right, id, shape) => {
                     let reply = self.tabs.get(*tab).and_then(|t| if *right { t.right.as_ref() } else { Some(&t.left) }).and_then(|p| match p {
@@ -191,18 +235,34 @@ impl App {
         self.deferred = still;
     }
 
-    /// The web pane a request means: `tab` (1-based) or the active tab; the
-    /// page on either side of it.
-    fn page_pane(&self, args: &Value) -> Result<(usize, bool), String> {
-        let i = args.get("tab").and_then(|t| t.as_u64()).map(|t| (t as usize).saturating_sub(1)).unwrap_or(self.active);
+    fn source_tab(&self, args: &Value) -> Result<usize, String> {
+        if let Some(tab) = args.get("tab") {
+            return tab.as_u64().and_then(|n| usize::try_from(n).ok())
+                .and_then(|n| n.checked_sub(1)).ok_or_else(|| "Tab numbers start at one.".into());
+        }
+        if let Some(uid) = args.get("pane").and_then(Value::as_str) {
+            return self.pane_by_uid(uid).map(|p|p.0).ok_or_else(|| "That terminal closed.".into());
+        }
+        if args["_mcp"] == true { return Err("Choose a tab explicitly outside a nus terminal.".into()); }
+        Ok(self.active)
+    }
+
+    pub(crate) fn page_pane(&self, args: &Value) -> Result<(usize, bool), String> {
+        let i = self.source_tab(args)?;
         let tab = self.tabs.get(i).ok_or("no such tab")?;
-        if matches!(tab.left, Pane::Web(_)) {
-            return Ok((i, false));
+        let left = matches!(tab.left, Pane::Web(_));
+        let right = matches!(tab.right, Some(Pane::Web(_)));
+        if let Some(side) = args.get("right").and_then(Value::as_bool) {
+            if if side { right } else { left } { return Ok((i, side)); }
+            return Err("No page on the selected side.".into());
         }
-        if matches!(tab.right, Some(Pane::Web(_))) {
-            return Ok((i, true));
+        match (left, right) {
+            (true, true) if args["_mcp"] == true => Err("Choose the left or right page explicitly.".into()),
+            (true, true) => Ok((i,tab.focus_right)),
+            (true, false) => Ok((i,false)),
+            (false,true) => Ok((i,true)),
+            _ => Err("no page on that tab".into()),
         }
-        Err("no page on that tab".into())
     }
 
     fn web_pane(&self, tab: usize, right: bool) -> Option<&crate::app::WebPane> {
@@ -246,6 +306,7 @@ impl App {
                     .map(|(i, t)| {
                         let pane = |p: &Pane| match p {
                             Pane::Term(t) => json!({ "kind": "shell", "title": t.title, "cwd": t.term.cwd, "pid": t.pty.pid(), "profile": self.profiles.get(t.profile).map(|p| p.name.clone()) }),
+                            Pane::Web(_) if b("_mcp") => json!({"kind":"page"}),
                             Pane::Web(w) => {
                                 let sh = w.tab.shared.borrow();
                                 json!({ "kind": "page", "title": sh.title, "url": sh.url })
@@ -261,8 +322,8 @@ impl App {
                             "index": i + 1,
                             "id": t.id,
                             "active": i == self.active,
-                            "label": self.tab_label(i),
-                            "title": t.title(),
+                            "label": if b("_mcp") { String::new() } else { self.tab_label(i) },
+                            "title": if b("_mcp") { String::new() } else { t.title() },
                             "name": t.name,
                             "pinned": t.pinned,
                             "hatch": t.hatch,
@@ -298,14 +359,14 @@ impl App {
                         self.sync_now();
                         Ok(json!({ "started": true }))
                     }
-                    "key" => Ok(json!({ "key": crate::syncui::make_key() })),
+                    "key" => Ok(json!({ "key": crate::syncui::make_key()? })),
                     "join" => {
                         let Some(w) = s("key") else { return Err("join needs key".into()) };
                         // The nus5- word, or the 24 words of a paper key.
                         let Some(k) = nus_sync::decode_any(&w) else {
                             return Err("that isn't a nus key: a nus5- word or 24 words".into());
                         };
-                        crate::syncui::write_key(&nus_sync::encode_key(&k));
+                        crate::syncui::write_key(&nus_sync::encode_key(&k))?;
                         self.sync_now();
                         Ok(Value::Null)
                     }
@@ -320,7 +381,7 @@ impl App {
                         self.save_prefs();
                         Ok(Value::Null)
                     }
-                    other => Err(format!("sync: now · key · join · status · folder · git · paper · devices · rotate · conflicts · restore · forge, not {other}")),
+                    other => Err(format!("Unknown sync action {other}. Try now · key · join · status · folder · git · notes · paper · devices · rotate · conflicts · restore · forge")),
                 }
             }
             "layout" => {
@@ -498,9 +559,12 @@ impl App {
                 Ok(Value::Null)
             }
             "block" => {
-                let i = n("tab").map(|t| t.saturating_sub(1)).unwrap_or(self.active);
+                let i = self.source_tab(args)?;
                 let Some(tab) = self.tabs.get(i) else { return Err("no such tab".into()) };
-                let Pane::Term(t) = &tab.left else { return Err("that tab is not a shell".into()) };
+                let side = args.get("pane").and_then(Value::as_str).and_then(|uid|self.pane_by_uid(uid))
+                    .filter(|(source,_)| *source == i).map(|(_,side)|side).unwrap_or(tab.focus_right);
+                let pane = if side {tab.right.as_ref()} else {Some(&tab.left)};
+                let Some(Pane::Term(t)) = pane else { return Err("that pane is not a shell".into()) };
                 let blocks = t.blocks();
                 let which = s("which").unwrap_or_else(|| "last".into());
                 let picked: Vec<&crate::blocks::Block> = match which.as_str() {
@@ -539,8 +603,9 @@ impl App {
             }
             "ask" => {
                 let Some(q) = s("q") else { return Err("ask needs q".into()) };
-                self.ask_from_remote(&q);
-                Ok(Value::Null)
+                let uid = args.get("pane").and_then(Value::as_str);
+                self.ask_from_remote(&q, uid)?;
+                Ok(json!({"accepted":true}))
             }
             // Eyes: the page beside the shell, as the assistant reads it.
             "page" => {
@@ -548,6 +613,21 @@ impl App {
                 match what.as_str() {
                     "open" => {
                         let url = s("url").ok_or("open needs a url")?;
+                        if b("_mcp") {
+                            let parsed = url::Url::parse(&url).map_err(|_|"Choose an HTTP or HTTPS page.")?;
+                            if !matches!(parsed.scheme(), "http" | "https") || crate::webkit::protected(&url) {
+                                return Err("This page cannot be opened in the assistant browser.".into());
+                            }
+                            let web = self.new_web_pane_in(&url, crate::containers::ASSISTANT)
+                                .ok_or("Could not create the assistant browser.")?;
+                            let tab = self.make_tab(Pane::Web(web), None);
+                            let id = tab.id;
+                            let index = self.tabs.len();
+                            self.insert_tab_at(index, tab);
+                            self.layout();
+                            self.dirty = true;
+                            return Ok(json!({"tab":index+1,"id":id,"opened":url,"background":true}));
+                        }
                         let beside = args.get("beside").and_then(|b| b.as_bool()).unwrap_or(true);
                         if beside {
                             self.open_url(&url, false);

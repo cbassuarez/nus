@@ -24,6 +24,9 @@ pub enum Target {
     Replay(crate::replay::HistoryHit),
     Mercury(crate::me::CardHit),
     Import(crate::me::CardHit),
+    Profile(crate::me::CardHit),
+    ProfileField,
+    ArrivalSkip,
     /// A page dialog's command, by index.
     PageDialog(usize),
     Space(u64, crate::space::Action),
@@ -73,11 +76,147 @@ impl App {
         }
     }
 
+    /// Present only the foreground dialog while setup covers the workspace.
+    /// A token or pairing key is never included in a node's value.
+    fn profile_access_tree(&mut self) -> Option<TreeUpdate> {
+        use crate::me::{CardHit, Step};
+        if !self.me_card.open && !self.arriving() { return None; }
+        let c = &self.me_card;
+        self.access_map.clear();
+        let mut root = Node::new(Role::Dialog);
+        root.set_modal();
+        let mut nodes = Vec::new();
+        let mut children = Vec::new();
+        let mut focus = NodeId(ROOT);
+        if self.arriving() {
+            root.set_label("Welcome to nus");
+            let id = NodeId(90);
+            let mut n = Node::new(Role::Button);
+            n.set_label("Skip introduction");
+            n.set_bounds(bounds(self.arrival_skip_rect()));
+            n.add_action(Action::Click);
+            self.access_map.insert(id.0, Target::ArrivalSkip);
+            children.push(id);
+            nodes.push((id, n));
+            focus = id;
+        } else {
+            let title = match c.step {
+                Some(Step::Hello) => "Welcome to nus. Set up a local profile.",
+                Some(Step::Name) => "Your name",
+                Some(Step::Face) if c.picker.is_some() => "Choose an emoji",
+                Some(Step::Face) => "Choose your avatar",
+                Some(Step::Device) => "Name this device",
+                Some(Step::Sync) => "Where to keep your profile",
+                Some(Step::Folder) => "Sync folder",
+                Some(Step::Forge) => "Git host",
+                Some(Step::ForgeToken) => "Access token",
+                Some(Step::ForgeWait) => "Sign in to sync",
+                Some(Step::Key) => "Sync key",
+                Some(Step::Terms) => "Privacy and terms",
+                Some(Step::Done) => "Your profile is ready",
+                _ => "Your profile",
+            };
+            root.set_label(title);
+            root.set_bounds(bounds(c.rect));
+            if let Some((rect, _, _)) = c.field.filter(|_| c.typing()) {
+                let secret = matches!(c.step, Some(Step::ForgeToken | Step::Key));
+                let mut input = Node::new(if secret { Role::PasswordInput } else { Role::TextInput });
+                input.set_label(if c.picker.is_some() { "Search emoji" } else { title });
+                if let Some(picker) = &c.picker {
+                    input.set_description("Tab changes groups. Use the arrow keys to move and Enter to select.");
+                    for (i, (_, hit)) in c.hits.iter().enumerate() {
+                        if matches!(hit, CardHit::Emoji(_)) {
+                            let id = NodeId(100 + i as u64);
+                            input.push_controlled(id);
+                            if picker.selected(*hit, &c.input) { input.set_active_descendant(id); }
+                        }
+                    }
+                }
+                if !secret { input.set_value(c.input.clone()); }
+                input.set_bounds(bounds(rect));
+                input.add_action(Action::SetValue);
+                let id = NodeId(91);
+                self.access_map.insert(id.0, Target::ProfileField);
+                children.push(id);
+                nodes.push((id, input));
+                focus = id;
+            }
+            for (i, (rect, hit)) in c.hits.iter().enumerate() {
+                let label = match *hit {
+                    CardHit::Next if c.step == Some(Step::Hello) => "Get started",
+                    CardHit::Next if c.photo_focus => "Choose photo",
+                    CardHit::Next if c.editing => "Save",
+                    CardHit::Next => "Continue",
+                    CardHit::Back if c.editing => "Cancel",
+                    CardHit::Back => "Back",
+                    CardHit::NotNow => "Not now",
+                    CardHit::Close => "Close",
+                    CardHit::More => "Profile settings",
+                    CardHit::Face(0) => "Initial",
+                    CardHit::Face(1) => "Emoji",
+                    CardHit::Face(_) => "Photo",
+                    CardHit::Emoji(i) => c.picker.as_ref()?.results.get(i)?.1,
+                    CardHit::EmojiGroup(i) => crate::me::emoji_picker::Picker::group_label(i),
+                    CardHit::EmojiPage(false) => "Previous results",
+                    CardHit::EmojiPage(true) => "Next results",
+                    CardHit::CancelEmoji => "Cancel emoji selection",
+                    CardHit::PickPicture => "Choose a photo",
+                    CardHit::SetupSync => "Set up sync",
+                    CardHit::Edit(Step::Name) => "Edit name",
+                    CardHit::Edit(Step::Face) => "Edit avatar",
+                    CardHit::Edit(_) => "Edit device name",
+                    CardHit::Folder => "Open profile folder",
+                    CardHit::Way(0) => "Local",
+                    CardHit::Way(1) => "Synced folder",
+                    CardHit::Way(_) => "Private Git repository",
+                    CardHit::ForgeKind(i) => crate::forge::Kind::ALL[i as usize].name(),
+                    CardHit::ForgeSignIn => "Sign in with GitHub",
+                    CardHit::ForgeToken => "Use an access token",
+                    CardHit::ForgeFound(_) => "Use this account",
+                    CardHit::OpenCodePage => "Open verification page",
+                    CardHit::CopyCode => "Copy code",
+                    CardHit::KeyMode(0) => "Create a key",
+                    CardHit::KeyMode(_) => "Use my key",
+                    CardHit::CopyKey => "Copy key",
+                    CardHit::TermsTab(0) => "Privacy",
+                    CardHit::TermsTab(1) => "Terms",
+                    CardHit::TermsTab(_) => "Licenses",
+                    CardHit::Agree => "Agree and finish",
+                    _ => continue,
+                };
+                let id = NodeId(100 + i as u64);
+                let mut action = Node::new(Role::Button);
+                action.set_label(label);
+                if let Some(picker) = &c.picker {
+                    if matches!(hit, CardHit::Emoji(_) | CardHit::EmojiGroup(_)) {
+                        action.set_selected(picker.selected(*hit, &c.input));
+                    }
+                }
+                action.set_bounds(bounds(*rect));
+                action.add_action(Action::Click);
+                self.access_map.insert(id.0, Target::Profile(*hit));
+                children.push(id);
+                nodes.push((id, action));
+            }
+            if c.step == Some(Step::Terms) {
+                let (lead, text) = crate::me::fine_print(c.terms_tab);
+                let mut n = Node::new(Role::Label);
+                n.set_label(format!("{lead}\n{}", text.join("\n")));
+                children.insert(0, NodeId(92));
+                nodes.push((NodeId(92), n));
+            }
+        }
+        root.set_children(children);
+        nodes.push((NodeId(ROOT), root));
+        Some(TreeUpdate { nodes, tree: Some(TreeInfo::new(NodeId(ROOT))), tree_id: TreeId::ROOT, focus })
+    }
+
     /// Build the whole tree. Ids below 100 are structure; the rest are
     /// handed out per frame and mapped back to targets in `access_map`.
     pub fn access_tree(&mut self) -> TreeUpdate {
         if let Some(tree) = self.mercury_access_tree() { return tree; }
         if let Some(tree) = self.import_access_tree() { return tree; }
+        if let Some(tree) = self.profile_access_tree() { return tree; }
         if let Some(tree) = self.page_menu_access_tree() { return tree; }
         let mut nodes: Vec<(NodeId, Node)> = Vec::new();
         let mut map: HashMap<u64, Target> = HashMap::new();
@@ -158,17 +297,17 @@ impl App {
                 S::Rename => "rename window".into(),
                 S::NewWindow | S::RailNew => "new window".into(),
                 S::Rail(k) => format!("window {}", self.windows.get(k).map(|e| e.name.clone()).unwrap_or_else(|| self.window_name())),
-                S::Look => "look: hot swap".into(),
+                S::Look => "open Look settings".into(),
                 S::LookPreset(k) => format!("theme {}", crate::themes::all().into_iter().nth(k).map(|p| p.name).unwrap_or_default()),
                 S::LookQuick(q) => format!("quick {:?}", q).to_lowercase(),
-                S::LookStudio => "open the look studio".into(),
+                S::LookStudio => "choose footer themes".into(),
                 S::Closed => "recently closed".into(),
                 S::Files => "files, the folder this window works in".into(),
                 S::FilesPin => "keep this folder, or let it follow the shell".into(),
                 S::FilesUp => "up one folder".into(),
                 S::Notes => "notes: open tasks and notes".into(),
                 S::NotesNew => "new note".into(),
-                S::NotesRow(k) => match self.notes_side.rows.get(k) { Some(crate::notes_side::Row::Head(_)) => "fold this section".into(), Some(crate::notes_side::Row::Task(t)) => format!("task {}, go to it", t.words), Some(crate::notes_side::Row::Note(p)) => format!("note {}", crate::notes_index::title_of(p).unwrap_or_default()), Some(crate::notes_side::Row::Tag(t, n)) => format!("tag {t}, {n} notes"), None => String::new() },
+                S::NotesRow(k) => match self.notes_side.rows.get(k) { Some(crate::notes_side::Row::History(n)) => format!("Personal note history, {n} conflicts"), Some(crate::notes_side::Row::Head(_)) => "fold this section".into(), Some(crate::notes_side::Row::Task(t)) => format!("task {}, go to it", t.words), Some(crate::notes_side::Row::Note(p)) => format!("note {}", crate::notes_index::title_of(p).unwrap_or_default()), Some(crate::notes_side::Row::Tag(t, n)) => format!("tag {t}, {n} notes"), None => String::new() },
                 S::NotesTick(k) => match self.notes_side.rows.get(k) { Some(crate::notes_side::Row::Task(t)) => format!("tick task {}", t.words), _ => "tick".into() },
                 S::FileRow(k) => self.tree.rows.get(k).map(|n| if n.dir { format!("folder {}", n.name) } else { format!("file {}", n.name) }).unwrap_or_default(),
                 S::GitScm => "source control for this folder's repository".into(),
@@ -202,11 +341,11 @@ impl App {
             side_kids.push(id);
         }
         // The welcome page's buttons.
-        for (i, (r, act)) in self.welcome_hits.clone().into_iter().enumerate().filter(|_| self.tabs.get(self.active).is_some_and(|t|matches!(t.left,Pane::Hints(_))||matches!(t.right,Some(Pane::Hints(_))))) {
+        for (i, hit) in self.welcome_hits.iter().enumerate().filter(|_| self.settings_view.is_none() && !self.me_card.open && self.tabs.get(self.active).is_some_and(|t|matches!(t.left,Pane::Hints(_))||matches!(t.right,Some(Pane::Hints(_))))) {
             let id = fresh(&mut map, Target::Welcome(i));
             let mut n = Node::new(Role::Button);
-            n.set_label(format!("welcome {:?}", act).to_lowercase());
-            n.set_bounds(bounds(r));
+            n.set_label(hit.label.clone());
+            n.set_bounds(bounds(hit.bounds));
             n.add_action(Action::Click);
             nodes.push((id, n));
             side_kids.push(id);
@@ -539,12 +678,37 @@ impl App {
 
     /// A screen reader (or automation) activated a node.
     pub fn access_action(&mut self, req: ActionRequest) {
-        if let Some(Target::PageDialog(i)) = self.access_map.get(&req.target_node.0).copied() {
-            if req.action == Action::Click { self.page_dialog_access_act(i); }
+        if self.arriving() {
+            if req.action == Action::Click && matches!(self.access_map.get(&req.target_node.0), Some(Target::ArrivalSkip)) {
+                self.finish_arrival();
+                self.splash = None;
+                self.dirty = true;
+            }
             return;
         }
-        if let Some(Target::Import(hit))=self.access_map.get(&req.target_node.0).copied() {
-            match req.action {Action::Click=>self.me_hit(hit),Action::Focus=>{if let crate::me::CardHit::ImportSource(i)=hit{self.me_card.import.source=i;}self.me_card.import.focus=usize::from(hit==crate::me::CardHit::ImportOpen);self.dirty=true;},_=>{}}
+        if self.me_card.open && self.me_card.mercury_reveal.is_none() {
+            let target = self.access_map.get(&req.target_node.0).copied();
+            if self.me_card.shown != Some(self.me_card.step) { return; }
+            match (target, req.action) {
+                (Some(Target::Profile(hit) | Target::Import(hit)), Action::Click)
+                    if self.me_card.hits.iter().any(|(_, h)| *h == hit) => self.me_hit(hit),
+                (Some(Target::ProfileField), Action::SetValue) if self.me_card.typing() => {
+                    if let Some(accesskit::ActionData::Value(value)) = req.data {
+                        self.me_card.seed(String::new());
+                        self.me_ime(&value, true);
+                    }
+                }
+                (Some(Target::Import(hit)), Action::Focus) => {
+                    if let crate::me::CardHit::ImportSource(i) = hit { self.me_card.import.source = i; }
+                    self.me_card.import.focus = usize::from(hit == crate::me::CardHit::ImportOpen);
+                    self.dirty = true;
+                }
+                _ => {}
+            }
+            return;
+        }
+        if let Some(Target::PageDialog(i)) = self.access_map.get(&req.target_node.0).copied() {
+            if req.action == Action::Click { self.page_dialog_access_act(i); }
             return;
         }
         if self.me_card.mercury_reveal.is_some() {
@@ -594,8 +758,8 @@ impl App {
             }
             (Action::Click, Target::Side(h)) => self.side_action(h, false),
             (Action::Click, Target::Welcome(i)) => {
-                if let Some((_, act)) = self.welcome_hits.get(i).cloned() {
-                    self.welcome_act(act);
+                if let Some(hit) = self.welcome_hits.get(i).filter(|_| self.settings_view.is_none() && !self.me_card.open) {
+                    self.welcome_act(hit.act.clone());
                 }
             }
             (action @ (Action::SetValue | Action::Increment | Action::Decrement), Target::Setting(Hit::Slider(kind, _, _), _)) => {

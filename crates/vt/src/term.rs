@@ -571,7 +571,13 @@ impl Term {
                 _ => return,
             };
             let line = self.primary.abs_row(self.cursor.row);
-            let col = self.cursor.col;
+            // A pending wrap puts a command/output boundary just *past*
+            // the last column, even though the cursor is drawn on it.
+            let col = self.cursor.col
+                + usize::from(
+                    self.cursor.wrap_next
+                        && matches!(kind, MarkKind::OutputStart | MarkKind::CommandEnd(_)),
+                );
             // A prompt redrawn on the same line replaces the last mark there.
             if let Some(last) = self.marks.last() {
                 if last.line == line && last.kind == kind {
@@ -1063,15 +1069,27 @@ impl Term {
             .marks
             .iter()
             .find(|m| matches!(m.kind, MarkKind::CommandEnd(_)) && m.line >= c.line)
-            .map(|m| m.line)
-            .unwrap_or(grid.abs_row(self.cursor.row) + 1);
+            .map(|m| (m.line, m.col))
+            .unwrap_or_else(|| {
+                let row = if self.on_alt_screen() {
+                    self.saved_cursor[0].row
+                } else {
+                    self.cursor.row
+                };
+                (grid.abs_row(row), grid.cols())
+            });
         let mut lines = Vec::new();
-        let mut line = start;
-        while line < end {
+        for line in start.max(grid.oldest_abs())..end.0 {
             if let Some(row) = grid.row_abs(line) {
-                lines.push(row.text().trim_end().to_string());
+                lines.push(row.text());
             }
-            line += 1;
+        }
+        // A command like printf can end mid-row. Stop at the mark so a
+        // prompt printed on the same row stays out of the copied output.
+        if end.0 >= start && end.1 != 0 {
+            if let Some(row) = grid.row_abs(end.0) {
+                lines.push(row.text_columns(0, end.1).trim_end().to_string());
+            }
         }
         while lines.last().is_some_and(|l| l.is_empty()) {
             lines.pop();
@@ -1083,72 +1101,49 @@ impl Term {
     /// without a newline. Positions are (line, col); order doesn't matter.
     pub fn text_range(&self, a: (u64, usize), b: (u64, usize)) -> String {
         let (start, end) = if a <= b { (a, b) } else { (b, a) };
-        let grid = &self.primary;
-        let mut out = String::new();
-        let mut line = start.0;
-        while line <= end.0 {
-            let Some(row) = grid.row_abs(line) else {
-                line += 1;
-                continue;
-            };
-            let chars: Vec<char> = row
-                .cells
-                .iter()
-                .filter(|c| !c.flags.contains(crate::cell::Flags::WIDE_SPACER))
-                .map(|c| c.ch)
-                .collect();
-            let from = if line == start.0 { start.1 } else { 0 };
-            let to = if line == end.0 {
-                (end.1 + 1).min(chars.len())
-            } else {
-                chars.len()
-            };
-            let piece: String = chars
-                .get(from.min(chars.len())..to.max(from.min(chars.len())))
-                .unwrap_or(&[])
-                .iter()
-                .collect();
-            if line == end.0 || row.wrapped {
-                out.push_str(&piece);
-            } else {
-                out.push_str(piece.trim_end());
-                out.push('\n');
-            }
-            line += 1;
-        }
-        out
+        self.grid()
+            .text_between(start, (end.0, end.1.saturating_add(1)))
     }
 
     /// The word around a cell: letters, digits and path-ish punctuation.
     pub fn word_at(&self, line: u64, col: usize) -> Option<(usize, usize)> {
-        let row = self.primary.row_abs(line)?;
-        let is_word = |c: char| c.is_alphanumeric() || "_-./\\:~@+=%".contains(c);
-        let chars: Vec<char> = row.cells.iter().map(|c| c.ch).collect();
-        let c = chars.get(col).copied()?;
-        if !is_word(c) {
-            return Some((col, col));
+        let row = self.grid().row_abs(line)?;
+        let is_word = |i| {
+            let c = row.cells[row.glyph_start(i)].ch;
+            c.is_alphanumeric() || "_-./\\:~@+=%".contains(c)
+        };
+        let mut a = row.glyph_start(col);
+        let mut b = a + usize::from(row.cells.get(a)?.flags.contains(Flags::WIDE));
+        if is_word(a) {
+            while a > 0 && is_word(a - 1) {
+                a -= 1;
+            }
+            while b + 1 < row.cells.len() && is_word(b + 1) {
+                b += 1;
+            }
         }
-        let mut a = col;
-        while a > 0 && is_word(chars[a - 1]) {
-            a -= 1;
-        }
-        let mut b = col;
-        while b + 1 < chars.len() && is_word(chars[b + 1]) {
-            b += 1;
-        }
-        Some((a, b))
+        Some((a, b.min(row.cells.len() - 1)))
     }
 
     /// The last non-blank column of a line (for line selection).
     pub fn line_end(&self, line: u64) -> usize {
-        self.primary
-            .row_abs(line)
-            .map(|r| r.text().chars().count().saturating_sub(1))
+        let Some(row) = self.grid().row_abs(line) else {
+            return 0;
+        };
+        row.cells
+            .iter()
+            .rposition(|c| !c.ch.is_whitespace())
+            .map(|i| {
+                (i + usize::from(row.cells[i].flags.contains(Flags::WIDE))).min(self.cols() - 1)
+            })
             .unwrap_or(0)
     }
 
     /// The block a line belongs to: (prompt line, command text, exit) from marks.
     pub fn block_at(&self, line: u64) -> Option<(u64, u64, String, Option<i32>)> {
+        if self.on_alt_screen() {
+            return None;
+        }
         let starts: Vec<usize> = self
             .marks
             .iter()
@@ -1180,10 +1175,11 @@ impl Term {
 
     /// Is the shell sitting at a prompt (the last mark is A or B)?
     pub fn at_prompt(&self) -> bool {
-        matches!(
-            self.marks.last().map(|m| m.kind),
-            Some(MarkKind::PromptStart | MarkKind::CommandStart)
-        )
+        !self.on_alt_screen()
+            && matches!(
+                self.marks.last().map(|m| m.kind),
+                Some(MarkKind::PromptStart | MarkKind::CommandStart)
+            )
     }
 
     /// The command text between a B mark and the next C (or the cursor).
@@ -1197,29 +1193,18 @@ impl Term {
                     && (m.line > b.line || (m.line == b.line && m.col >= b.col))
             })
             .map(|m| (m.line, m.col))
-            .unwrap_or((grid.abs_row(self.cursor.row), self.cursor.col));
-        let mut out = String::new();
-        let mut line = b.line;
-        while line <= end.0 {
-            if let Some(row) = grid.row_abs(line) {
-                let text: String = row.text();
-                let from = if line == b.line { b.col } else { 0 };
-                let to = if line == end.0 {
-                    end.1.min(text.chars().count())
+            .unwrap_or_else(|| {
+                let cursor = if self.on_alt_screen() {
+                    self.saved_cursor[0]
                 } else {
-                    text.chars().count()
+                    self.cursor
                 };
-                if to > from {
-                    let piece: String = text.chars().skip(from).take(to - from).collect();
-                    out.push_str(piece.trim_end());
-                    if line < end.0 {
-                        out.push('\n');
-                    }
-                }
-            }
-            line += 1;
-        }
-        out.trim().to_string()
+                (
+                    grid.abs_row(cursor.row),
+                    cursor.col + usize::from(cursor.wrap_next),
+                )
+            });
+        grid.text_between((b.line, b.col), end).trim().to_string()
     }
 
     /// A selection in the command being typed, as the shell's line editor
@@ -1266,7 +1251,10 @@ impl Term {
             }
             line += 1;
         }
-        let cursor = (grid.abs_row(self.cursor.row), self.cursor.col);
+        let cursor = (
+            grid.abs_row(self.cursor.row),
+            self.cursor.col + usize::from(self.cursor.wrap_next),
+        );
         let on = |l: u64| l >= mark.line && l <= last;
         if !on(end.0) || !on(cursor.0) || start.0 < mark.line {
             return None;
@@ -1274,6 +1262,7 @@ impl Term {
         let before = |p: (u64, usize)| cells.iter().take_while(|c| **c < p).count();
         let through = |p: (u64, usize)| cells.iter().take_while(|c| **c <= p).count();
         let to = through(end).min(text);
+        let start = (start.0, grid.row_abs(start.0)?.glyph_start(start.1));
         let from = before(start).min(to);
         (to > from).then(|| (from, to, before(cursor)))
     }
@@ -1365,15 +1354,30 @@ impl Term {
             return;
         }
         let template = Cell::erased_from(&self.cursor.template);
-        let cursor_row = self.cursor.row;
-        let shift = self.primary.resize(cols, rows, &template, cursor_row);
-        self.alternate.resize(cols, rows, &template, cursor_row);
-        let shift = if self.modes.contains(Modes::ALT_SCREEN) {
-            0
+        // A full-screen program can park its cursor anywhere. Keep the
+        // underlying shell anchored to its own line as history moves in/out.
+        let alt = self.on_alt_screen();
+        let primary_cursor = if alt {
+            self.saved_cursor[0]
         } else {
-            shift
+            self.cursor
         };
-        self.cursor.row = (self.cursor.row as isize + shift).clamp(0, rows as isize - 1) as usize;
+        let primary_shift = self.primary.resize(
+            cols,
+            rows,
+            &Cell::erased_from(&primary_cursor.template),
+            primary_cursor.row,
+        );
+        let alt_shift = self
+            .alternate
+            .resize(cols, rows, &template, self.cursor.row);
+        let shift = if alt {
+            self.saved_cursor[0].row = primary_cursor.row.saturating_add_signed(primary_shift);
+            alt_shift
+        } else {
+            primary_shift
+        };
+        self.cursor.row = self.cursor.row.saturating_add_signed(shift).min(rows - 1);
         self.cursor.col = self.cursor.col.min(cols - 1);
         self.cursor.wrap_next = false;
         for c in self.saved_cursor.iter_mut() {
@@ -2383,6 +2387,45 @@ mod tests {
     }
 
     #[test]
+    fn selection_reads_the_displayed_screen() {
+        let mut t = term(20, 3);
+        feed(&mut t, "\x1b]133;A\x07$ \x1b]133;B\x07shell");
+        feed(&mut t, "\x1b[?1049h\x1b[Hone two");
+        assert_eq!(t.text_range((0, 6), (0, 4)), "two");
+        assert_eq!(t.word_at(0, 4), Some((4, 6)));
+        assert_eq!(t.line_end(0), 6);
+        assert!(!t.at_prompt());
+        assert_eq!(t.block_at(0), None);
+        feed(&mut t, "\x1b[?1049l");
+        assert_eq!(t.text_range((0, 2), (0, 6)), "shell");
+        assert!(t.at_prompt());
+    }
+
+    #[test]
+    fn wide_glyphs_keep_physical_selection_columns() {
+        let mut t = term(20, 2);
+        feed(&mut t, "漢字 path/名");
+        assert_eq!(t.text_range((0, 1), (0, 1)), "漢");
+        assert_eq!(t.text_range((0, 5), (0, 8)), "path");
+        assert_eq!(t.word_at(0, 3), Some((0, 3)));
+        assert_eq!(t.word_at(0, 11), Some((5, 11)));
+        assert_eq!(t.line_end(0), 11);
+        assert_eq!(t.text_range((0, 0), (0, t.line_end(0))), "漢字 path/名");
+    }
+
+    #[test]
+    fn command_copy_keeps_soft_wraps_and_wide_prompt_columns() {
+        let mut t = term(8, 4);
+        feed(&mut t, "界 \x1b]133;B\x07echo ");
+        assert_eq!(t.command_text(&t.marks[0]), "echo");
+        feed(&mut t, "漢abcdef");
+        assert_eq!(t.command_text(&t.marks[0]), "echo 漢abcdef");
+        assert_eq!(t.command_selection((1, 1), (1, 1)), Some((5, 6, 12)));
+        feed(&mut t, "\r\n\x1b]133;C\x07");
+        assert_eq!(t.command_text(&t.marks[0]), "echo 漢abcdef");
+    }
+
+    #[test]
     fn a_selection_in_the_command_counts_from_its_start() {
         let mut t = term(40, 5);
         feed(&mut t, "\x1b]133;A\x07$ \x1b]133;B\x07echo hello world");
@@ -2427,6 +2470,22 @@ mod tests {
         // A full-screen program owns the keys.
         feed(&mut t, "\x1b[?1049h");
         assert_eq!(t.command_selection((2, 2), (2, 4)), None);
+    }
+
+    #[test]
+    fn command_output_keeps_a_partial_last_row_without_the_next_prompt() {
+        let mut t = term(12, 4);
+        feed(
+            &mut t,
+            "\x1b]133;C\x07a\r\n漢字\x1b]133;D;0\x07\x1b]133;A\x07$ ",
+        );
+        assert_eq!(t.output_text(&t.marks[0]), "a\n漢字");
+        let mut t = term(4, 2);
+        feed(&mut t, "\x1b]133;C\x07done\x1b]133;D;0\x07");
+        assert_eq!(t.output_text(&t.marks[0]), "done");
+        let mut t = term(8, 2);
+        feed(&mut t, "\x1b]133;C\x07ok\r\n\x1b]133;D;0\x07$ ");
+        assert_eq!(t.output_text(&t.marks[0]), "ok");
     }
 
     #[test]
@@ -2716,6 +2775,34 @@ mod tests {
         t.resize(10, 4);
         assert_eq!(t.grid().text(), "a\nb\nc\nd");
         assert_eq!(t.cursor().row, 3);
+    }
+
+    #[test]
+    fn resizing_a_fullscreen_app_preserves_the_shell_line() {
+        let mut t = term(10, 4);
+        feed(&mut t, "a\r\nb\r\n$ \x1b[?1049h\x1b[4;1H");
+        t.resize(10, 3);
+        feed(&mut t, "\x1b[?1049lecho");
+        assert_eq!(t.grid().text(), "a\nb\n$ echo");
+        assert_eq!(t.cursor().row, 2);
+
+        // With history above the prompt, growth pulls it back into view.
+        t.resize(10, 2);
+        feed(&mut t, "\x1b[?1049h\x1b[H");
+        t.resize(10, 4);
+        feed(&mut t, "\x1b[?1049l!");
+        assert_eq!(t.grid().text(), "a\nb\n$ echo!\n");
+        assert_eq!(t.cursor().row, 2);
+    }
+
+    #[test]
+    fn alternate_cursor_follows_its_own_line_on_shrink() {
+        let mut t = term(10, 4);
+        feed(&mut t, "\x1b[?1049h1\r\n2\r\n3\r\n4\x1b[3;2H");
+        t.resize(10, 3);
+        feed(&mut t, "!");
+        assert_eq!(t.grid().text(), "2\n3!\n4");
+        assert_eq!(t.cursor().row, 1);
     }
 
     #[test]

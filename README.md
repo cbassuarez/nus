@@ -70,8 +70,9 @@ A terminal, browser, editor, local processes and an optional assistant usually l
   client (`crates/lsp`); the prompt line gets a language server too.
 - **The ports board:** what's listening, who owns it (down to the shell that
   started it), and what to do about it.
-- **An assistant** that sees the shell, the block in focus and the page beside
-  it; skills from rules; a memory file.
+- **[Assistants](docs/ASSISTANTS.md)** for questions, terminal sessions and work in
+  a separate checkout. Review the context before sending it. Sharing a page
+  or tab list requires a fresh choice for each request.
 - **Remote control:** `nus ls · open · edit · launch · send-text · theme ·
   hatch · block · ask …` from any shell or script (`crates/cli`); rules can
   drive the window too.
@@ -84,7 +85,10 @@ A terminal, browser, editor, local processes and an optional assistant usually l
   sent; the card that sets it up says so.
 - **Sync without an account:** the profile on more than one device, sealed
   with a key you copy, carried by a folder you already sync or a private git
-  remote; last writer wins ([docs/SYNC.md](docs/SYNC.md)).
+  remote. See [profile sync](docs/SYNC.md) for the merge rules.
+- **[Personal Notes](docs/NOTES_HISTORY_SYNC.md)** with full local revision
+  history and optional encrypted sync. Compare independent edits, resolve a
+  conflict or restore an earlier version while keeping later edits.
 - **Targets:** Windows 11 (daily), macOS (Apple silicon) and Linux (Wayland +
   X11).
 
@@ -110,7 +114,7 @@ macOS app in the Blueprint theme. Click any screenshot for its original pixels.
 
 ## Status
 
-[Download the latest stable release](https://github.com/cbassuarez/nus/releases/latest) or read [what changed in 0.0.3](docs/releases/v0.0.3.md).
+[Download the latest stable release](https://github.com/cbassuarez/nus/releases/latest) or read [what changed in 0.0.4](docs/releases/v0.0.4.md).
 
 | Platform | Target | Stable installation |
 | --- | --- | --- |

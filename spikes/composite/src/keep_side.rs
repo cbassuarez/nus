@@ -36,11 +36,54 @@ fn host(source: &str) -> String {
     source.split("//").nth(1).unwrap_or(source).split('/').next().unwrap_or("").trim_start_matches("www.").to_string()
 }
 
+/// Already filed rows are normally exact matches, including on relaunch.
+/// Leave canonical URL matching to the worker under the library writer lock.
+fn unfiled_links<'a>(folders: &[Folder], entries: impl Iterator<Item = &'a Entry>) -> Vec<(String, String, String)> {
+    if !folders.iter().any(|f| f.kind == Kind::Plain && !f.items.is_empty()) { return vec![]; }
+    let known: std::collections::HashSet<_> = entries.filter(|e| !e.deleted)
+        .flat_map(|e| e.collections.iter().map(move |name| (name.as_str(), e.source.as_str()))).collect();
+    let mut missing = Vec::new();
+    for f in folders.iter().filter(|f| f.kind == Kind::Plain) {
+        for i in &f.items {
+            if !known.contains(&(f.name.as_str(), i.url.as_str())) {
+                missing.push((f.name.clone(), i.url.clone(), i.title.clone()));
+            }
+        }
+    }
+    missing
+}
+
 impl App {
     /// Each frame, cheaply: when the library or the pins changed, bring
     /// the pin roles and the plain folders in line with them.
     pub(crate) fn sync_kept_side(&mut self) {
         if crate::private::enabled() || !self.library.is_loaded() { return; }
+        // Deriving folders from the old collection set while filing would
+        // erase the import on the very next frame, including its disk copy.
+        if let Some(task) = &self.library.filing {
+            let result = match task.take() {
+                Ok(result) => result,
+                Err(std::sync::mpsc::TryRecvError::Empty) => return,
+                Err(_) => Err(std::io::Error::other("The library worker stopped.")),
+            };
+            self.library.filing = None;
+            match result {
+                Ok(entries) => {
+                    for e in entries {
+                        if self.library.entries.get(&e.id).is_none_or(|current| current.revision < e.revision) {
+                            self.library.remember(e);
+                        }
+                    }
+                    self.kept_side_seen = None;
+                }
+                Err(e) => {
+                    self.folders_filed = false;
+                    self.library.status = format!("Sidebar links saved. Library filing failed: {e}");
+                    self.notice_problem("Could not file links in the library", self.library.status.clone());
+                    return;
+                }
+            }
+        }
         let mut h = std::collections::hash_map::DefaultHasher::new();
         self.pins.items.hash(&mut h);
         self.folders.iter().filter(|f| f.kind == Kind::Plain).for_each(|f| (&f.name, f.items.len()).hash(&mut h));
@@ -48,8 +91,17 @@ impl App {
         if self.kept_side_seen == Some(seen) { return; }
         self.kept_side_seen = Some(seen);
         if !self.folders_filed {
+            let rows = unfiled_links(&self.folders, self.library.entries.values());
+            if !rows.is_empty() {
+                let store = self.library.store().clone();
+                self.library.filing = crate::work::Task::start(move |_| store.file_links(rows, crate::journal::now()));
+                // If the pool is full, try again on the next tick. A new
+                // import during this task resets folders_filed independently.
+                self.folders_filed = self.library.filing.is_some();
+                if !self.folders_filed { self.kept_side_seen = None; }
+                return;
+            }
             self.folders_filed = true;
-            self.file_folder_items();
         }
         self.sync_pin_roles();
         self.derive_folders();
@@ -89,16 +141,6 @@ impl App {
         }
     }
 
-    /// Once: what plain folders held before they were collections is filed
-    /// into them, so nothing a folder showed goes missing.
-    fn file_folder_items(&mut self) {
-        let held: Vec<(String, Item)> = self.folders.iter().filter(|f| f.kind == Kind::Plain).flat_map(|f| f.items.iter().map(|it| (f.name.clone(), it.clone()))).collect();
-        for (name, it) in held {
-            let filed = self.library.kept(&it.url, &None).is_some_and(|e| e.collections.contains(&name));
-            if !filed { self.keep_into_folder(&it.url, &it.title, None, &name); }
-        }
-    }
-
     /// Plain folders' rows from the collections; a collection with no folder
     /// gets one, a folder whose collection emptied goes.
     fn derive_folders(&mut self) {
@@ -116,7 +158,11 @@ impl App {
         }
         for f in self.folders.iter_mut().filter(|f| f.kind == Kind::Plain) {
             let mut kept: Vec<&Entry> = self.library.entries.values().filter(|e| !e.deleted && e.collections.contains(&f.name)).collect();
-            kept.sort_by(|a, b| b.saved.cmp(&a.saved).then(a.id.cmp(&b.id)));
+            // A batch shares a saved timestamp. Preserve its reviewed order
+            // across filing and relaunch instead of ordering ties by hash.
+            let order: std::collections::HashMap<_, _> = f.items.iter().enumerate()
+                .map(|(index, item)| (item.url.as_str(), index)).collect();
+            kept.sort_by_cached_key(|e| (std::cmp::Reverse(e.saved), order.get(e.source.as_str()).copied()));
             let items: Vec<Item> = kept.into_iter().map(|e| Item { title: if e.title.is_empty() { e.source.clone() } else { e.title.clone() }, url: e.source.clone(), detail: host(&e.source) }).collect();
             if f.items != items { f.items = items; changed = true; }
         }

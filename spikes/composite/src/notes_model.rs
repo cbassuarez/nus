@@ -20,7 +20,7 @@
 //! instead of passing for the original. Nothing here does I/O.
 
 use serde_json::{json, Map, Value};
-use sha2::{Digest, Sha256};
+pub use nus_sync::notes::revision_hash as sha256;
 
 pub const SCHEMA: u64 = 1;
 /// Text indexed per note; a longer body stays whole on disk and in the
@@ -44,11 +44,6 @@ pub fn valid_id(s: &str) -> bool {
 
 pub fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-
-/// SHA-256 of exact bytes: a note's content identity.
-pub fn sha256(bytes: &[u8]) -> String {
-    hex(&Sha256::digest(bytes))
 }
 
 /// SHA-256 of captured text, CRLF read as LF and nothing else changed.
@@ -191,7 +186,16 @@ impl Document {
         if self.crlf {
             header = header.replace('\n', "\r\n");
         }
+        // The reader bounds the bytes between the fences. Indentation or
+        // CRLF must not make a valid compact header impossible to reopen.
+        if header.len() > MAX_META {
+            header = self.meta_as_json();
+        }
         format!("---{nl}{header}{nl}---{nl}{}", self.body).into_bytes()
+    }
+
+    fn meta_as_json(&self) -> String {
+        serde_json::to_string(&self.meta).expect("JSON values serialize to JSON")
     }
 
     pub fn check_bounds(&self) -> Result<(), ModelError> {
@@ -201,7 +205,7 @@ impl Document {
         if self.sources().len() > MAX_SOURCES {
             return Err(ModelError::TooLarge("source list"));
         }
-        if !self.meta.is_empty() && serde_json::to_string(&self.meta).map_or(0, |s| s.len()) > MAX_META {
+        if !self.meta.is_empty() && self.meta_as_json().len() > MAX_META {
             return Err(ModelError::TooLarge("header"));
         }
         Ok(())
@@ -293,6 +297,8 @@ impl Document {
     pub fn stamp_commit(&mut self, previous_sha256: Option<&str>, now: u64) {
         let next = self.revision() + 1;
         if let Some(n) = self.nus_mut() {
+            // A new save always gets its own immediate parents.
+            n.remove("merged_sha256");
             n.insert("revision".into(), json!(next));
             n.insert("updated_at".into(), Value::String(rfc3339(now)));
             match previous_sha256 {
@@ -306,7 +312,7 @@ impl Document {
     /// that was saved, keeping every other header change made since.
     pub fn adopt_stamp(&mut self, saved: &Document) {
         let (Some(from), Some(to)) = (saved.nus().cloned(), self.nus_mut()) else { return };
-        for k in ["revision", "updated_at", "previous_sha256"] {
+        for k in ["revision", "updated_at", "previous_sha256", "merged_sha256", "history_version"] {
             match from.get(k) {
                 Some(v) => { to.insert(k.into(), v.clone()); }
                 None => { to.remove(k); }

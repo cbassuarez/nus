@@ -1,0 +1,9 @@
+# Arrive without touching Skip. The settled modal must accept input immediately.
+wait 5600
+assertsetup Hello
+shot settled
+key enter
+wait 300
+assertsetup Name
+text Sky
+assertsetupinput Sky

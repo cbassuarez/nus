@@ -239,56 +239,61 @@ impl App {
         if crate::clock::since(self.last_tend).as_secs() < 5 {
             return;
         }
+        self.tend_idle_tabs_at(crate::clock::now());
+    }
+
+    pub(crate) fn tend_idle_tabs_at(&mut self, now: Instant) {
         self.last_tend = crate::clock::now();
         let sleep_after = self.behavior.sleep_after_min;
         let media_window = self.pip.is_some() || self.little.is_some() || self.docked.is_some();
         let archive_after = self.behavior.archive_after_h;
-        let mut archive: Vec<usize> = Vec::new();
+        let mut archive = Vec::new();
         let kept: Vec<String> = self.folders.iter().filter(|f| f.kind == crate::folders::Kind::Plain).flat_map(|f| f.items.iter().map(|i| i.url.clone())).collect();
         let working: Vec<bool> = (0..self.tabs.len()).map(|i| self.tab_working(i)).collect();
+        let tiles = self.tiling.as_ref().map(|t| t.ids()).unwrap_or_default();
+        let parents: std::collections::HashSet<_> = self.tabs.iter().filter_map(|t| t.parent).collect();
+        let peek_source = self.tabs.get(self.active).and_then(|t| t.peek);
+        let opener = match self.tabs.get(self.active).map(|t| t.focused_ref()) {
+            Some(Pane::Web(w)) => w.tab.shared.borrow().opener_tab,
+            _ => None,
+        };
         for (i, tab) in self.tabs.iter_mut().enumerate() {
-            if working[i] {
-                tab.last_active = crate::clock::now();
+            // A long reading session must not count as idle time on switching away.
+            if i == self.active || working[i] || tiles.contains(&tab.id) || tab.peek.is_some() || peek_source == Some(tab.id) || tab.pinned {
+                tab.last_active = self.last_tend;
                 continue;
             }
-            if i == self.active || tab.pinned {
+            let Pane::Web(w) = &mut tab.left else { continue };
+            let idle_min = now.saturating_duration_since(tab.last_active).as_secs_f32() / 60.0;
+            let close = archive_after > 0 && idle_min >= archive_after as f32 * 60.0
+                && tab.right.is_none() && tab.held_right.is_none() && !parents.contains(&tab.id) && opener != Some(tab.id);
+            let sleep = sleep_after > 0 && idle_min >= sleep_after as f32 && w.asleep.is_none() && !media_window;
+            if !close && !sleep { continue; }
+
+            // Recently closed stores only a URL. Never bypass the draft, history
+            // and media checks just because the longer deadline has elapsed.
+            // An already sleeping page passed those checks before suspension.
+            if w.asleep.is_none() && (w.hands.ask.is_some() || w.reader.is_some() || w.devtools.is_some() || !w.tab.can_suspend()) {
                 continue;
             }
-            // A page kept in a folder never archives.
-            if matches!(&tab.left, Pane::Web(w) if kept.contains(&w.tab.shared.borrow().url)) {
-                continue;
-            }
-            let idle_min = crate::clock::since(tab.last_active).as_secs_f32() / 60.0;
-            if archive_after > 0 && idle_min >= archive_after as f32 * 60.0 && matches!(tab.left, Pane::Web(_)) && tab.right.is_none() {
-                archive.push(i);
-                continue;
-            }
-            if sleep_after > 0 && idle_min >= sleep_after as f32 {
-                if let Pane::Web(w) = &mut tab.left {
-                    if w.asleep.is_none() && !media_window && w.hands.ask.is_none() && w.reader.is_none() && w.tab.can_suspend() {
-                        let url = w.tab.shared.borrow().url.clone();
-                        if !url.is_empty() && !url.starts_with("about:") {
-                            w.asleep = Some(url);
-                            w.slept = Some(crate::clock::now());
-                            w.tab.suspend();
-                            // Keep the existing small-tab/replay preview unchanged.
-                        }
-                    }
-                }
+            let url = w.asleep.clone().unwrap_or_else(|| w.tab.shared.borrow().url.clone());
+            if url.is_empty() || url.starts_with("about:") || kept.contains(&url) { continue; }
+            if close {
+                archive.push((i, url));
+            } else {
+                w.asleep = Some(url);
+                w.slept = Some(self.last_tend);
+                w.tab.suspend();
             }
         }
         if !archive.is_empty() {
-            for &i in archive.iter().rev() {
-                if self.tabs.len() <= 1 {
-                    break;
-                }
-                let tab = self.tabs.remove(i);
-                if let Pane::Web(w) = &tab.left {
-                    let url = w.asleep.clone().unwrap_or_else(|| w.tab.shared.borrow().url.clone());
-                    self.closed.push(crate::app::Closed::Web(url));
-                }
+            for (i, url) in archive.into_iter().rev() {
+                self.tabs.remove(i);
+                self.closed.push(crate::app::Closed::Web(url));
                 self.tab_removed(i);
+                if i < self.active { self.active -= 1; }
             }
+            self.layout();
             self.dirty = true;
         }
     }
@@ -331,7 +336,9 @@ impl App {
                         // Until it paints: how long it slept, and that it's waking.
                         let waking=crate::interstitial::Page::sleep(url,w.slept.map(crate::clock::since).unwrap_or_default(),true);
                         let fresh=std::rc::Rc::new(std::cell::RefCell::new(crate::browser::Shared {
-                            scale:old.scale,size:old.size,viewer:old.viewer.clone(),restore_scroll:Some((x,y)),overlay:Some(waking),..Default::default()
+                            scale:old.scale,size:old.size,viewer:old.viewer.clone(),restore_scroll:Some((x,y)),overlay:Some(waking),
+                            // Back still returns a child page to its original tab.
+                            opener_tab:old.opener_tab,..Default::default()
                         }));
                         drop(old);
                         if let Some(tab)=crate::browser::BrowserTab::create_in(url,fresh,self.device.clone(),self.gpu.queue.clone(),self.bind_texture.clone(),&w.container) {

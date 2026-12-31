@@ -218,7 +218,6 @@ impl Client {
                                 .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
                                 .unwrap_or(0);
                             *flag.lock().unwrap() = Some(code);
-                            on_output();
                             break;
                         }
                         Ok(Some(_)) => {}
@@ -228,11 +227,12 @@ impl Client {
                             if f.is_none() {
                                 *f = Some(u32::MAX);
                             }
-                            on_output();
                             break;
                         }
                     }
                 }
+                drop(tx);
+                on_output();
             })
             .context("spawn hold reader")?;
         Ok(Client {

@@ -1,24 +1,24 @@
 # First arrival
 
-The first-time opening lasts 14.6 seconds. One transparent native window carries
-both the launch card and the final workspace, so there is no second window or
-visible full-window rectangle waiting behind the card.
+The first opening lasts about 4.87 seconds. A single transparent window carries
+the launch card, profile setup and workspace. **Skip**, Enter, Space and Escape
+go straight to setup. Reduced motion and Still show a stationary mark for
+0.45 seconds. None bypasses the sequence. Completion and skipping write the
+same arrival-seen marker. Secondary windows skip first arrival.
 
-- 0–1.25 s: the card opens from a fine line; the background stars are points.
-- 1.25–4.4 s: forward acceleration lengthens their trails.
-- 4.4–6.4 s: warp brakes reduce outward speed and shorten trails to points.
-  A separate constellation forms the authored italic n; the background stars
-  never converge on the letter or reverse toward the center.
-- 6.4–8.6 s: the solid n holds while a signal-colored star orbits it.
-- 8.6–9.7 s: the star leaves the disappearing card and reaches the window edge.
-- 9.7–12.75 s: it inks the window perimeter, respecting the existing corner radius,
-  then travels along the upper edge.
-- 12.75–14.6 s: the actual workspace is revealed beneath a moving ink edge.
+The renderer plays a 14.6-second animation at three times its authored speed.
+The `arrival` shot command uses the original timestamps so capture scripts can
+still address the same frames.
 
-Enter, Space, Escape or a click skip immediately. Reduced motion and Still show
-a brief static mark; None bypasses the sequence. Completion/skip writes the
-existing arrival-seen marker. New secondary windows do not run first arrival.
-The normal interface, shell shape, spacing and colors are preserved afterward.
+| Elapsed seconds | Authored seconds | What appears |
+| --- | --- | --- |
+| 0–0.42 | 0–1.25 | The card opens from a fine line against a field of stars. |
+| 0.42–1.47 | 1.25–4.4 | Acceleration lengthens the star trails. |
+| 1.47–2.13 | 4.4–6.4 | Trails shorten to points. A separate constellation forms the italic n. |
+| 2.13–2.87 | 6.4–8.6 | A star in the signal color orbits the n. |
+| 2.87–3.23 | 8.6–9.7 | The star leaves the fading card and reaches the outline. |
+| 3.23–4.25 | 9.7–12.75 | The star draws the profile card or window perimeter. |
+| 4.25–4.87 | 12.75–14.6 | The profile card appears first, followed by the workspace behind it. |
 
 The expensive star choreography is baked offline at 120 Hz into a 4.45 MB
 compressed vector bank. It expands to 10.87 MB before the first visible frame.
@@ -38,10 +38,11 @@ No image downloads, movie playback, added sound, or persistent animation timer.
 
 `cargo test --manifest-path spikes/composite/Cargo.toml --bin composite hyperdrive::tests`
 checks forward-only braking, separate star populations, perimeter continuity and
-phase bounds. `scripts/check-hyperdrive.py <bundle>` captures native Paper/Ink
-frames, checks fresh/seen profiles, skip/reduced/disabled modes, and exercises the
-native green button followed by fullscreen exit. PNGs captured during arrival
-retain transparency; ordinary page/document captures keep their opaque output.
+phase bounds. For a fresh profile in a disposable background app, run
+`python3 scripts/run-background.py --first-run --app dist/nus.app tests/first-run/profile.shot`.
+This checks the skip button, profile inputs, keyboard navigation, import review,
+terms and the handoff to Welcome. It avoids native choosers and remote sign-in.
+Arrival screenshots retain transparency. Page and document captures stay opaque.
 
 Native validation is on macOS 15.6. Windows/Linux compositors and macOS 26 visual
 appearance require their own runs. A compositor without transparent surfaces

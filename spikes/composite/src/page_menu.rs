@@ -322,7 +322,7 @@ impl App {
             for (right, pane) in [(false, &tab.left)].into_iter().chain(tab.right.as_ref().map(|p| (true, p))) {
                 let Pane::Web(w) = pane else { continue; };
                 let mut shared = w.tab.shared.borrow_mut();
-                opens.append(&mut shared.opens);
+                opens.extend(shared.opens.drain(..).map(|(url, beside)| (tab.id, w.container.clone(), url, beside)));
                 if let Some(path)=shared.edit_source.take(){edits.push(path);}
                 if std::mem::take(&mut shared.save_reading){saves.push((tab.id,right));}
                 if let Some((url, quote)) = shared.note_capture.take() {
@@ -343,7 +343,10 @@ impl App {
         }
         for path in edits {self.open_file(&path,true);}
         for (id,right) in saves {if let Some(i)=self.tabs.iter().position(|t|t.id==id){self.tabs[i].focus_right=right;self.activate(i);self.save_reading();}}
-        for (url, beside) in opens { self.open_url(&url, !beside); }
+        for (source, container, url, beside) in opens {
+            let how = if beside { crate::settings::Links::Split } else { crate::settings::Links::NewTab };
+            self.open_page_link(source, &url, &container, how);
+        }
         for (id, right, url, title, quote, container) in notes {
             if let Some(i) = self.tabs.iter().position(|t| t.id == id) {
                 self.tabs[i].focus_right = right;

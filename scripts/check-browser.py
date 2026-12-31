@@ -112,6 +112,9 @@ def main():
                 raise
         output = (d / 'run.log').read_text(errors='replace')
         assert code == 0 and 'panicked' not in output, output[-4000:]
+        # Include teardown. AppKit can still deliver callbacks when the last
+        # window closes after all the scripted browser assertions passed.
+        assert 'tried to run event handler, but no handler was set' not in output, output[-4000:]
         assert any(label == 'browser-complete' for label, _ in native.parse_records(output, 'PERF')), output[-4000:]
         with Image.open(d / 'screens/browsing-paper.png') as im:
             # Actual window pixels, not paint callback counts. An empty imported

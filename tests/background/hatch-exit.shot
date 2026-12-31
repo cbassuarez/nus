@@ -1,0 +1,22 @@
+# The only main tab must not disappear while a session belongs to Hatch.
+hatchterminal
+wait 1400
+asserthatchzoom 100
+assertlayout tabs=1 left=home
+key cmd+w
+wait 300
+assertlayout tabs=1 left=home
+asserthatchzoom 100
+
+# Exit through the live shell and return to Work without starting a replacement.
+hatchkey e
+hatchkey x
+hatchkey i
+hatchkey t
+hatchkey enter
+awaithatchexit
+wait 400
+hatchassertvisible true
+assertnoshells
+assertlayout tabs=1 left=home
+hatchshot after-exit

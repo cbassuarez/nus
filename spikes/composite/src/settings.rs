@@ -176,8 +176,16 @@ fn default_sync_every() -> u16 {
     10
 }
 
+// Page contents and browser metadata require a fresh gesture per submission,
+// including profiles saved before sharing became opt-in.
+fn load_ask_ctx<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    let mut keys = <Vec<String> as serde::Deserialize>::deserialize(d)?;
+    keys.retain(|key| !matches!(key.as_str(), "page" | "tabs"));
+    Ok(keys)
+}
+
 fn default_ask_ctx() -> Vec<String> {
-    vec!["shell".into(), "block".into(), "page".into()]
+    vec!["shell".into(), "block".into()]
 }
 
 pub fn default_hidden_processes() -> Vec<String> {
@@ -551,7 +559,7 @@ pub struct Behavior {
     #[serde(default)]
     pub then_layout: String,
     /// The assistant's default context, as chip keys (shell, block, page, tabs, editor, memory).
-    #[serde(default = "default_ask_ctx")]
+    #[serde(default = "default_ask_ctx", deserialize_with = "load_ask_ctx")]
     pub ask_ctx: Vec<String>,
     /// OSC 9;4 progress: in the sidebar row and strip crumb, on the taskbar button.
     #[serde(default = "default_true")]
@@ -1174,6 +1182,7 @@ pub enum Hit {
     Section(usize),
     Theme(Option<bool>),
     ThemePinned,
+    ThemeTarget(ThemeTarget),
     ThemeVariant(bool),
     SystemTheme(bool, usize),
     Signal(Color),
@@ -1320,6 +1329,7 @@ pub enum Hit {
     MeFolder,
     MeForget,
     SyncSession(bool),
+    SyncNotes(bool),
     SyncEvery(u16),
     SyncAtQuit(bool),
     SyncForget,
@@ -1411,6 +1421,7 @@ pub enum Hit {
     FooterTheme(usize),
     FooterDefaults,
     Search,
+    Preview,
     UiFont(crate::fonts::Family), UiWeight(crate::fonts::Weight),
     TermFont(crate::fonts::Family), TermWeight(crate::fonts::Weight),
     Then(Then),
@@ -1429,16 +1440,25 @@ pub enum Hit {
 
 /// The sections, grouped by what they're about: how nus looks, how it
 /// feels, what you work in, and the machine.
-pub const GROUPS: [(&str, std::ops::Range<usize>); 9] = [("LOOK", 0..1), ("FEEL", 1..5), ("WORK", 5..9), ("COMMANDS",19..20), ("SYSTEM", 9..12), ("DESKTOP", 17..19), ("YOU", 12..15), ("PERSONALIZE", 15..17), ("EXPERIMENTS", 20..21)];
+pub const GROUPS: [(&str, std::ops::Range<usize>); 8] = [
+    ("INTERFACE", 0..5), ("WORK", 5..9), ("COMMANDS", 19..20), ("SYSTEM", 9..12),
+    ("DESKTOP", 17..19), ("YOU", 12..15), ("INPUT", 16..17), ("EXPERIMENTS", 20..21),
+];
 
-/// The look studio's tabs.
-pub const LOOK_TABS: [&str; 6] = ["PRESETS", "SURFACE", "TOKENS", "TYPE & MOTION", "CARET", "APP ICON"];
+#[path = "settings_look.rs"]
+mod look;
+#[path = "settings_studio.rs"]
+pub(crate) mod studio;
+pub use look::ThemeTarget;
+
+pub const LOOK_TABS: [&str; 7] = ["THEMES", "FRAME", "COLORS", "FONTS", "CURSOR", "APP ICON", "MOTION"];
 pub const LOOK_PRESETS: usize = 0;
 pub const LOOK_SURFACE: usize = 1;
 pub const LOOK_TOKENS: usize = 2;
-pub const LOOK_TYPE: usize = 3;
+pub const LOOK_FONTS: usize = 3;
 pub const LOOK_CURSOR: usize = 4;
 pub const LOOK_APP_ICON: usize = 5;
+pub const LOOK_MOTION: usize = 6;
 
 /// Which token the picker is editing.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1482,6 +1502,7 @@ pub const SEC_EXPERIMENTS: usize = 20;
 
 pub const SEC_VIEWERS: usize = 18;
 pub const SEC_MENU: usize = 17;
+/// Legacy deep link. Excluded from navigation, palettes and search.
 pub const SEC_FONTS: usize = 15;
 pub const SEC_PROMPT: usize = 16;
 pub const SEC_ASSISTANTS: usize = 9;
@@ -1531,13 +1552,9 @@ enum Control {
     SavedCommand(usize),
     Mercury,
     FontProof,
-    PromptProof,
-    /// The live proof of the current look: a miniature window.
-    Studio,
-    /// The studio's tab strip.
+    /// A wrapping row of named choices.
     Strip(Vec<(String, Hit, bool)>),
-    /// Preset cards: name, ramp, signal, hit, current.
-    Cards(Vec<(String, Vec<Color>, Color, f32, Hit, bool, Option<(Color, Color, Color, Color)>)>),
+    Cards(Vec<studio::Sample>),
     /// Token tiles: name, colour (None = dashed "none/add"), caption, hit, selected, big.
     Tokens(Vec<(String, Option<Color>, String, Hit, bool)>, bool),
     Info(String),
@@ -1547,8 +1564,6 @@ enum Control {
     Slider(Slider, f32, String),
     Swatches(Vec<(Option<Color>, Hit, bool)>),
     Buttons(Vec<(String, (&'static str, &'static str), Hit)>),
-    /// Coloured runs of text, as proof.
-    Proof(Vec<(Color, String)>),
     /// A mini sidebar: (bg, signal, title, child) rows the rules produced.
     Tabs(Vec<(Option<Color>, Option<Color>, String, bool)>),
     /// The art picker: (key, name, says, hit, current, built-in), each card alive.
@@ -1714,21 +1729,36 @@ impl App {
         self.register_note = crate::default_browser::status().1;
     }
 
-    /// A click inside the settings pane. Returns true when it was handled.
+    /// Keyboard navigation stays in the active settings pane.
     pub(crate) fn settings_key(&mut self, ev:&crate::app::KeyIn)->bool {
         use winit::keyboard::{Key,NamedKey};
         if ev.state!=winit::event::ElementState::Pressed || self.settings_view.is_none() {return false;}
         if self.settings_hits.is_empty(){return false;}
+        let preview_focus = self.settings_focus.and_then(|i| self.settings_hits.get(i)).is_some_and(|(_,h)| *h == Hit::Preview);
+        if (matches!(ev.logical_key, Key::Named(NamedKey::Space)) && (self.settings_focus.is_none() || preview_focus || self.settings_drag.is_some()))
+            || (preview_focus && matches!(ev.logical_key, Key::Named(NamedKey::Enter))) {
+            if !ev.repeat { self.settings_preview = Some(crate::live::Preview::Keyboard(ev.physical_key)); }
+            self.dirty = true;
+            return true;
+        }
         match &ev.logical_key {
             Key::Named(NamedKey::ArrowLeft)|Key::Named(NamedKey::ArrowRight) if self.settings_focus.is_some()=>{
-                let Some((_,Hit::Slider(kind,_,_)))=self.settings_hits.get(self.settings_focus.unwrap()).copied() else{return false;};
+                let Some((_,hit))=self.settings_hits.get(self.settings_focus.unwrap()).copied() else {return false;};
+                if let Hit::LookTab(k)=hit {
+                    let n=LOOK_TABS.len();
+                    let to=if ev.logical_key==Key::Named(NamedKey::ArrowLeft){(k+n-1)%n}else{(k+1)%n};
+                    self.apply_setting(Hit::LookTab(to),0.0);
+                    self.settings_focus=self.settings_hits.iter().position(|(_,h)|*h==Hit::LookTab(to));
+                    return true;
+                }
+                let Hit::Slider(kind,_,_)=hit else{return false;};
                 let step=if kind==Slider::PipSkip {1.0/119.0}else{0.01};
                 let delta=if ev.logical_key==Key::Named(NamedKey::ArrowLeft){-step}else{step};
                 self.set_slider(kind,self.slider_value(kind)+delta);self.save_prefs();
             },
             Key::Named(NamedKey::Tab)=>{let n=self.settings_hits.len();self.settings_focus=Some(match self.settings_focus{Some(i) if self.mods.shift_key()=>(i+n-1)%n,Some(i)=>(i+1)%n,None=>0});},
             Key::Named(NamedKey::Enter)|Key::Named(NamedKey::Space) if self.settings_focus.is_some()=>{let i=self.settings_focus.take().unwrap();if let Some((r,h))=self.settings_hits.get(i).copied(){self.apply_setting(h,r.x+r.w*0.5);self.save_prefs();}},
-            Key::Named(NamedKey::PageDown)|Key::Named(NamedKey::PageUp)=>{let down=matches!(ev.logical_key,Key::Named(NamedKey::PageDown));let reach=self.settings_reach+self.scale*80.0;if let Some(p) = self.settings_pane_mut(){p.scroll=(p.scroll+if down{p.rect.h*0.7}else{-p.rect.h*0.7}).clamp(0.0,(reach-p.rect.h).max(0.0));}self.settings_focus=None;},
+            Key::Named(NamedKey::PageDown)|Key::Named(NamedKey::PageUp)=>{let down=matches!(ev.logical_key,Key::Named(NamedKey::PageDown));let limit=self.settings_scroll_max;let step=self.studio.viewport*0.75;if let Some(p) = self.settings_pane_mut(){p.scroll=(p.scroll+if down{step}else{-step}).clamp(0.0,limit);}self.settings_focus=None;},
             Key::Named(NamedKey::Escape) if self.settings_focus.is_some()=>self.settings_focus=None,
             _=>return false,
         }
@@ -1742,7 +1772,13 @@ impl App {
         }
         let pad = self.touch_pad();
         self.settings_focus=None;
-        let Some(&(_, hit)) = self.settings_hits.iter().find(|(r, _)| crate::touch::grown(*r, pad).contains(x, y)) else { return true };
+        let Some(&(_, hit)) = self.settings_hits.iter().find(|(r, _)| r.contains(x, y))
+            .or_else(|| self.settings_hits.iter().find(|(r, _)| crate::touch::grown(*r, pad).contains(x, y))) else { return true };
+        if hit == Hit::Preview {
+            self.settings_preview = Some(crate::live::Preview::Pointer);
+            self.dirty = true;
+            return true;
+        }
         match hit {
             // A bundle's GET plays its own press.
             Hit::Play(_) | Hit::EventCue(..) | Hit::EventNext(_) | Hit::SoundOn(_) | Hit::Slider(..) | Hit::LspTool(_) => {}
@@ -1758,11 +1794,12 @@ impl App {
         true
     }
 
-    /// A spoken label for a control (AccessKit).
+    /// Whether AccessKit should present the control as an action.
     pub(crate) fn setting_is_action(hit: Hit) -> bool { catalog::is_action(hit) }
 
     pub(crate) fn setting_states(&self, section: usize) -> Vec<(Hit, bool)> {
         self.rows_for(section).into_iter().flat_map(|(_,control)| match control {
+            Control::Cards(cards) => cards.into_iter().map(|s|(s.hit,s.selected)).collect(),
             Control::Pics(cards) => cards.into_iter().map(|(_,_,_,hit,on)|(hit,on)).collect(),
             Control::Art(cards) => cards.into_iter().map(|(_,_,_,hit,on,_)|(hit,on)).collect(),
             Control::Choice(cards) | Control::Strip(cards) => cards.into_iter().map(|(_,hit,on)|(hit,on)).collect(),
@@ -1837,6 +1874,7 @@ impl App {
             Hit::Egg(e, on) => format!("{} {}", e.label().to_lowercase(), if on { "on" } else { "off" }),
             Hit::Section(k) | Hit::Tile(k) => SECTIONS[k].0.to_lowercase(),
             Hit::Back => "back to settings".into(),
+            Hit::ThemeTarget(target) => format!("Choose themes for {}", target.label().to_lowercase()),
             Hit::ThemePinned => "keep the selected theme".into(),
             Hit::ThemeVariant(dark) => format!("{} variant", if dark { "dark" } else { "light" }),
             Hit::SystemTheme(dark, i) => format!("{} system theme {}", if dark { "dark" } else { "light" }, crate::themes::all().get(i).map(|t| t.name.as_str()).unwrap_or("")),
@@ -1893,7 +1931,7 @@ impl App {
             Hit::TokPage(c) => format!("page {}", surface::hex(c)),
             Hit::TokCaret(c) => c.map(|c| format!("caret {}", surface::hex(c))).unwrap_or_else(|| "caret follows the ink".into()),
             Hit::TokSelection(c) => c.map(|c| format!("selection {}", surface::hex(c))).unwrap_or_else(|| "selection follows the ink".into()),
-            Hit::TokReset => "reset this mode's tokens".into(),
+            Hit::TokReset => "reset theme and terminal colors".into(),
             Hit::AnsiSel(i) => format!("ansi {i}"),
             Hit::AnsiSet(c) => format!("set to {}", surface::hex(c)),
             Hit::Family(f) => format!("family {}", f.name()),
@@ -1940,7 +1978,7 @@ impl App {
             Hit::Journal(b) => if b { "remember commands".into() } else { "don't remember commands".into() },
             Hit::JournalKeep(n) => format!("keep command history {n} days"),
             Hit::CutOffMode(m) => match m { CutOff::Chip => "cut off: a chip".into(), CutOff::RunAgain => "cut off: run again".into(), CutOff::Off => "cut off: nothing".into() },
-            Hit::PortsRemember(b) => if b { "ports remember".into() } else { "ports forget".into() },
+            Hit::PortsRemember(b) => if b { "remember server commands and folders".into() } else { "stop saving server commands and folders".into() },
             Hit::KeepAlive(k) => if k == KeepAlive::On { "shells are held".into() } else { "shells die with the app".into() },
             Hit::ClickToSource(b) => if b { "click to source on".into() } else { "click to source off".into() },
             Hit::Viewer(v) => v.label(),
@@ -1971,6 +2009,7 @@ impl App {
             Hit::ShellTint(t) => format!("new shell colors: {:?}", t).to_lowercase(),
             Hit::Grade(g) => match g { Grade::Off => "program colors as they come".into(), g => format!("program colors graded to {}:1", g.ratio()) },
             Hit::Truecolour(t) => match t { Truecolour::AsSent => "truecolor as sent".into(), Truecolour::Snapped => "truecolor wears the theme".into() },
+            Hit::SyncNotes(b) => if b { "personal notes and saved revisions sync".into() } else { "note history stays on this device".into() },
             Hit::SyncSession(b) => if b { "the session syncs".into() } else { "the session stays here".into() },
             Hit::SyncEvery(n) => if n == 0 { "sync on demand".into() } else { format!("sync every {n} min") },
             Hit::SyncAtQuit(b) => if b { "sync at quit".into() } else { "no sync at quit".into() },
@@ -1984,14 +2023,16 @@ impl App {
             Hit::ForgeForget => "forget the forge".into(),
             Hit::PortsGrouping(g) => g.name().into(),
             Hit::PortsOpen(o) => format!("open in {}", match o { PortsOpen::Tab => "a tab", PortsOpen::Split => "the split", PortsOpen::Peek => "a peek" }),
-            Hit::PortsPoll(n) => format!("poll every {n}s"),
-            Hit::PortsToast(b) => if b { "new-port toast on".into() } else { "new-port toast off".into() },
+            Hit::PortsPoll(n) => format!("refresh the open Ports board every {n}s"),
+            Hit::PortsToast(b) => if b { "new port alerts on".into() } else { "new port alerts off".into() },
             Hit::GithubNotices(b) => if b { "GitHub notifications on".into() } else { "GitHub notifications off".into() },
-            Hit::PortsShow(k, b) => format!("{} {}", ["system", "udp", "connections", "docker"][(k as usize).min(3)], if b { "shown" } else { "hidden" }),
-            Hit::PortsKill(k) => format!("ask before kill: {:?}", k).to_lowercase(),
-            Hit::PortsProbe(b) => if b { "probe on".into() } else { "probe off".into() },
-            Hit::PortsTunnel(t) => format!("tunnel: {:?}", t).to_lowercase(),
-            Hit::PortsHidden => "hidden processes reset".into(),
+            Hit::PortsShow(k, b) => format!("{} {}", ["system services", "UDP listeners", "active connections", "Docker ports"][(k as usize).min(3)], if b { "shown" } else { "hidden" }),
+            Hit::PortsKill(KillConfirm::System) => "ask before stopping processes outside your nus shells".into(),
+            Hit::PortsKill(KillConfirm::Always) => "always ask before stopping a process".into(),
+            Hit::PortsKill(KillConfirm::Never) => "stop processes without asking".into(),
+            Hit::PortsProbe(b) => if b { "detect web servers with HTTP requests".into() } else { "list ports without sending HTTP requests".into() },
+            Hit::PortsTunnel(t) => format!("use {t:?} for tunnels").to_lowercase(),
+            Hit::PortsHidden => "restore the default hidden process list".into(),
             Hit::HatchLook(l) => format!("the {:?}", l).to_lowercase(),
             Hit::MenuEnabled(b)=>format!("{} icon {}",tray_word(),if b{"on"}else{"off"}),
             Hit::MenuSignal(style)=>format!("signal icon {style:?}"),
@@ -2045,6 +2086,7 @@ impl App {
             Hit::FooterTheme(i) => format!("footer theme {}", crate::themes::all().get(i).map(|t|t.name.as_str()).unwrap_or("")),
             Hit::FooterDefaults => "reset footer themes".into(),
             Hit::Search => "Search settings".into(),
+            Hit::Preview => "Preview workspace. Escape returns to Settings.".into(),
             Hit::UiFont(f)|Hit::TermFont(f) => f.name().into(),
             Hit::UiWeight(w)|Hit::TermWeight(w) => w.name().into(),
             Hit::Then(t) => format!("start page: {}", match t {
@@ -2075,8 +2117,12 @@ impl App {
             Hit::StartOnLaunch(b) => if b { "atlas also at launch".into() } else { "atlas from the planet".into() },
             Hit::StartupSound(b) => if b { "startup sound on".into() } else { "startup sound off".into() },
             Hit::MakeDefault => "make nus the default browser".into(),
-            Hit::DefaultDoc(doc) => format!("open {} files in nus", doc.label().to_lowercase()),
-            Hit::DefaultDocCheck => "check what opens files".into(),
+            Hit::DefaultDoc(doc) => if cfg!(windows) {
+                format!("open Default Apps to choose nus for {} files", doc.label())
+            } else {
+                format!("make nus the default app for {} files", doc.label())
+            },
+            Hit::DefaultDocCheck => "check system file defaults again".into(),
             Hit::Unregister => "check current default browser".into(),
             Hit::Widevine => "fetch the Widevine module now".into(),
             Hit::LspTool(i) => self.lsp_tool_words(i).1,
@@ -2100,19 +2146,8 @@ impl App {
         match hit {
             Hit::Workspace(h) => self.apply_workspace_setting(h),
             Hit::Egg(e, on) => self.behavior.eggs.set(e, on),
-            Hit::Section(k) => {
-                if k == SEC_ASSISTANTS { self.assistants.refresh(self.behavior.assistants.clone()); }
-                if let Some(s) = self.settings_pane_mut() {
-                    s.section = k;
-                    s.scroll = 0.0;
-                }
-                if k == SEC_BROWSER {
-                    self.refresh_register_note();
-                }
-                if k == SEC_VIEWERS {
-                    crate::default_browser::files::refresh();
-                }
-            }
+            Hit::Section(k) | Hit::Tile(k) => self.open_settings_at(k, None),
+            Hit::ThemeTarget(target) => { self.theme_target = target; }
             Hit::ThemePinned => { self.behavior.follow_os_theme = false; }
             Hit::SystemTheme(dark, i) => self.choose_system_theme(dark, i),
             Hit::ThemeVariant(dark) => {
@@ -2231,17 +2266,8 @@ impl App {
                 self.rules.reload();
                 self.refresh_rules_folders();
             }
-            Hit::Tile(k) => {
-                if let Some(s) = self.settings_pane_mut() {
-                    s.section = k;
-                    s.scroll = 0.0;
-                    s.drill = true;
-                }
-                if k == SEC_BROWSER {
-                    self.refresh_register_note();
-                }
-            }
             Hit::Back => {
+                self.glide_stop(crate::scrolling::Glider::Settings(0));
                 if let Some(s) = self.settings_pane_mut() {
                     s.drill = false;
                     s.scroll = 0.0;
@@ -2276,11 +2302,12 @@ impl App {
             }
             Hit::ApplyBlueprint => self.apply_blueprint_terminal(),
             Hit::SavePreset => {
-                let n = crate::themes::all().len() + 1;
-                let name = format!("mine-{n}");
-                let t = self.current_theme(&name);
-                if crate::themes::save(&t).is_ok() {
+                if let Ok(name) = crate::themes::save_copy(self.current_theme(&self.preset_name)) {
+                    self.theme_target = ThemeTarget::Current;
                     self.preset_name = name;
+                    self.behavior.follow_os_theme = false;
+                } else {
+                    self.notice(icons::WARNING, "Couldn’t save theme", "Check write access to profile/themes and available space.");
                 }
             }
             Hit::OpenPresets => {
@@ -2307,6 +2334,7 @@ impl App {
                     stops.push(surface::rotate_hue(last, 0.12));
                     self.surface.stops = stops;
                     self.stop_sel = self.surface.stops.len() - 1;
+                    self.tok_sel = TokSel::Stop(self.stop_sel);
                 }
             }
             Hit::StopRemove => {
@@ -2317,6 +2345,7 @@ impl App {
                     self.surface.stops.clear();
                     self.stop_sel = 0;
                 }
+                self.tok_sel = TokSel::Stop(self.stop_sel);
             }
             Hit::StopColor(c) => {
                 let ink = self.theme.ink;
@@ -2394,6 +2423,8 @@ impl App {
             }
             Hit::Starter(k) => self.rules.write_starter(k),
             Hit::LookTab(k) => {
+                self.glide_stop(crate::scrolling::Glider::Settings(0));
+                if k != self.look_tab { self.theme_target = ThemeTarget::Current; }
                 self.look_tab = k;
                 if let Some(s) = self.settings_pane_mut() {
                     s.scroll = 0.0;
@@ -2503,6 +2534,7 @@ impl App {
             Hit::Ledger(b) => self.behavior.ledger = b,
             Hit::TabState(b) => self.behavior.tab_state = b,
             Hit::ProgressTaskbar(b) => self.behavior.progress_taskbar = b,
+            Hit::AskCtx(crate::askctx::Ctx::Page | crate::askctx::Ctx::Tabs) => return,
             Hit::AskCtx(c) => {
                 let k = c.key().to_string();
                 if let Some(i) = self.behavior.ask_ctx.iter().position(|x| *x == k) {
@@ -2549,9 +2581,20 @@ impl App {
                 self.open_me_card();
             }
             Hit::SyncSession(b) => self.behavior.sync_session = b,
+            Hit::SyncNotes(on) => {
+                if let Err(error) = crate::syncui::set_notes_enabled(on) {
+                    self.notice_problem("Could Not Change Notes Sync", error);
+                    return;
+                }
+                if on { self.sync_now(); }
+            }
             Hit::SyncEvery(n) => self.behavior.sync_every_min = n,
             Hit::SyncAtQuit(b) => self.behavior.sync_at_quit = b,
-            Hit::SyncForget => crate::syncui::forget_key(),
+            Hit::SyncForget => {
+                if let Err(e) = crate::syncui::forget_key() {
+                    self.notice_problem("Could Not Forget Sync Key", e);
+                }
+            }
             Hit::SyncNow => self.sync_now(),
             Hit::SyncKey => self.run(crate::app::Action::SyncKey),
             Hit::SyncEdit(k) => self.open_palette(match k { 0 => crate::app::PaletteMode::SyncFolder, 1 => crate::app::PaletteMode::SyncGit, _ => crate::app::PaletteMode::SyncJoin }),
@@ -2578,7 +2621,10 @@ impl App {
                 _ => self.behavior.ports_show_docker = b,
             },
             Hit::PortsKill(k) => self.behavior.ports_kill_confirm = k,
-            Hit::PortsProbe(b) => self.behavior.ports_probe = b,
+            Hit::PortsProbe(b) => {
+                self.behavior.ports_probe = b;
+                if let Ok(mut wants) = self.board.wants.lock() { wants.set_probe(b); }
+            }
             Hit::PortsTunnel(t) => self.behavior.ports_tunnel = t,
             Hit::PortsHidden => self.behavior.ports_hidden = default_hidden_processes(),
             Hit::HatchLook(l) => {
@@ -2649,7 +2695,7 @@ impl App {
             Hit::NewWindow(w) => self.behavior.new_window = w,
             Hit::AskBackend(i) => {
                 if let Some(b) = crate::ask::backends().get(i) {
-                    self.behavior.ask_backend = b.name.clone();
+                    self.set_ask_destination(b.name.clone());
                 }
             }
             Hit::Phone(on) => {
@@ -2693,6 +2739,7 @@ impl App {
                     self.look_scroll = 0.0;
                 }
             }
+            Hit::Preview => self.settings_preview = Some(crate::live::Preview::Accessible),
             Hit::Search => self.open_palette(crate::app::PaletteMode::Settings),
             Hit::FooterDefaults => { self.behavior.footer_themes = None; self.look_scroll = 0.0; }
             Hit::UiFont(f) => {self.behavior.typography.system[0].clear();self.behavior.ui_font=f;self.apply_fonts();}
@@ -2808,13 +2855,21 @@ impl App {
         self.dirty = true;
     }
 
+    // A theme or frame change can retire the gradient being edited.
+    fn active_token(&self) -> TokSel {
+        match self.tok_sel {
+            TokSel::Stop(i) if self.surface.material != Material::Plain || i >= self.surface.ramp(self.theme.ink).len() => TokSel::Signal,
+            token => token,
+        }
+    }
+
     /// The colour of the token the picker is on.
     pub(crate) fn tok_color(&self) -> Color {
         let ink = self.theme.ink;
         // The tokens as the user set them, before they were made legible on
         // the tinted paper; editing the drawn ones would tint twice.
         let own = self.theme_edit.build(self.theme.mode, self.surface.signal);
-        match self.tok_sel {
+        match self.active_token() {
             TokSel::Signal => self.surface.signal,
             TokSel::Stop(i) => self.surface.ramp(ink).get(i).copied().unwrap_or(self.surface.signal),
             TokSel::Paper => own.paper,
@@ -2828,7 +2883,7 @@ impl App {
 
     /// Set the token the picker is on.
     pub(crate) fn set_tok(&mut self, c: Color) {
-        let hit = match self.tok_sel {
+        let hit = match self.active_token() {
             TokSel::Signal => Hit::Signal(c),
             TokSel::Stop(i) => {
                 self.stop_sel = i;
@@ -3286,145 +3341,16 @@ impl App {
         let wm = Style { font: self.f.wordmark, px: self.px(19.0), color: ink, tracking: 0.0 };
         let ny = if ramp.is_empty() { card.bottom() - self.px(14.0) } else { card.bottom() - self.px(10.0) };
         let nx = if ramp.is_empty() { card.x + self.px(12.0) } else { card.x + self.px(32.0) };
-        let nm = self.fit(wm, name, card.w - (nx - card.x) - self.px(10.0));
+        let nm = self.fit(wm, name, card.w - (nx - card.x) - self.px(if on { 36.0 } else { 10.0 }));
         self.fonts.draw(scene, wm, nx, ny, &nm);
         scene.outline(card, sw, ink);
         if on {
             let inner = Rect::new(card.x + sw, card.y + sw, card.w - 2.0 * sw, card.h - 2.0 * sw);
             scene.outline(inner, sw, t.paper);
+            let check = Rect::new(card.right()-self.px(27.0), card.bottom()-self.px(24.0), self.px(18.0), self.px(18.0));
+            scene.rect(check, ink);
+            self.fonts.draw_icon(scene, icons::CHECK, check.w, check.x, check.y, self.on_fill(ink));
         }
-    }
-
-    /// The live proof: a miniature nus window in the current look —
-    /// carapace with its ramp and texture, chrome, sidebar, a shell with
-    /// coloured runs and the cursor, a page.
-    fn draw_studio(&mut self, scene: &mut Scene, r: Rect) {
-        // The page's own clip: nested clips sit inside it and hand it back.
-        let outer = scene.clip();
-        let within = |r: Rect| outer.map_or(r, |o| r.intersect(&o));
-        let t = self.theme.clone();
-        let ink = t.ink;
-        let paper = self.paper();
-        let ramp = self.surface.ramp(ink);
-        let sw = (self.px(self.surface.shell_width) * 0.6).max(self.px(3.0));
-        let radius = self.px(self.surface.shell_radius) * 0.5;
-        let win = r;
-        // Hard shadow under the whole proof: it's a card too.
-        scene.rect(Rect::new(win.x + self.px(6.0), win.y + self.px(6.0), win.w, win.h), ink);
-        scene.push(nus_render::Instance::rounded(win, radius, paper));
-        if self.surface.material != Material::Plain {
-            scene.push(nus_render::Instance::carapace(win, self.carapace_look(sw, radius)));
-        } else { match self.surface.shell {
-            Shell::Band => {
-                scene.layer(Some(within(Rect::new(win.x, win.y, win.w, sw))));
-                scene.push(nus_render::Instance::rounded(win, radius, self.surface.signal));
-                scene.layer(outer);
-            }
-            Shell::Stroke => scene.push(nus_render::Instance::stroke(win, radius, sw, self.surface.signal, None, 0.0)),
-            Shell::Gradient => scene.push(nus_render::Instance::stroke_stops(win, radius, sw, &ramp, self.surface.angle, 0.0, false)),
-            Shell::Aurora => scene.push(nus_render::Instance::stroke_stops(win, radius, sw, &ramp, self.surface.angle, self.shell_phase, true)),
-        } }
-        if let Some(kind) = self.surface.texture_kind.shader_kind() {
-            if self.surface.material == Material::Plain && self.surface.texture > 0.0 && self.surface.texture_on == TextureOn::Carapace {
-                let gc = [1.0, 1.0, 1.0, (self.surface.texture * 3.0).min(1.0)];
-                let tm = if self.surface.texture_motion { crate::clock::since(self.started).as_secs_f32() % 3600.0 } else { 0.0 };
-                let pitch = self.px(self.surface.texture_scale);
-                if self.surface.shell == Shell::Band {
-                    scene.layer(Some(within(Rect::new(win.x, win.y, win.w, sw))));
-                    scene.push(nus_render::Instance::texture_stroke(win, kind, gc, pitch, tm, radius, sw));
-                    scene.layer(outer);
-                } else {
-                    scene.push(nus_render::Instance::texture_stroke(win, kind, gc, pitch, tm, radius, sw));
-                }
-            }
-        }
-        // Inside the carapace.
-        let inner = Rect::new(win.x + sw, win.y + sw, win.w - 2.0 * sw, win.h - 2.0 * sw);
-        scene.layer(Some(within(inner)));
-        let strip_h = self.px(20.0);
-        let wm = Style { font: self.f.wordmark, px: self.px(13.0), color: ink, tracking: 0.0 };
-        self.fonts.draw(scene, wm, inner.x + self.px(10.0), inner.y + self.px(14.0), "nus");
-        let tiny = Style { font: self.f.ui, px: self.px(8.0), color: t.dim, tracking: 0.08 };
-        self.fonts.draw(scene, tiny, inner.x + self.px(40.0), inner.y + self.px(13.5), "01 SHELL · ~/NUS");
-        scene.hline(inner.x, inner.y + strip_h, inner.w, self.px(1.0), ink);
-        // Sidebar.
-        let sb_w = self.px(74.0);
-        let sb = Rect::new(inner.x, inner.y + strip_h + 1.0, sb_w, inner.h - strip_h - 1.0);
-        scene.vline(sb.right(), sb.y, sb.h, self.px(1.0), ink);
-        let row_h = self.px(16.0);
-        for (i, name) in ["shell", "docs", "cargo"].iter().enumerate() {
-            let ry = sb.y + self.px(6.0) + i as f32 * row_h;
-            if i == 0 {
-                scene.rect(Rect::new(sb.x, ry, sb.w, row_h), t.tint);
-                scene.rect(Rect::new(sb.x, ry, self.px(1.5), row_h), self.surface.signal);
-            }
-            let st = Style { font: if i == 0 { self.f.strong } else { self.f.ui }, px: self.px(8.0), color: if i == 0 { ink } else { t.dim }, tracking: 0.0 };
-            self.fonts.draw(scene, st, sb.x + self.px(10.0), ry + self.px(11.0), name);
-        }
-        // Shell pane.
-        let pane = Rect::new(sb.right() + 1.0, sb.y, (inner.w - sb_w) * 0.58, sb.h);
-        let ansi: Vec<Color> = (0..16).map(|i| crate::theme_edit::from_rgb(t.ansi[i])).collect();
-        let mono = |c: Color, me: &Self| Style { font: me.f.ui, px: me.px(9.0), color: c, tracking: 0.0 };
-        let lines: Vec<Vec<(Color, &str)>> = vec![
-            vec![(ansi[2], "seb@nus"), (ink, ":"), (ansi[4], "~/nus"), (ink, "$ cargo test")],
-            vec![(ansi[3], "warning"), (ink, ": unused"), (t.dim, " · 18 passed "), (ansi[1], "0 failed")],
-            vec![(ansi[5], "> "), (ansi[6], "git"), (ink, " log "), (t.dim, "9058fca")],
-        ];
-        let mut ly = pane.y + self.px(16.0);
-        for line in lines {
-            let mut lx = pane.x + self.px(10.0);
-            for (c, txt) in line {
-                lx += self.fonts.draw(scene, mono(c, self), lx, ly, txt);
-            }
-            ly += self.px(14.0);
-        }
-        // Both surface shapes share one material and rhythm in the proof.
-        let caret_live = self.window_focused && self.caret_enabled.get();
-        let caret = if caret_live { self.caret_sample(self.last_key) } else { crate::caret::Sample { opacity: 0.35, next_ms: None } };
-        let caret_glow = if caret_live { self.cursor.glow } else { 0.0 };
-        let caret_gain = if caret_live { self.cursor.hdr_gain } else { 1.0 };
-        let mut lx = pane.x + self.px(10.0);
-        lx += self.fonts.draw(scene, mono(ansi[2], self), lx, ly, "$ ");
-        let cur_c = match self.cursor.color { crate::settings::CursorColor::Theme => self.theme.caret, _ => self.surface.signal };
-        let cw = self.px(5.5);
-        let chh = self.px(11.0);
-        let weight = self.px(self.cursor.weight * 0.6).max(1.0);
-        self.fonts.draw(scene, mono(ink, self), lx, ly, "echo");
-        let shell_caret = match self.cursor.shape {
-            crate::settings::CursorShapePref::Beam => Rect::new(lx, ly - self.px(9.0), weight, chh),
-            crate::settings::CursorShapePref::Underline => Rect::new(lx, ly + self.px(1.0), cw, weight),
-            _ => Rect::new(lx, ly - self.px(9.0), cw, chh),
-        };
-        scene.caret(shell_caret, fade(cur_c, caret.opacity), caret_glow, caret_gain);
-        if matches!(self.cursor.shape, CursorShapePref::Shell | CursorShapePref::Block) {
-            scene.layer(Some(within(shell_caret)));
-            self.fonts.draw(scene, mono(fade(paper, caret.opacity), self), lx, ly, "e");
-            scene.layer(Some(within(inner)));
-        }
-        // Page pane.
-        let page = Rect::new(pane.right(), pane.y, inner.right() - pane.right(), pane.h);
-        scene.vline(page.x, page.y, page.h, self.px(1.0), ink);
-        scene.rect(Rect::new(page.x + 1.0, page.y, page.w, page.h), t.page);
-        let page_ink = if crate::theme_edit::contrast(ink, t.page) >= crate::theme_edit::contrast(t.paper, t.page) { ink } else { t.paper };
-        let serif = Style { font: self.f.serif, px: self.px(12.0), color: page_ink, tracking: 0.0 };
-        self.fonts.draw(scene, serif, page.x + self.px(12.0), page.y + self.px(24.0), "Monterey Bay");
-        for k in 0..4 {
-            let w = page.w - self.px(24.0) - if k == 3 { page.w * 0.3 } else { 0.0 };
-            scene.rect(Rect::new(page.x + self.px(12.0), page.y + self.px(34.0) + k as f32 * self.px(9.0), w.max(0.0), self.px(3.0)), fade(page_ink, 0.25));
-        }
-        let native_y = page.y + self.px(89.0);
-        let native_x = page.x + self.px(12.0);
-        let text_width = self.fonts.draw(scene, mono(page_ink, self), native_x, native_y, "Write");
-        let page_caret = nus_render::policy::ensure_contrast(cur_c, t.page, 3.0);
-        scene.caret(Rect::new(native_x + text_width, native_y - self.px(9.0), weight, chh), fade(page_caret, caret.opacity), caret_glow, caret_gain);
-        // ANSI strip along the bottom of the shell pane.
-        let strip_y = pane.bottom() - self.px(12.0);
-        let cell = (pane.w - self.px(20.0)) / 16.0;
-        for i in 0..16 {
-            scene.rect(Rect::new(pane.x + self.px(10.0) + i as f32 * cell, strip_y, cell - 1.0, self.px(6.0)), ansi[i]);
-        }
-        scene.layer(outer);
-        scene.outline(win, self.px(m::STRUCTURE), ink);
     }
 
     /// The row labels of a section, for the palette.
@@ -3437,9 +3363,9 @@ impl App {
     }
 
     fn rows_for_at(&self, section: usize, look_tab: usize) -> Vec<(String,Control)> {
-        // The experiments are plain switches: ON and OFF as chips, with a line saying what each does.
+        // These pages already provide direct choices, actions and contextual help.
         let raw = self.rows_for_raw(section, look_tab);
-        let mut rows = if section == SEC_EXPERIMENTS || section == 14 { raw } else { self.visual_settings(section, raw) };
+        let mut rows = if matches!(section, SEC_EXPERIMENTS | SEC_PORTS | SEC_VIEWERS | 14) { raw } else { self.visual_settings(section, raw) };
         rows.retain(|(k, c)| !(k.is_empty() && matches!(c, Control::Info(s) if s.is_empty())));
         let mut rows = match section {
             2 => sectioned(rows, &[("WINDOW AT LAUNCH", "WHEN NUS LAUNCHES"), ("TERMINAL OR BROWSER", "START PAGE · AT LAUNCH AND EVERY NEW TAB"), (key("N", false).as_str(), "NEW WINDOWS"), ("LINKS FROM OTHER APPS", "FROM OTHER APPS")]),
@@ -3452,7 +3378,7 @@ impl App {
         // A note that opens a page or follows a heading stays an intro.
         for i in 1..rows.len() {
             let joins = rows[i].0.is_empty() && matches!(rows[i].1, Control::Info(_))
-                && !matches!(rows[i - 1].1, Control::Caption | Control::Section | Control::Studio | Control::Strip(_) | Control::Disclosure(..));
+                && !matches!(rows[i - 1].1, Control::Caption | Control::Section | Control::Strip(_) | Control::Disclosure(..));
             if joins {
                 if let Control::Info(s) = std::mem::replace(&mut rows[i].1, Control::Caption) { rows[i].1 = Control::Help(s); }
             }
@@ -3462,7 +3388,6 @@ impl App {
 
     fn rows_for_raw(&self, section: usize, look_tab: usize) -> Vec<(String, Control)> {
         use Control::*;
-        let hex = surface::hex;
         match section {
             SEC_EXPERIMENTS => {
                 let mut rows: Vec<(String, Control)> = vec![("".into(), Info("Small things, each a switch. They are quiet on purpose: nothing here interrupts work, and every one answers only when asked or left alone.".into()))];
@@ -3473,7 +3398,7 @@ impl App {
                 }
                 rows
             }
-            SEC_VIEWERS => self.viewer_settings(),
+            SEC_VIEWERS => ports_files::viewers(&self.behavior.viewers),
             SEC_MENU=>{
                 use crate::menu_drawer::{SignalStyle,Density};
                 let c=&self.behavior.menu_drawer;
@@ -3486,7 +3411,7 @@ impl App {
                     (format!("{} ICON",tray_word().to_uppercase()),Choice(vec![("ON".into(),Hit::MenuEnabled(true),c.enabled),("OFF".into(),Hit::MenuEnabled(false),!c.enabled)])),
                     ("SIGNAL ICON".into(),Choice(signal)),
                     ("".into(),Info("The orbit follows your theme.".into())),
-                    ("LIVE PREVIEW".into(),DrawerPreview),
+                    ("DRAWER".into(),DrawerPreview),
                     ("".into(),Info(format!("This is the drawer itself, drawn here as it opens from the {}, with your work and downloads in it. Every change below shows at once.",tray_word()))),
                     ("".into(),Buttons(vec![("OPEN YOUR DRAWER".into(),icons::SQUARES,Hit::MenuPreview)])),
                 ];
@@ -3503,128 +3428,26 @@ impl App {
             0 => {
                 let tab = look_tab.min(LOOK_TABS.len() - 1);
                 let strip: Vec<(String, Hit, bool)> = LOOK_TABS.iter().enumerate().map(|(k, n)| (n.to_string(), Hit::LookTab(k), k == tab)).collect();
-                let mut v: Vec<(String, Control)> = if tab == LOOK_APP_ICON {
-                    vec![("".into(), Strip(strip))]
-                } else {
-                    vec![("".into(), Studio), ("".into(), Strip(strip))]
-                };
+                let mut v = vec![("".into(), Strip(strip))];
                 let rest: Vec<(String, Control)> = match tab {
-                    LOOK_PRESETS => {
-                        let themes = crate::themes::all();
-                        let card = |k: usize, t: &crate::themes::StockTheme| -> (String, Vec<Color>, Color, f32, Hit, bool, Option<(Color, Color, Color, Color)>) {
-                            let resolved = t.resolved();
-                            let ramp = vec![resolved.paper];
-                            (t.name.clone(), ramp, t.surface.signal, t.surface.angle, Hit::Preset(k), t.name == self.preset_name, Some((resolved.paper, resolved.ink, resolved.paper, resolved.ink)))
-                        };
-                        let mut originals: Vec<_> = themes.iter().enumerate().filter(|(_, t)| !t.port).map(|(k, t)| card(k, t)).collect();
-                        originals.push(("save as…".into(), Vec::new(), self.surface.signal, 0.0, Hit::SavePreset, false, None));
-                        let ports: Vec<_> = themes.iter().enumerate().filter(|(_, t)| t.port).map(|(k, t)| card(k, t)).collect();
-                        let current = themes.iter().find(|t| t.name == self.preset_name).map(|t| t.story.clone()).unwrap_or_else(|| "edited from a theme · SAVE AS keeps it".into());
-                        let mut rows = vec![
-                            ("THEMES".into(), Cards(originals)),
-                            ("".into(), Info(current)),
-                            ("STANDARDS".into(), Cards(ports)),
-                            ("FOOTER THEME SLOTS".into(), Info("Nine visible slots in a 3 × 3 grid. Select themes below to add or remove them; scroll the footer picker to reach additional rows.".into())),
-                            ("SHOW IN FOOTER".into(), Cards(themes.iter().enumerate().map(|(i,t)| {
-                                let mut c = card(i,t); c.4 = Hit::FooterTheme(i); c.5 = self.footer_theme_names().contains(&t.name); c
-                            }).collect())),
-                            ("".into(), Buttons(vec![("RESTORE DEFAULT THEMES".into(),icons::UNDO,Hit::FooterDefaults)])),
-                            ("".into(), Info("A theme sets colors, type, spacing, cursor, artwork, frame and visual motion. Behavior, accessibility overrides, sounds and loading stay yours. Saved looks live in profile/themes.".into())),
-                            ("".into(), Buttons(vec![("OPEN THEMES FOLDER".into(), icons::FOLDER, Hit::OpenThemes)])),
-                        ];
-                        if themes.iter().any(|t| t.name == self.preset_name && t.port) {
-                            let source = self.theme_edit.source_mode(self.theme.mode) == nus_render::Mode::Ink;
-                            rows.insert(2, ("PALETTE VARIANT".into(), Choice(vec![
-                                ("LIGHT".into(), Hit::ThemeVariant(false), !source),
-                                ("DARK".into(), Hit::ThemeVariant(true), source),
-                            ])));
-                        }
-                        rows
-                    }
+                    LOOK_PRESETS => self.theme_settings(),
                     LOOK_SURFACE => {
-                let ink = self.theme.ink;
-                let presets = surface::presets();
-                let mut preset_chips: Vec<(String, Hit, bool)> =
-                    presets.iter().enumerate().map(|(k, p)| (p.name.caps(), Hit::Preset(k), p.name == self.preset_name)).collect();
-                preset_chips.push(("+ SAVE AS…".into(), Hit::SavePreset, false));
-                let sig: Vec<(Option<Color>, Hit, bool)> =
-                    SWATCHES[..6].iter().map(|&(_, c)| (Some(c), Hit::Signal(c), c == self.surface.signal)).collect();
-                let fam: Vec<(Option<Color>, Hit, bool)> = surface::family(self.surface.signal).iter().map(|&c| (Some(c), Hit::Signal(c), false)).collect();
-                let ramp = self.surface.ramp(ink);
-                let stop_sel = self.stop_sel.min(ramp.len() - 1);
-                let mut stops: Vec<(Option<Color>, Hit, bool)> = ramp.iter().enumerate().map(|(i, &c)| (Some(c), Hit::StopSel(i), i == stop_sel)).collect();
-                stops.push((None, Hit::StopAdd, false));
-                let mut stop_colors: Vec<(Option<Color>, Hit, bool)> =
-                    SWATCHES.iter().map(|&(_, c)| (Some(c), Hit::StopColor(c), ramp.get(stop_sel) == Some(&c))).collect();
-                stop_colors.extend(surface::family(self.surface.signal).iter().map(|&c| (Some(c), Hit::StopColor(c), false)));
-                let mut base: Vec<(Option<Color>, Hit, bool)> = vec![(None, Hit::Base(None), self.surface.base.is_none())];
-                base.extend(SWATCHES.iter().map(|&(_, c)| (Some(c), Hit::Base(Some(c)), self.surface.base == Some(c))));
                 let translucent = self.target.translucent();
                 let plain = self.surface.material == Material::Plain;
-                let _ = (&preset_chips, &sig, &fam, &stops, &stop_colors);
-                // The carapace's tokens as tiles: signal, then the ramp's stops.
-                let mut tiles: Vec<(String, Option<Color>, String, Hit, bool)> = vec![("SIGNAL".into(), Some(self.surface.signal), hex(self.surface.signal), Hit::TokSel(TokSel::Signal), self.tok_sel == TokSel::Signal)];
-                if plain {
-                    for (i, &c) in ramp.iter().enumerate() {
-                        tiles.push((format!("STOP {}", i + 1), Some(c), hex(c), Hit::TokSel(TokSel::Stop(i)), self.tok_sel == TokSel::Stop(i)));
-                    }
-                    if ramp.len() < 4 {
-                        tiles.push(("ADD".into(), None, "a stop".into(), Hit::StopAdd, false));
-                    }
-                    if self.surface.stops.len() > 2 {
-                        tiles.push(("REMOVE".into(), None, "last stop".into(), Hit::StopRemove, false));
-                    }
-                }
-                let editing = self.tok_sel == TokSel::Signal || (plain && matches!(self.tok_sel, TokSel::Stop(_)));
-                let mut tray: Vec<(String, Option<Color>, String, Hit, bool)> = Vec::new();
-                if editing {
-                    let cur = self.tok_color();
-                    for &c in surface::family(self.surface.signal).iter() {
-                        tray.push((String::new(), Some(c), hex(c), Hit::TokSet(c), c == cur));
-                    }
-                    for &(_, c) in SWATCHES.iter() {
-                        tray.push((String::new(), Some(c), hex(c), Hit::TokSet(c), c == cur));
-                    }
-                }
-                // White leads the bases — the paper's own — then ink, then the signals.
-                let mut base_tiles: Vec<(String, Option<Color>, String, Hit, bool)> = vec![("NONE".into(), None, "the theme's paper as is".into(), Hit::Base(None), self.surface.base.is_none())];
-                base_tiles.extend(SWATCHES[6..].iter().chain(SWATCHES[..6].iter()).map(|&(_, c)| (String::new(), Some(c), hex(c), Hit::Base(Some(c)), self.surface.base == Some(c))));
-                let _ = base;
                 let mut v = vec![
-                    ("MATERIAL".into(), Choice(Material::ALL.iter().map(|&m| (m.name().caps(), Hit::Material(m), m == self.surface.material)).collect())),
+                    ("FRAME MATERIAL".into(), Choice(Material::ALL.iter().map(|&m| (m.name().caps(), Hit::Material(m), m == self.surface.material)).collect())),
                     ("".into(), Info(self.surface.material.description().into())),
                 ];
                 if !plain { v.extend(vec![
-                    ("REACTION".into(), Choice(Reaction::ALL.iter().map(|&r| (r.name().caps(), Hit::Reaction(r), r == self.surface.reaction)).collect())),
-                    ("".into(), Info("Still keeps the material settled. Subtle responds with a small movement; Expressive gives it more room, at the same calm pace. Reduced motion keeps it still.".into())),
-                    ("RESPOND TO".into(), Choice(ActivitySource::ALL.iter().map(|&source| {
+                    ("REACTION STRENGTH".into(), Choice(Reaction::ALL.iter().map(|&r| (r.name().caps(), Hit::Reaction(r), r == self.surface.reaction)).collect())),
+                    ("".into(), Info("Choose how much the frame moves. Reduce motion keeps it still.".into())),
+                    ("RESPOND TO ACTIVITY".into(), Choice(ActivitySource::ALL.iter().map(|&source| {
                         let enabled = self.surface.react_to.enabled(source);
                         (source.name().caps(), Hit::ReactTo(source, !enabled), enabled)
                     }).collect())),
-                    ("".into(), Info("Work moves the surface; loading carries progress; completion settles it; attention holds an accent. Typing and media are optional. The preview follows this window's activity.".into())),
+                    ("".into(), Info("Select the events that animate the frame. Each event can be switched on or off.".into())),
                 ]); }
-                v.push(("CARAPACE TOKENS".into(), Tokens(tiles, true)));
-                if editing {
-                    let what = match self.tok_sel { TokSel::Signal => "signal".to_string(), TokSel::Stop(i) => format!("stop {}", i + 1), _ => String::new() };
-                    v.push((format!("{} HUE", what.caps()), Slider(self::Slider::Hue, self.slider_value(self::Slider::Hue), format!("{}°", (surface::to_hsl(self.tok_color()).0 * 360.0).round()))));
-                    v.push(("SATURATION".into(), Slider(self::Slider::Sat, self.slider_value(self::Slider::Sat), format!("{}%", (surface::to_hsl(self.tok_color()).1 * 100.0).round()))));
-                    v.push(("LIGHTNESS".into(), Slider(self::Slider::Light, self.slider_value(self::Slider::Light), format!("{}% · {}", (surface::to_hsl(self.tok_color()).2 * 100.0).round(), hex(self.tok_color())))));
-                    v.push(("TRAY".into(), Tokens(tray, false)));
-                }
-                v.push(("".into(), Info(if plain { "signal: the carapace, the window square, ticks, progress · stops: the gradient and aurora ramps" } else { "Signal colors the carapace, the window square, ticks and progress." }.into())));
-                v.push(("BASE".into(), Tokens(base_tiles, false)));
                 v.extend(vec![
-                    (
-                        "TINT".into(),
-                        Slider(
-                            self::Slider::Tint,
-                            self.slider_value(self::Slider::Tint),
-                            match self.surface.base {
-                                Some(_) => format!("{}% toward {}", (self.surface.tint * 100.0).round(), hex(self.paper())),
-                                None => "pick a base first".into(),
-                            },
-                        ),
-                    ),
                     (
                         "OPACITY".into(),
                         Slider(
@@ -3639,10 +3462,10 @@ impl App {
                         ),
                     ),
                     (
-                        "".into(),
+                        "APPLY OPACITY TO".into(),
                         Choice(vec![
                             ("PANES".into(), Hit::OpacityOn(OpacityOn::Panes), self.surface.opacity_on == OpacityOn::Panes),
-                            ("CHROME TOO".into(), Hit::OpacityOn(OpacityOn::Chrome), self.surface.opacity_on == OpacityOn::Chrome),
+                            ("PANES & TOOLBARS".into(), Hit::OpacityOn(OpacityOn::Chrome), self.surface.opacity_on == OpacityOn::Chrome),
                             ("WHOLE WINDOW".into(), Hit::OpacityOn(OpacityOn::Window), self.surface.opacity_on == OpacityOn::Window),
                         ]),
                     ),
@@ -3651,25 +3474,25 @@ impl App {
                         Choice(TextureKind::OFFERED.iter().map(|&k| (k.name().caps(), Hit::TexKind(k), k == self.surface.texture_kind)).collect()),
                     ),
                     (
-                        "STRENGTH".into(),
+                        "TEXTURE STRENGTH".into(),
                         Slider(self::Slider::Texture, self.slider_value(self::Slider::Texture), format!("{}%", (self.surface.texture * 100.0).round())),
                     ),
                     (
-                        "SCALE".into(),
+                        "TEXTURE SCALE".into(),
                         Slider(self::Slider::TexScale, self.slider_value(self::Slider::TexScale), format!("{}px pitch", self.surface.texture_scale)),
                     ),
                     (
-                        "ON".into(),
+                        "APPLY TEXTURE TO".into(),
                         Choice(vec![
-                            ("CARAPACE".into(), Hit::TexOn(TextureOn::Carapace), self.surface.texture_on == TextureOn::Carapace),
-                            ("CHROME".into(), Hit::TexOn(TextureOn::Chrome), self.surface.texture_on == TextureOn::Chrome),
+                            ("FRAME".into(), Hit::TexOn(TextureOn::Carapace), self.surface.texture_on == TextureOn::Carapace),
+                            ("TOOLBARS".into(), Hit::TexOn(TextureOn::Chrome), self.surface.texture_on == TextureOn::Chrome),
                             ("PANES".into(), Hit::TexOn(TextureOn::Panes), self.surface.texture_on == TextureOn::Panes),
                         ]),
                     ),
                 ]);
                 if self.surface.material == Material::Plain || self.surface.texture_on != TextureOn::Carapace {
                     v.push((
-                        "MOTION".into(),
+                        "TEXTURE MOTION".into(),
                         Choice(vec![
                             ("STILL".into(), Hit::TexMotion(false), !self.surface.texture_motion),
                             ("ANIMATED".into(), Hit::TexMotion(true), self.surface.texture_motion),
@@ -3678,7 +3501,7 @@ impl App {
                 }
                 v.extend(vec![
                     (
-                        "FRAME".into(),
+                        "FRAME STYLE".into(),
                         Choice(if plain {
                             Shell::ALL.iter().map(|&s| (s.name().caps(), Hit::Shell(s), s == self.surface.shell)).collect()
                         } else { vec![
@@ -3686,28 +3509,28 @@ impl App {
                             ("PERIMETER".into(), Hit::Shell(Shell::Stroke), self.surface.shell != Shell::Band),
                         ] }),
                     ),
-                    ("".into(), Info(if plain { "Band follows the top edge; Stroke, Gradient and Aurora frame the window. Grain can sit over any material." } else { "Band follows the top edge; Perimeter follows the whole frame. Grain can sit over any material." }.into())),
+                    ("".into(), Info(if plain { "Band follows the top edge. Other styles outline the window. Angle affects Gradient and Aurora. Edit the gradient stops in Colors." } else { "Band follows the top edge. Perimeter outlines the window." }.into())),
                     (
-                        "WIDTH".into(),
+                        "FRAME WIDTH".into(),
                         Slider(self::Slider::ShellWidth, self.slider_value(self::Slider::ShellWidth), format!("{}px", self.surface.shell_width)),
                     ),
                     (
-                        "RADIUS".into(),
-                        Slider(self::Slider::Radius, self.slider_value(self::Slider::Radius), format!("{}px corners", self.surface.shell_radius)),
+                        "CORNER RADIUS".into(),
+                        Slider(self::Slider::Radius, self.slider_value(self::Slider::Radius), format!("{} px", self.surface.shell_radius)),
                     ),
                 ]);
                 if plain { v.extend(vec![
                     (
-                        "ANGLE".into(),
-                        Slider(self::Slider::Angle, self.slider_value(self::Slider::Angle), format!("{}° · gradient and aurora", self.surface.angle)),
+                        "GRADIENT ANGLE".into(),
+                        Slider(self::Slider::Angle, self.slider_value(self::Slider::Angle), format!("{}°", self.surface.angle)),
                     ),
                     (
-                        "DRIFT".into(),
-                        Slider(self::Slider::Drift, self.slider_value(self::Slider::Drift), format!("{} turns/s · aurora", self.surface.drift)),
+                        "AURORA DRIFT".into(),
+                        Slider(self::Slider::Drift, self.slider_value(self::Slider::Drift), format!("{} turns/s", self.surface.drift)),
                     ),
                     (
-                        "BREATH".into(),
-                        Slider(self::Slider::Breath, self.slider_value(self::Slider::Breath), format!("{}% · the aurora stroke swells", (self.surface.breath * 100.0).round())),
+                        "AURORA PULSE".into(),
+                        Slider(self::Slider::Breath, self.slider_value(self::Slider::Breath), format!("{}%", (self.surface.breath * 100.0).round())),
                     ),
                 ]); }
                 if !TextureKind::OFFERED.contains(&self.surface.texture_kind) {
@@ -3718,62 +3541,50 @@ impl App {
                     LOOK_TOKENS => {
                 use crate::theme_edit::{contrast, grade, Family};
                 let t = self.theme.clone();
+                let token = self.active_token();
                 let ink_mode = t.mode == nus_render::Mode::Ink;
                 let papers: &[u32] = if ink_mode { &[0x141414, 0x0f0f0f, 0x1b1a1a, 0x1c1b19, 0x1e2126, 0x16253a, 0x201c1c, 0x0d1117] } else { &[0xffffff, 0xfcfcfa, 0xf4f1ea, 0xfffdf7, 0xf7f3e8, 0xece7da, 0xfbf1c7, 0xfdf6e3] };
                 let inks: &[u32] = if ink_mode { &[0xece7da, 0xf4f1ea, 0xffffff, 0xd8d2c4, 0xe6e1d3, 0xcdd6f4, 0xa89984, 0x93a1a1] } else { &[0x141414, 0x000000, 0x2b2a27, 0x3c3836, 0x073642, 0x1c1b19, 0x3b4252, 0x4a4740] };
                 let pages: &[u32] = &[0xffffff, 0xf4f1ea, 0xfdf6e3, 0x141414, 0x1b1a1a, 0x0f0f0f];
-                let sw = |list: &[u32], cur: Color, mk: fn(Color) -> Hit| -> Vec<(Option<Color>, Hit, bool)> {
-                    list.iter().map(|&v| { let c = nus_render::theme::hex(v); (Some(c), mk(c), (c[0] - cur[0]).abs() < 0.004 && (c[1] - cur[1]).abs() < 0.004 && (c[2] - cur[2]).abs() < 0.004) }).collect()
-                };
                 let ansi: Vec<Color> = (0..16).map(|i| crate::theme_edit::from_rgb(t.ansi[i])).collect();
                 let edit = if self.theme_edit.source_mode(t.mode) == nus_render::Mode::Ink { self.theme_edit.ink.clone() } else { self.theme_edit.paper.clone() };
                 // What a caret or a selection might be: the ink, the signal, the brights.
                 let marks: Vec<Color> = std::iter::once(t.ink).chain(std::iter::once(self.surface.signal)).chain(surface::family(self.surface.signal)).chain((9..16).map(|i| ansi[i])).collect();
-                let sel = self.ansi_sel.min(15);
-                let row = |from: usize| -> Vec<(Option<Color>, Hit, bool)> { (from..from + 8).map(|i| (Some(ansi[i]), Hit::AnsiSel(i), i == sel)).collect() };
-                let mut cands: Vec<(Option<Color>, Hit, bool)> = Vec::new();
-                for c in nus_render::theme::signal::ALL {
-                    for f in surface::family(c) {
-                        cands.push((Some(f), Hit::AnsiSet(f), false));
-                    }
-                }
-                cands.truncate(24);
                 let c_ink = contrast(t.ink, t.paper);
                 let c_dim = contrast(t.dim, t.paper);
                 let c_sig = contrast(self.surface.signal, t.paper);
-                let imports = crate::theme_edit::imports();
-                let mut import_chips: Vec<(String, Hit, bool)> = imports.iter().enumerate().map(|(k, i)| (format!("{} · {}", i.name, i.format).caps(), Hit::Import(k), false)).collect();
-                if import_chips.is_empty() {
-                    import_chips.push(("DROP GHOSTTY · WINDOWS TERMINAL · VS CODE · BASE16 FILES INTO PROFILE/THEMES".into(), Hit::OpenThemes, false));
-                }
-                let proof: Vec<(Color, String)> = vec![
-                    (ansi[2], "seb@nus".into()), (t.ink, ":".into()), (ansi[4], "~/nus".into()), (t.ink, "$ cargo test  ".into()),
-                    (ansi[3], "warning".into()), (t.ink, ": unused  ".into()), (ansi[2], "ok".into()), (t.ink, " 18 passed ".into()),
-                    (ansi[1], "0 failed  ".into()), (ansi[5], "> ".into()), (ansi[6], "git".into()), (t.ink, " log  ".into()), (t.dim, "9058fca".into()),
-                ];
-                let brights: Vec<(Color, String)> = (8..16).map(|i| (ansi[i], format!("{i} "))).collect();
-                let _ = (&sw, &row, &cands);
                 let hx = surface::hex;
                 let tiles: Vec<(String, Option<Color>, String, Hit, bool)> = vec![
-                    ("BACKGROUND".into(), Some(t.paper), hx(t.paper), Hit::TokSel(TokSel::Paper), self.tok_sel == TokSel::Paper),
-                    ("TEXT".into(), Some(t.ink), hx(t.ink), Hit::TokSel(TokSel::Ink), self.tok_sel == TokSel::Ink),
-                    ("PAGE".into(), Some(t.page), hx(t.page), Hit::TokSel(TokSel::Page), self.tok_sel == TokSel::Page),
-                    ("DIM".into(), Some(t.dim), format!("{} · derived", hx(t.dim)), Hit::TokSel(self.tok_sel), false),
-                    ("CARET".into(), Some(t.caret), if edit.caret.is_some() { hx(t.caret) } else { format!("{} · the ink", hx(t.caret)) }, Hit::TokSel(TokSel::Caret), self.tok_sel == TokSel::Caret),
-                    ("SELECTION".into(), Some(nus_render::Theme::with_alpha(t.selection, 1.0)), if edit.selection.is_some() { format!("{} · at 22%", hx(t.selection)) } else { format!("{} · the ink at 22%", hx(t.selection)) }, Hit::TokSel(TokSel::Selection), self.tok_sel == TokSel::Selection),
+                    ("BACKGROUND".into(), Some(t.paper), hx(t.paper), Hit::TokSel(TokSel::Paper), token == TokSel::Paper),
+                    ("TEXT".into(), Some(t.ink), hx(t.ink), Hit::TokSel(TokSel::Ink), token == TokSel::Ink),
+                    ("PAGE BASE".into(), Some(t.page), hx(t.page), Hit::TokSel(TokSel::Page), token == TokSel::Page),
+                    ("ACCENT".into(), Some(self.surface.signal), hx(self.surface.signal), Hit::TokSel(TokSel::Signal), token == TokSel::Signal),
+                    ("CURSOR".into(), Some(t.caret), if edit.caret.is_some() { hx(t.caret) } else { "Match text".into() }, Hit::TokSel(TokSel::Caret), token == TokSel::Caret),
+                    ("SELECTION".into(), Some(nus_render::Theme::with_alpha(t.selection, 1.0)), if edit.selection.is_some() { hx(t.selection) } else { "Match text".into() }, Hit::TokSel(TokSel::Selection), token == TokSel::Selection),
                 ];
-                let ansi_tiles: Vec<(String, Option<Color>, String, Hit, bool)> = (0..16).map(|i| (format!("{i}"), Some(ansi[i]), hx(ansi[i]), Hit::TokSel(TokSel::Ansi(i)), self.tok_sel == TokSel::Ansi(i))).collect();
-                let editing_tok = matches!(self.tok_sel, TokSel::Paper | TokSel::Ink | TokSel::Page | TokSel::Caret | TokSel::Selection);
-                let editing_ansi = matches!(self.tok_sel, TokSel::Ansi(_));
+                let ansi_tiles: Vec<(String, Option<Color>, String, Hit, bool)> = (0..16).map(|i| (format!("{i}"), Some(ansi[i]), hx(ansi[i]), Hit::TokSel(TokSel::Ansi(i)), token == TokSel::Ansi(i))).collect();
+                let ramp = self.surface.ramp(t.ink);
+                let mut stops: Vec<_> = ramp.iter().enumerate().map(|(i,&color)|
+                    (format!("STOP {}",i+1),Some(color),hx(color),Hit::TokSel(TokSel::Stop(i)),token==TokSel::Stop(i))).collect();
+                if ramp.len() < 4 { stops.push(("ADD".into(), None, "Color stop".into(), Hit::StopAdd, false)); }
+                if ramp.len() > 2 { stops.push(("REMOVE".into(), None, "Last stop".into(), Hit::StopRemove, false)); }
+                let mut bases = vec![("NONE".into(), None, String::new(), Hit::Base(None), self.surface.base.is_none())];
+                bases.extend(SWATCHES[6..].iter().chain(SWATCHES[..6].iter()).map(|&(_, color)|
+                    (String::new(), Some(color), hx(color), Hit::Base(Some(color)), self.surface.base == Some(color))));
                 let cur = self.tok_color();
-                let tray: Vec<(String, Option<Color>, String, Hit, bool)> = match self.tok_sel {
+                let mut tray: Vec<(String, Option<Color>, String, Hit, bool)> = match token {
                     TokSel::Paper => papers.iter().map(|&v| { let c = nus_render::theme::hex(v); (String::new(), Some(c), hx(c), Hit::TokSet(c), c == cur) }).collect(),
                     TokSel::Ink => inks.iter().map(|&v| { let c = nus_render::theme::hex(v); (String::new(), Some(c), hx(c), Hit::TokSet(c), c == cur) }).collect(),
                     TokSel::Page => pages.iter().map(|&v| { let c = nus_render::theme::hex(v); (String::new(), Some(c), hx(c), Hit::TokSet(c), c == cur) }).collect(),
                     TokSel::Caret | TokSel::Selection => marks.iter().map(|&c| (String::new(), Some(c), hx(c), Hit::TokSet(c), c == cur)).collect(),
-                    TokSel::Ansi(_) => cands.iter().map(|(c, _, _)| { let c = c.unwrap(); (String::new(), Some(c), hx(c), Hit::TokSet(c), c == cur) }).collect(),
-                    _ => Vec::new(),
+                    TokSel::Ansi(_) => nus_render::theme::signal::ALL.into_iter().flat_map(surface::family).take(24)
+                        .map(|c| (String::new(),Some(c),hx(c),Hit::TokSet(c),c==cur)).collect(),
+                    TokSel::Signal | TokSel::Stop(_) => surface::family(self.surface.signal).into_iter()
+                        .chain(SWATCHES.iter().map(|&(_,c)|c)).map(|c| (String::new(),Some(c),hx(c),Hit::TokSet(c),c==cur)).collect(),
                 };
+                // The accent family and stock swatches may contain the same color.
+                let mut seen = std::collections::HashSet::new();
+                tray.retain(|(_, _, caption, _, _)| seen.insert(caption.clone()));
                 let mut v: Vec<(String, Control)> = vec![
                     ("THEME COLORS".into(), Tokens(tiles, true)),
                 ];
@@ -3783,58 +3594,63 @@ impl App {
                     v.push(("SATURATION".into(), Slider(self::Slider::Sat, me.slider_value(self::Slider::Sat), format!("{}%", (sa * 100.0).round()))));
                     v.push(("LIGHTNESS".into(), Slider(self::Slider::Light, me.slider_value(self::Slider::Light), format!("{}% · {}", (l * 100.0).round(), hx(me.tok_color())))));
                 };
-                if editing_tok {
-                    picker(&mut v, format!("{:?}", self.tok_sel), self);
-                    v.push(("TRAY".into(), Tokens(tray.clone(), false)));
-                    match self.tok_sel {
-                        TokSel::Caret if edit.caret.is_some() => v.push(("".into(), Choice(vec![("FOLLOW TEXT COLOR".into(), Hit::TokCaret(None), false)]))),
-                        TokSel::Selection if edit.selection.is_some() => v.push(("".into(), Choice(vec![("FOLLOW TEXT COLOR".into(), Hit::TokSelection(None), false)]))),
-                        _ => {}
+                match token {
+                    TokSel::Ansi(_) | TokSel::Stop(_) => {}
+                    token => {
+                        let name = match token {
+                            TokSel::Signal => "accent", TokSel::Paper => "background", TokSel::Ink => "text",
+                            TokSel::Page => "page base", TokSel::Caret => "cursor", _ => "selection",
+                        };
+                        picker(&mut v, name.into(), self);
+                        v.push(("SUGGESTED COLORS".into(), Tokens(std::mem::take(&mut tray), false)));
+                        if token == TokSel::Caret && edit.caret.is_some() {
+                            v.push(("".into(), Choice(vec![("MATCH CURSOR TO TEXT".into(), Hit::TokCaret(None), false)])));
+                        }
+                        if token == TokSel::Selection && edit.selection.is_some() {
+                            v.push(("".into(), Choice(vec![("MATCH SELECTION TO TEXT".into(), Hit::TokSelection(None), false)])));
+                        }
                     }
                 }
-                v.push(("CONTRAST".into(), Info(format!("ink on paper {:.1}:1 {} · dim {:.1}:1 {} · signal {:.1}:1 {}", c_ink, grade(c_ink), c_dim, grade(c_dim), c_sig, grade(c_sig)))));
-                v.push(("".into(), Info("Secondary text and hover colors follow the resolved background and text. Edits stay with this theme.".into())));
-                v.push(("".into(), Buttons(vec![("RESET TOKENS".into(), icons::WARNING, Hit::TokReset)])));
-                v.push(("ANSI".into(), Tokens(ansi_tiles, false)));
-                if editing_ansi {
-                    picker(&mut v, format!("ansi {sel}"), self);
-                    v.push(("TRAY".into(), Tokens(tray, false)));
+                v.push(("CONTRAST ON BACKGROUND".into(), Info(format!("Text {:.1}:1 {} · Secondary text {:.1}:1 {} · Accent {:.1}:1 {}", c_ink, grade(c_ink), c_dim, grade(c_dim), c_sig, grade(c_sig)))));
+                v.push(("BACKGROUND TINT".into(), Tokens(bases, false)));
+                v.push(("TINT STRENGTH".into(), Slider(self::Slider::Tint, self.slider_value(self::Slider::Tint),
+                    if self.surface.base.is_some() {format!("{}% · {}", (self.surface.tint * 100.0).round(), hx(self.paper()))}
+                    else {"Choose a tint first".into()})));
+                if self.surface.material == Material::Plain {
+                    v.push(("FRAME GRADIENT".into(), Tokens(stops, true)));
+                    if let TokSel::Stop(i) = token {
+                        picker(&mut v, format!("stop {}", i+1), self);
+                        v.push(("SUGGESTED COLORS".into(), Tokens(std::mem::take(&mut tray), false)));
+                    }
                 }
-                v.extend(vec![
-                    ("FAMILY".into(), Choice(Family::ALL.iter().map(|&f| (f.name().caps(), Hit::Family(f), f == self.theme_edit.family)).chain(std::iter::once(("IMPORTED".to_string(), Hit::Family(Family::Imported), self.theme_edit.family == Family::Imported))).collect())),
-                    ("SATURATION".into(), Slider(self::Slider::Saturation, self.slider_value(self::Slider::Saturation), format!("{}%", (self.theme_edit.saturation * 100.0).round()))),
-                    ("PROOF".into(), Proof(proof)),
-                    ("BRIGHTS".into(), Proof(brights)),
-                    ("IMPORT".into(), Choice(import_chips)),
-                    ("".into(), Buttons(vec![("OPEN THEMES FOLDER".into(), icons::FOLDER, Hit::OpenThemes)])),
-                ]);
+                v.push(("TERMINAL COLORS".into(), Caption));
+                v.push(("ANSI PALETTE".into(), Choice(Family::ALL.iter().copied().chain([Family::Imported]).map(|f|
+                    (f.name().caps(),Hit::Family(f),f==self.theme_edit.family)).collect())));
+                v.push(("ANSI SATURATION".into(), Slider(self::Slider::Saturation, self.slider_value(self::Slider::Saturation), format!("{}%", (self.theme_edit.saturation * 100.0).round()))));
+                v.push(("EDIT ANSI COLOR".into(), Tokens(ansi_tiles, false)));
+                if let TokSel::Ansi(i) = token {
+                    picker(&mut v, format!("ansi {i}"), self);
+                    v.push(("SUGGESTED COLORS".into(), Tokens(std::mem::take(&mut tray), false)));
+                }
+                v.push(("".into(), Buttons(vec![("RESET THEME & TERMINAL COLORS".into(), icons::WARNING, Hit::TokReset)])));
                 v
             }
                     LOOK_APP_ICON => vec![
                         ("APP ICON".into(), Info(if crate::mercury::can_claim() {
-                            "Choose your running app’s icon. Mercury, a silver n for the first edition, is yours for the claiming until 2027: click its tile. Choosing another icon later keeps it. The installed package icon remains unchanged."
+                            "Choose an icon for the running app. Claim Mercury before 2027 to keep it, even if you switch icons. The installed app keeps its original icon."
                         } else {
-                            "Choose your running app’s icon. Automatic uses Mercury when you have it; choosing another icon keeps it. The installed package icon remains unchanged."
+                            "Choose an icon for the running app. Automatic uses Mercury if you claimed it. The installed app keeps its original icon."
                         }.into())),
                         ("".into(),AppIcons),
                     ].into_iter().chain(crate::mercury::earned().then(|| ("MERCURY".into(), Mercury))).collect(),
-                    LOOK_TYPE => vec![
+                    LOOK_FONTS => self.fonts_settings(),
+                    LOOK_MOTION => vec![
                 (
-                    "THEME".into(),
-                    Choice(vec![
-                        ("FOLLOW OS".into(), Hit::Theme(None), self.behavior.follow_os_theme),
-                        ("SELECTED THEME".into(), Hit::ThemePinned, !self.behavior.follow_os_theme),
-                    ]),
-                ),
-                ("LIGHT SYSTEM THEME".into(), Choice(self.system_theme_options(false))),
-                ("DARK SYSTEM THEME".into(), Choice(self.system_theme_options(true))),
-                ("".into(), Info("Follow system switches between these complete looks. Choosing a theme directly keeps it selected. Behavior, accessibility overrides and loading remain yours.".into())),
-                (
-                    "MOTION".into(),
+                    "ANIMATION SPEED".into(),
                     Slider(
                         self::Slider::Motion,
                         self.slider_value(self::Slider::Motion),
-                        format!("{} · snappy ← → cinematic · sidebar {}ms", self.motion.name(), (self.motion.dur(crate::anim::base::SIDEBAR) * 1000.0).round()),
+                        format!("{} · sidebar {} ms", self.motion.name(), (self.motion.travel(crate::anim::base::SIDEBAR) * 1000.0).round()),
                     ),
                 ),
                 (
@@ -3845,27 +3661,21 @@ impl App {
                         ("ON".into(), Hit::Reduce(Some(true)), self.motion.reduce == Some(true)),
                     ]),
                 ),
-                ("INTERFACE FONT".into(), Choice(crate::fonts::Family::ALL.iter().map(|&f|(f.name().into(),Hit::UiFont(f),self.behavior.ui_font==f)).collect())),
-                ("INTERFACE WEIGHT".into(), Choice(crate::fonts::Weight::ALL.iter().map(|&w|(w.name().into(),Hit::UiWeight(w),self.behavior.ui_weight==w)).collect())),
-                ("TERMINAL FONT".into(), Choice(crate::fonts::Family::MONO.iter().map(|&f|(f.name().into(),Hit::TermFont(f),self.behavior.term_font==f)).collect())),
-                ("TERMINAL WEIGHT".into(), Choice(crate::fonts::Weight::ALL.iter().map(|&w|(w.name().into(),Hit::TermWeight(w),self.behavior.term_weight==w)).collect())),
-                ("".into(), Info("Bundled fonts work without installation. Interface and terminal weights change independently. Terminal choices use fixed-width families so columns stay aligned. Your own fonts work too: any font installed on this computer, or a .ttf, .otf or .ttc dropped into profile/fonts, is under INSTALLED; its licence is yours to keep with its foundry.".into())),
-                ("WORDMARK".into(), Info("Newsreader Italic".into())),
             ],
-                    _ => {
+                    LOOK_CURSOR => {
                 let c = &self.cursor;
                 vec![
-                    ("".into(), Info("One caret across nus: a square cell in the shell and a precise pipe in native text fields. Selections keep a quiet fill and a solid active edge; replacement adds a steady underline.".into())),
+                    ("".into(), Info("Choose how the cursor looks and moves. Text fields always use a vertical bar.".into())),
                     (
                         "TERMINAL SHAPE".into(),
                         Choice(vec![
                             ("AUTOMATIC".into(), Hit::CurShape(CursorShapePref::Shell), c.shape == CursorShapePref::Shell),
-                            ("CELL".into(), Hit::CurShape(CursorShapePref::Block), c.shape == CursorShapePref::Block),
-                            ("PIPE".into(), Hit::CurShape(CursorShapePref::Beam), c.shape == CursorShapePref::Beam),
+                            ("BLOCK".into(), Hit::CurShape(CursorShapePref::Block), c.shape == CursorShapePref::Block),
+                            ("BAR".into(), Hit::CurShape(CursorShapePref::Beam), c.shape == CursorShapePref::Beam),
                             ("UNDERLINE".into(), Hit::CurShape(CursorShapePref::Underline), c.shape == CursorShapePref::Underline),
                         ]),
                     ),
-                    ("".into(), Info("Automatic uses a cell at the shell prompt and respects a running program's requested shape. This override affects terminals; native text fields keep their pipe.".into())),
+                    ("".into(), Info("Automatic lets the running program choose a shape and uses a block at the shell prompt.".into())),
                     (
                         "INACTIVE TERMINAL".into(),
                         Choice(vec![("HOLLOW".into(), Hit::CurHollow(true), c.hollow_unfocused), ("HIDDEN".into(), Hit::CurHollow(false), !c.hollow_unfocused)]),
@@ -3878,19 +3688,19 @@ impl App {
                             ("ALWAYS".into(), Hit::CurBlink(Blink::Always), c.blink == Blink::Always),
                         ]),
                     ),
-                    ("BLINK CYCLE".into(), Slider(self::Slider::BlinkPeriod, self.slider_value(self::Slider::BlinkPeriod), format!("{}ms · one complete blink", c.period))),
+                    ("BLINK CYCLE".into(), Slider(self::Slider::BlinkPeriod, self.slider_value(self::Slider::BlinkPeriod), format!("{} ms", c.period))),
                     ("".into(), Info("The caret appears immediately when you type, holds, then fades out and back in. After typing adds a brief pause before the rhythm begins. Reduced motion keeps it steady.".into())),
                     (
                         "COLOR".into(),
                         Choice(vec![
-                            ("THE THEME'S CARET".into(), Hit::CurColor(CursorColor::Theme), c.color == CursorColor::Theme),
-                            ("SIGNAL".into(), Hit::CurColor(CursorColor::Signal), c.color == CursorColor::Signal),
-                            ("THE TAB'S OWN".into(), Hit::CurColor(CursorColor::Tab), c.color == CursorColor::Tab),
+                            ("THEME CURSOR".into(), Hit::CurColor(CursorColor::Theme), c.color == CursorColor::Theme),
+                            ("ACCENT".into(), Hit::CurColor(CursorColor::Signal), c.color == CursorColor::Signal),
+                            ("TAB COLOR".into(), Hit::CurColor(CursorColor::Tab), c.color == CursorColor::Tab),
                         ]),
                     ),
-                    ("".into(), Info("LOOK · TOKENS sets the caret color and selection fill. Text inside a shell cell stays on its original baseline and changes ink for contrast.".into())),
-                    ("GLOW".into(), Slider(self::Slider::CurGlow, self.slider_value(self::Slider::CurGlow), format!("{:.0}% · a close halo around the caret", c.glow * 100.0))),
-                    ("HDR BRIGHTNESS".into(), Slider(self::Slider::CurHdrGain, self.slider_value(self::Slider::CurHdrGain), format!("{:.2}× · highlight on supported displays", c.hdr_gain))),
+                    ("".into(), Info("Edit the cursor and selection in Look → Colors. HDR brightness applies on supported displays.".into())),
+                    ("GLOW".into(), Slider(self::Slider::CurGlow, self.slider_value(self::Slider::CurGlow), format!("{:.0}%", c.glow * 100.0))),
+                    ("HDR BRIGHTNESS".into(), Slider(self::Slider::CurHdrGain, self.slider_value(self::Slider::CurHdrGain), format!("{:.2}×", c.hdr_gain))),
                     (
                         "TERMINAL MOTION".into(),
                         Choice(vec![
@@ -3900,15 +3710,16 @@ impl App {
                             ("SMEAR".into(), Hit::CurMotion(CursorMotion::Smear), c.motion == CursorMotion::Smear),
                         ]),
                     ),
-                    ("".into(), Info("Glide eases between terminal cells; Comet leaves a short ink trail; Smear stretches the cell between positions. Native fields move directly to the insertion point.".into())),
-                    ("TRAIL".into(), Slider(self::Slider::Smear, self.slider_value(self::Slider::Smear), format!("{:.0}% · how far the tail follows behind (Smear only)", c.smear * 100.0))),
-                    ("WEIGHT".into(), Slider(self::Slider::CurWeight, self.slider_value(self::Slider::CurWeight), format!("{}px · pipe and underline", c.weight))),
+                    ("".into(), Info("Glide moves smoothly between cells. Comet leaves a trail. Smear stretches the cursor as it moves.".into())),
+                    ("SMEAR TRAIL LENGTH".into(), Slider(self::Slider::Smear, self.slider_value(self::Slider::Smear), format!("{:.0}%", c.smear * 100.0))),
+                    ("CURSOR WEIGHT".into(), Slider(self::Slider::CurWeight, self.slider_value(self::Slider::CurWeight), format!("{} px · bar or underline", c.weight))),
                     (
                         "WHILE TYPING".into(),
-                        Choice(vec![("HIDE THE POINTER".into(), Hit::CurHide(true), c.hide_while_typing), ("KEEP IT".into(), Hit::CurHide(false), !c.hide_while_typing)]),
+                        Choice(vec![("HIDE THE POINTER".into(), Hit::CurHide(true), c.hide_while_typing), ("KEEP VISIBLE".into(), Hit::CurHide(false), !c.hide_while_typing)]),
                     ),
                 ]
             }
+                    _ => unreachable!("look tab index is clamped above"),
                 };
                 v.extend(rest);
                 v
@@ -4578,57 +4389,7 @@ impl App {
                 ("".into(), Buttons(vec![("FORGET SAVED PASSWORDS".into(), icons::WARNING, Hit::ForgetPasswords), ("FORGET CARDS AND ADDRESSES".into(), icons::WARNING, Hit::ForgetWallet)])),
                 ("ENGINE".into(), Info(format!("Chromium {}", crate::chromium_version()))),
             ],
-            7 => {
-                let b = &self.behavior;
-                let g = b.ports_grouping;
-                vec![
-                    ("".into(), Info(format!("{} · the board: what's listening, who owns it, what to do about it", key("P", true)))),
-                    ("GROUPING".into(), Choice(vec![
-                        ("ORIGIN".into(), Hit::PortsGrouping(PortsGrouping::Origin), g == PortsGrouping::Origin),
-                        ("PORT".into(), Hit::PortsGrouping(PortsGrouping::Port), g == PortsGrouping::Port),
-                        ("PROCESS".into(), Hit::PortsGrouping(PortsGrouping::Process), g == PortsGrouping::Process),
-                    ])),
-                    ("".into(), Info("origin: MINE (ports your shells started) · OTHERS · SYSTEM · CONNECTIONS · DOCKER".into())),
-                    ("OPEN IN".into(), Choice(vec![
-                        ("TAB".into(), Hit::PortsOpen(PortsOpen::Tab), b.ports_open == PortsOpen::Tab),
-                        ("SPLIT".into(), Hit::PortsOpen(PortsOpen::Split), b.ports_open == PortsOpen::Split),
-                        ("PEEK".into(), Hit::PortsOpen(PortsOpen::Peek), b.ports_open == PortsOpen::Peek),
-                    ])),
-                    ("POLL WHILE OPEN".into(), Choice(vec![
-                        ("1 S".into(), Hit::PortsPoll(1), b.ports_poll == 1),
-                        ("5 S".into(), Hit::PortsPoll(5), b.ports_poll == 5),
-                        ("10 S".into(), Hit::PortsPoll(10), b.ports_poll == 10),
-                    ])),
-                    ("NEW-PORT TOAST".into(), Choice(vec![
-                        ("ON".into(), Hit::PortsToast(true), b.ports_toast),
-                        ("OFF".into(), Hit::PortsToast(false), !b.ports_toast),
-                    ])),
-                    ("".into(), Info(format!("a line beside the ports icon for 6 s when something starts listening · {} opens it", key("O", true)))),
-                    ("SHOW".into(), Choice(vec![
-                        ("SYSTEM".into(), Hit::PortsShow(0, !b.ports_show_system), b.ports_show_system),
-                        ("UDP".into(), Hit::PortsShow(1, !b.ports_show_udp), b.ports_show_udp),
-                        ("CONNECTIONS".into(), Hit::PortsShow(2, !b.ports_show_connections), b.ports_show_connections),
-                        ("DOCKER".into(), Hit::PortsShow(3, !b.ports_show_docker), b.ports_show_docker),
-                    ])),
-                    ("ASK BEFORE KILL".into(), Choice(vec![
-                        ("SYSTEM".into(), Hit::PortsKill(KillConfirm::System), b.ports_kill_confirm == KillConfirm::System),
-                        ("ALWAYS".into(), Hit::PortsKill(KillConfirm::Always), b.ports_kill_confirm == KillConfirm::Always),
-                        ("NEVER".into(), Hit::PortsKill(KillConfirm::Never), b.ports_kill_confirm == KillConfirm::Never),
-                    ])),
-                    ("".into(), Info("kill is graceful first, force after 3 s; a DYING lamp in between".into())),
-                    ("PROBE".into(), Choice(vec![
-                        ("ON".into(), Hit::PortsProbe(true), b.ports_probe),
-                        ("OFF".into(), Hit::PortsProbe(false), !b.ports_probe),
-                    ])),
-                    ("".into(), Info("one GET / to a new port for its status, title and framework · it is a request to your server".into())),
-                    ("TUNNEL".into(), Choice(vec![
-                        ("CLOUDFLARED".into(), Hit::PortsTunnel(Tunnel::Cloudflared), b.ports_tunnel == Tunnel::Cloudflared),
-                        ("NGROK".into(), Hit::PortsTunnel(Tunnel::Ngrok), b.ports_tunnel == Tunnel::Ngrok),
-                    ])),
-                    ("HIDDEN PROCESSES".into(), Choice(vec![(format!("{} NAMES · RESET", b.ports_hidden.len()), Hit::PortsHidden, false)])),
-                    ("".into(), Info("edit the list in prefs.json · rules.luau's `ports` names, tints, auto-opens, tunnels, hides and watches by port or process".into())),
-                ]
-            }
+            SEC_PORTS => ports_files::ports(&self.behavior),
             8 => {
                 let b = &self.behavior;
                 let hk = self.hotkey.as_ref().map(|k| k.status.clone()).unwrap_or_else(|| "not registered".into());
@@ -4676,7 +4437,6 @@ impl App {
                 ]
             }
             SEC_ASSISTANTS => self.assistants_settings(),
-            SEC_FONTS => self.fonts_settings(),
             SEC_PROMPT => self.prompt_settings(),
             SEC_SAVED => self.saved_settings(),
             10 => {
@@ -4723,7 +4483,7 @@ impl App {
                 let (name, face, since, days) = match &self.me {
                     Some(me) => (
                         me.name.clone(),
-                        match &me.face { crate::me::Face::Initial => "the initial".to_string(), crate::me::Face::Emoji(e) => e.clone(), crate::me::Face::Picture => "profile/avatar.png".to_string() },
+                        match &me.face { crate::me::Face::Initial => "the initial".to_string(), crate::me::Face::Emoji(_) => "emoji".to_string(), crate::me::Face::Picture => "profile/avatar.png".to_string() },
                         me.created.clone(),
                         me.day_word(),
                     ),
@@ -4753,6 +4513,7 @@ impl App {
             12 => {
                 let b = &self.behavior;
                 let has_key = crate::syncui::key().is_some();
+                let notes = crate::syncui::notes_enabled();
                 let ready = has_key && (!b.sync_folder.is_empty() || !b.sync_git.is_empty());
                 vec![
                     ("".into(), Info("Keep your settings, rules and layouts the same on every device you use. Everything is encrypted on this device before it goes anywhere; without your key, the files are unreadable.".into())),
@@ -4786,6 +4547,8 @@ impl App {
                         None => "After you sign in above, git in every shell can use that sign-in too.".into(),
                     })),
                     ("STEP 3 · WHAT & WHEN".into(), Section),
+                    ("PERSONAL NOTES & HISTORY".into(), Choice(vec![("ON".into(), Hit::SyncNotes(true), notes), ("OFF".into(), Hit::SyncNotes(false), !notes)])),
+                    ("".into(), Info("Includes saved revisions, sources and trash. Enable on each device. Turning it off leaves existing copies in place. Drafts and project notes stay local.".into())),
                     ("ALSO SYNC OPEN TABS".into(), Choice(vec![("YES".into(), Hit::SyncSession(true), b.sync_session), ("NO".into(), Hit::SyncSession(false), !b.sync_session)])),
                     ("".into(), Info("Settings, rules, layouts, folders, port labels, assistant memory and site preferences always sync. Cookies, caches, downloads and shell history never do.".into())),
                     ("HOW OFTEN".into(), Choice(vec![
@@ -4901,14 +4664,22 @@ impl App {
             4 => format!("links → {:?}", self.behavior.links).to_lowercase(),
             5 => self.profiles.get(self.behavior.default_profile).map(|p| p.name.clone()).unwrap_or_default(),
             6 => format!("{} bar · google", self.load_bar.style.name()),
-            7 => format!("{} · {}", self.behavior.ports_grouping.name(), if self.behavior.ports_toast { "toast on" } else { "toast off" }),
+            SEC_PORTS => format!("{} · {} s", self.behavior.ports_grouping.name(), self.behavior.ports_poll.max(1)),
+            SEC_VIEWERS => {
+                let p = &self.behavior.viewers;
+                if p.enabled {
+                    let count = crate::file_viewer::Kind::ALL.into_iter().filter(|&k| p.allows(k)).count();
+                    format!("{count} of {} formats", crate::file_viewer::Kind::ALL.len())
+                } else {
+                    "source only".into()
+                }
+            }
             8 => format!("{:?} · {}", self.behavior.hatch_look, self.behavior.hatch_hotkey.label()).to_lowercase(),
             9 => "claude · codex · ollama".into(),
             10 => self.rules.status.clone(),
             11 => "chords · the shell keeps its own".into(),
             12 => if self.sync_ready() { "on".into() } else { "off · no key or carrier".into() },
             13 => match &self.me { Some(me) => format!("{} · {}", me.name.to_lowercase(), me.day_word()), None => "not set up · local, no account".into() },
-            SEC_FONTS => "interface · terminal · editor".into(),
             SEC_PROMPT => "presets · sources · layout".into(),
             SEC_SAVED => format!("{} saved · visibility · behavior", self.behavior.prompt.saved.len()),
             SEC_EXPERIMENTS => "small things, each a switch".into(),
@@ -4929,7 +4700,7 @@ impl App {
         let wm = Style { font: self.f.wordmark, px: self.px(34.0), color: ink, tracking: 0.0 };
         self.fonts.draw(scene, wm, r.x + pad, y + self.px(30.0), "settings");
         y += self.px(58.0);
-        let cols = if r.w / self.scale < 560.0 { 2 } else { 3 };
+        let cols = if r.w / self.scale < 390.0 { 1 } else if r.w / self.scale < 590.0 { 2 } else { 3 };
         let gap = self.px(12.0);
         let tw = ((r.w - 2.0 * pad - gap * (cols as f32 - 1.0)) / cols as f32).floor();
         let th = self.px(96.0);
@@ -4951,12 +4722,13 @@ impl App {
                 let row = slot / cols;
                 slot += 1;
                 let tile = Rect::new(r.x + pad + col as f32 * (tw + gap), y + row as f32 * (th + gap) + (gy - y), tw, th);
-                self.settings_reach=(tile.bottom()+scroll-r.y+self.px(24.0)).max(self.settings_reach);
+                self.settings_scroll_max=(tile.bottom()+scroll-r.bottom()+self.px(24.0)).max(self.settings_scroll_max);
                 if tile.bottom() < r.y || tile.y > r.bottom() { continue; }
             scene.outline(tile, self.px(m::HAIRLINE), ink);
             self.fonts.draw_icon(scene, *icon, isz, tile.x + self.px(16.0), tile.y + self.px(16.0), ink);
             let base = tile.y + self.px(16.0) + isz + self.px(22.0);
-            self.fonts.draw(scene, strong, tile.x + self.px(16.0), base, name);
+            let name = self.fit(strong, *name, tw - self.px(32.0));
+            self.fonts.draw(scene, strong, tile.x + self.px(16.0), base, &name);
             let hint = self.fit(dim, self.tile_hint(k), tw - self.px(32.0));
             self.fonts.draw(scene, dim, tile.x + self.px(16.0), base + self.px(18.0), &hint);
             self.settings_hits.push((tile.intersect(&r), Hit::Tile(k)));
@@ -4972,24 +4744,39 @@ impl App {
         let ui = self.ui();
         let dim = Style { color: t.dim, ..label };
         let mut r = p.rect;
+        let prior_focus=self.settings_focus.and_then(|i|self.settings_hits.get(i)).map(|(_,hit)|*hit);
         self.settings_hits.clear();
-        let search=Rect::new(r.x+self.px(12.0),r.y+self.px(8.0),r.w-self.px(24.0),self.px(32.0));
+        let preview_text = if r.w >= self.px(510.0) { "HOLD TO PREVIEW · SPACE" } else { "HOLD TO VIEW" };
+        let preview_w = (self.fonts.measure(label, preview_text) + self.px(44.0)).min(r.w * 0.48);
+        let preview = Rect::new(r.right() - self.px(12.0) - preview_w, r.y + self.px(8.0), preview_w, self.px(32.0));
+        let search = Rect::new(r.x+self.px(12.0),preview.y,(r.w-self.px(34.0)-preview_w).max(1.0),preview.h);
         scene.outline(search,self.px(1.0),t.dim);
         self.fonts.draw_icon(scene,icons::SEARCH,self.px(14.0),search.x+self.px(10.0),search.y+self.px(8.0),ink);
-        let hint=self.fit(label,format!("Search settings · {}",key("F",false)),search.w-self.px(50.0));
+        let hint=self.fit(label,if search.w > self.px(212.0) {format!("Search settings · {}",key("F",false))} else {"Search".into()},search.w-self.px(42.0));
         self.fonts.draw(scene,label,search.x+self.px(32.0),search.y+self.px(21.0),&hint);
         self.settings_hits.push((search,Hit::Search));
+        let hot = preview.contains(self.mouse.0, self.mouse.1);
+        if hot { scene.rect(preview, t.tint); }
+        scene.outline(preview,self.px(1.0),ink);
+        self.fonts.draw_icon(scene,icons::EXPAND,self.px(16.0),preview.x+self.px(10.0),preview.y+self.px(8.0),ink);
+        let word = self.fit(label,preview_text,preview.w-self.px(38.0));
+        self.fonts.draw(scene,label,preview.x+self.px(32.0),preview.y+self.px(21.0),&word);
+        self.settings_hits.push((preview,Hit::Preview));
         r.y+=self.px(48.0);r.h-=self.px(48.0);
 
         // Use a scrolling index when width or height cannot fit the complete
         // navigation. Even the last section must remain reachable.
-        let nav_min = SECTIONS.len() as f32 * self.px(m::LABEL_PX + 10.0)
-            + GROUPS.len() as f32 * self.px(24.0) + self.px(40.0);
+        let groups = GROUPS.len() - usize::from(!self.behavior.eggs.found);
+        let count = GROUPS.iter().take(groups).map(|(_,range)| range.len()).sum::<usize>() as f32;
+        let nav_min = count * self.px(m::LABEL_PX + 10.0) + groups as f32 * self.px(24.0) + self.px(34.0);
         let tiles = r.w / self.scale < crate::app::NARROW || r.h < nav_min;
         if tiles && !p.drill {
             self.hotkey_recording = false;
-            self.settings_reach=0.0;
+            self.settings_scroll_max = 0.0;
+            self.studio.viewport=r.h;
             self.draw_tiles(scene, r, p.scroll);
+            if p.scroll > self.settings_scroll_max { p.scroll = self.settings_scroll_max; self.dirty = true; }
+            if let Some((r,_))=self.settings_focus.and_then(|i|self.settings_hits.get(i)){scene.outline(*r,self.px(3.0),self.surface.signal);}
             scene.layer(None);
             return;
         }
@@ -5014,10 +4801,10 @@ impl App {
         let mut gh = self.px(24.0);
         if !tiles {
             let avail = r.h - self.px(40.0);
-            let need = SECTIONS.len() as f32 * sh + GROUPS.len() as f32 * gh + (GROUPS.len() as f32 - 1.0) * self.px(6.0);
+            let need = count * sh + groups as f32 * gh + (groups as f32 - 1.0) * self.px(6.0);
             if need > avail {
                 gh = self.px(18.0);
-                sh = ((avail - GROUPS.len() as f32 * gh - (GROUPS.len() as f32 - 1.0) * self.px(6.0)) / SECTIONS.len() as f32).max(self.px(m::LABEL_PX) + self.px(10.0));
+                sh = ((avail - groups as f32 * gh - (groups as f32 - 1.0) * self.px(6.0)) / count).max(self.px(m::LABEL_PX) + self.px(10.0));
             }
         }
         let isz = self.px(14.0);
@@ -5050,45 +4837,39 @@ impl App {
             }
         }
         if !tiles {
-            let cfg = "Changes save automatically";
-            self.fonts.draw(scene, dim, r.x + self.px(18.0), r.bottom() - self.px(14.0), cfg);
+            let cfg = if p.section == SEC_ASSISTANTS && self.assistants.editor.is_some() {
+                "Save to keep changes"
+            } else {
+                "Changes save automatically"
+            };
+            if self.fonts.measure(dim, cfg) < nav_w - self.px(24.0) {
+                self.fonts.draw(scene, dim, r.x + self.px(18.0), r.bottom() - self.px(14.0), cfg);
+            }
         }
 
         // Content, scrolling within its column.
-        let cx = r.x + nav_w + if tiles { self.px(18.0) } else { self.px(40.0) };
-        let mut content = Rect::new(r.x + nav_w, top, r.w - nav_w, r.bottom() - top);
-        // A live preview, drawn from the settings as they are this frame:
-        // beside the rows when there is room, else a band above them. It
-        // stays put while the rows scroll, so a change shows where it lands.
-        let avail = r.w - nav_w - if tiles { self.px(36.0) } else { self.px(80.0) };
-        // Too narrow to draw anything legible: the rows alone.
-        let live = crate::live::has_live(p.section) && avail >= self.px(360.0);
-        let live_gap = self.px(36.0);
-        let side_w = if live && avail >= self.px(560.0) + live_gap + self.px(300.0) { (avail * 0.42).clamp(self.px(300.0), self.px(520.0)) } else { 0.0 };
-        let maxw = if side_w > 0.0 { (avail - side_w - live_gap).min(self.px(700.0)) } else { avail.min(self.px(760.0)) };
-        let live_rect = if !live {
-            None
-        } else if side_w > 0.0 {
-            let h = self.live_height(p.section, side_w).min(content.h - self.px(56.0));
-            Some(Rect::new(cx + maxw + live_gap, top + self.px(28.0), side_w, h))
+        let studio = p.section==SEC_LOOK;
+        let control_label=if studio {Style {color:surface::mix(t.paper,t.ink,0.83),..strong}} else {dim};
+        let mut content = Rect::new(r.x + nav_w, top, r.w - nav_w, (r.bottom() - top).max(1.0));
+        let pad = self.px(if tiles {18.0} else if studio {32.0} else {40.0});
+        let maxw = (content.w - 2.0 * pad).clamp(1.0, self.px(if studio {1080.0} else {840.0}));
+        let cx = content.x + if studio { ((content.w-maxw)*0.5).floor() } else { pad };
+        if studio {
+            scene.layer(Some(content));
+            let area=Rect::new(cx,top,maxw,content.h);
+            top=self.studio_header(scene,area).min(r.bottom());
+            content.y=top;
+            content.h=(r.bottom()-top).max(0.0);
         } else {
-            let h = self.live_height(p.section, maxw).min(content.h * 0.34).min(maxw * 0.5);
-            let band = Rect::new(cx, top + self.px(14.0), maxw, h);
-            content = Rect::new(content.x, band.bottom() + self.px(10.0), content.w, (content.bottom() - band.bottom() - self.px(10.0)).max(0.0));
-            scene.hline(content.x, content.y, content.w, self.px(m::HAIRLINE), t.tint);
-            Some(band)
-        };
-        let top = content.y;
-        let (mx, my) = self.mouse;
-        let mut live_focus: Option<Hit> = None;
-        let mut focus_row: Option<Rect> = None;
-        let mut last_row_hit: Option<Hit> = None;
+            self.studio=Default::default();
+        }
+        self.studio.viewport=content.h;
         let scroll = p.scroll.max(0.0);
         let content_hit_start = self.settings_hits.len();
         scene.layer(Some(content));
-        let mut y = top + self.px(28.0) - scroll;
+        let mut y = top + self.px(if studio {18.0} else {28.0}) - scroll;
         let wm = Style { font: self.f.wordmark, px: self.px(34.0), color: ink, tracking: 0.0 };
-        if p.section != 14 {
+        if p.section != 14 && !studio {
             self.fonts.draw(scene, wm, cx, y + self.px(30.0), &SECTIONS[p.section].0.to_lowercase());
             y += self.px(58.0);
         }
@@ -5098,23 +4879,40 @@ impl App {
         let mut collapsed=false;
         let mut after_grid=false;
         for (row_index, (k, control)) in rows.into_iter().enumerate() {
+            // Tracked labels transform uppercase words. Connection names, model
+            // IDs, variable names and commands must keep their literal spelling
+            // for measurement, truncation and rendering.
+            let connections = p.section == SEC_ASSISTANTS;
+            let literal_title = connections && matches!(&control, Control::Strip(items) if items.iter().any(|(_,h,_)|
+                matches!(h, Hit::Workspace(workspace::Hit::Edit(_) | workspace::Hit::UseConnection(_) | workspace::Hit::Session(_)))));
+            let control_label = if literal_title { Style { tracking: 0.0, ..control_label } } else { control_label };
+            let strong = if connections { Style { tracking: 0.0, ..strong } } else { strong };
+            let dim = if connections { Style { tracking: 0.0, ..dim } } else { dim };
+            // Keep the catalogue row and its search index. Navigation is pinned above the scroll clip.
+            if studio && matches!(&control,Control::Strip(items) if items.iter().any(|(_,h,_)|matches!(h,Hit::LookTab(_)))) { continue; }
+            let specimens=studio && matches!(&control,Control::Choice(items) if matches!(items.first(),Some((_,Hit::Material(_) | Hit::CurShape(_),_))));
+            let targets=matches!(&control,Control::Choice(items) if items.iter().any(|(_,h,_)|matches!(h,Hit::ThemeTarget(_))));
             if let Control::Disclosure(_,on)=&control {collapsed=!*on;}
             else if collapsed {continue;}
             // A grid ends on its own gap; help under it closes that up.
             if after_grid && matches!(control, Control::Help(_)) { y -= self.px(14.0); }
             after_grid = matches!(control, Control::Pics(_) | Control::Cards(_) | Control::Art(_) | Control::Actions(_) | Control::Tokens(..));
-            let row_hits = self.settings_hits.len();
             // Full-width controls: caption above, the control across the column.
-            let stacked = matches!(control, Control::Choice(_) | Control::Buttons(_) | Control::Slider(..) | Control::Keys(..) | Control::Stepper(..))
-                && (tiles || p.section==14 || self.fonts.measure(label, &k) > label_w - self.px(14.0));
-            let full = stacked || matches!(control, Control::AppIcons | Control::Intelligence | Control::Mercury | Control::DrawerPreview | Control::ProfileOrbit | Control::ShellList | Control::FontProof | Control::PromptProof | Control::Studio | Control::Strip(_) | Control::Cards(_) | Control::Tokens(..) | Control::Art(_) | Control::Pics(_) | Control::Actions(_) | Control::Sources(_))
+            let stacked = specimens || matches!(control, Control::Choice(_) | Control::Buttons(_) | Control::Slider(..) | Control::Keys(..) | Control::Stepper(..))
+                && (tiles || p.section==14 || (studio && (k.is_empty() || maxw<self.px(580.0))) || self.fonts.measure(label, &k) > label_w - self.px(14.0));
+            let full = stacked || matches!(control, Control::AppIcons | Control::Intelligence | Control::Mercury | Control::DrawerPreview | Control::ProfileOrbit | Control::ShellList | Control::FontProof | Control::Strip(_) | Control::Cards(_) | Control::Tokens(..) | Control::Art(_) | Control::Pics(_) | Control::Actions(_) | Control::Sources(_))
                 || matches!(control, Control::Info(_) | Control::Help(_) | Control::SavedCommand(_) | Control::UpdateStatus(_) | Control::Disclosure(..));
             let cap_h = if full && !k.is_empty() && !matches!(control,Control::Disclosure(..)) { self.px(26.0) } else { 0.0 };
             let report_actions = matches!(&control, Control::Actions(items) if items.iter().any(|(_,_,_,h)| matches!(h, Hit::Report(_))));
-            let card_w = self.px(if report_actions {220.0} else {168.0}).min((maxw - self.px(6.0)).max(self.px(60.0)));
-            let card_h = self.px(104.0);
-            let gap = self.px(14.0);
-            let per_row = ((maxw + gap) / (card_w + gap)).floor().max(1.0) as usize;
+            let mut card_w = self.px(if report_actions {220.0} else {168.0}).min((maxw - self.px(6.0)).max(self.px(60.0)));
+            let samples=matches!(control,Control::Cards(_));
+            let card_h = self.px(if samples {108.0} else {104.0});
+            let gap = self.px(if samples {16.0} else {14.0});
+            let per_row = if samples {
+                let (per,width)=self.studio_samples_grid(maxw);
+                card_w=width;
+                per
+            } else { ((maxw + gap) / (card_w + gap)).floor().max(1.0) as usize };
             let text_w = if full { maxw } else { maxw - label_w };
             let rh = match &control {
                 Control::UpdateStatus(view)=>self.update_status_height(view,maxw),
@@ -5126,14 +4924,17 @@ impl App {
                 Control::ProfileOrbit => self.profile_orbit_height(maxw) + cap_h,
                 Control::ShellList => self.shell_list_height() + cap_h,
                 Control::Intelligence => cap_h + self.px(124.0),
-                Control::FontProof | Control::PromptProof => self.px(226.0) + cap_h,
+                Control::FontProof => self.px(226.0) + cap_h,
                 Control::Pics(cards) => cap_h + cards.len().div_ceil(per_row) as f32 * (card_h + self.px(50.0) + gap) + self.px(10.0),
                 Control::Actions(items) => cap_h + items.len().div_ceil(per_row) as f32 * (self.px(94.0) + gap) + self.px(10.0),
-                Control::Studio => self.px(180.0) + self.px(18.0),
+                Control::Strip(items) if studio && items.first().is_some_and(|(_,h,_)|workspace::is_studio_font(*h)) => cap_h + self.studio_fonts_height(items,maxw),
+                Control::Choice(items) if targets => self.studio_targets_height(maxw,items),
+                Control::Choice(items) if specimens => self.studio_options_height(items,maxw),
+                Control::Slider(kind,..) if studio => self.px(if *kind==Slider::Motion {86.0}else{43.0}),
                 Control::Strip(items) => cap_h + self.px(10.0) + wrap_count(&items.iter().map(|(text,_,_)|(self.fonts.measure(strong,text)+self.px(28.0)+1.0).ceil().min(maxw)).collect::<Vec<_>>(),self.px(10.0),maxw) as f32*self.px(44.0),
                 Control::Cards(cards) => {
                     let rows = (cards.len() + per_row - 1) / per_row;
-                    cap_h + rows as f32 * (card_h + self.px(8.0) + gap) + self.px(10.0)
+                    cap_h + rows as f32 * (card_h + gap) + self.px(14.0)
                 }
                 Control::Art(cards) => {
                     let rows = (cards.len() + per_row - 1) / per_row;
@@ -5188,7 +4989,7 @@ impl App {
                 scene.vline(cx-self.px(8.0),y,rh,self.px(3.0),self.surface.signal);
                 self.dirty=true;
             }
-            let control_kind = if matches!(control, Control::Studio | Control::Strip(_) | Control::Caption | Control::Section) { 0 } else { 1 };
+            let control_kind = if matches!(control, Control::Strip(_) | Control::Caption | Control::Section) { 0 } else { 1 };
             let base = y + self.px(10.0) + self.px(m::UI_PX) - self.px(3.0) + if stacked || matches!(control, Control::Info(_) | Control::Help(_)) { cap_h } else { 0.0 } - if matches!(control, Control::Help(_)) { self.px(8.0) } else { 0.0 };
             // Headings: the space ends the part above, then the rule, then
             // the name, close over the part it names.
@@ -5203,17 +5004,20 @@ impl App {
             }
             if matches!(control, Control::Caption) {
                 scene.hline(cx, y + self.px(18.0), maxw, self.px(m::HAIRLINE), t.tint);
-                let cap = Style { color: t.dim, px: self.px(10.0), tracking: self.px(1.2), ..label };
-                self.fonts.draw(scene, cap, cx, y + self.px(40.0), &k);
+                let cap = if studio {Style{font:self.f.serif,color:t.ink,px:self.px(21.0),tracking:0.0}} else {Style { color: t.dim, px: self.px(10.0), tracking: self.px(1.2), ..label }};
+                let cap = if connections && self.assistants.editor.is_some() { Style { tracking: 0.0, ..cap } } else { cap };
+                let heading=if studio {k.to_lowercase()}else{k};
+                self.fonts.draw(scene, cap, cx, y + self.px(40.0), &heading);
                 y += rh;
                 continue;
             }
             if full {
                 if !k.is_empty() && !matches!(control,Control::Disclosure(..)) {
-                    self.fonts.draw(scene, dim, cx, y + self.px(12.0), &k);
+                    let heading = self.fit(control_label, &k, maxw);
+                    self.fonts.draw(scene, control_label, cx, y + self.px(12.0), &heading);
                 }
             } else {
-                self.fonts.draw(scene, dim, cx, base, &k);
+                self.fonts.draw(scene, control_label, cx, base, &k);
             }
             // In the studio, unlabelled rows run the full column.
             let vx = if full || (p.section == SEC_LOOK && k.is_empty()) { cx } else { cx + label_w };
@@ -5242,7 +5046,7 @@ impl App {
                     let line = self.fit(dim, self.intel_sends(), maxw);
                     self.fonts.draw(scene, dim, cx, y + cap_h + self.px(98.0), &line);
                 }
-                Control::FontProof | Control::PromptProof => {self.draw_type_proof(scene,Rect::new(cx,y+cap_h,maxw,self.px(206.0)),matches!(control,Control::PromptProof));}
+                Control::FontProof => {self.draw_type_proof(scene,Rect::new(cx,y+cap_h,maxw,self.px(206.0)));}
                 Control::Caption | Control::Section => {}
                 Control::Pics(cards) => {
                     for (i, (name, caption, pic, hit, on)) in cards.into_iter().enumerate() {
@@ -5286,10 +5090,6 @@ impl App {
                         }
                         self.settings_hits.push((rest, hit));
                     }
-                }
-                Control::Studio => {
-                    let r = Rect::new(cx, y, maxw, self.px(180.0));
-                    self.draw_studio(scene, r);
                 }
                 Control::Sources(items) => {
                     use crate::settings::workspace::Hit as W;
@@ -5354,6 +5154,21 @@ impl App {
                     let w = self.fonts.measure(strong, &value);
                     self.fonts.draw(scene, strong, r1.right() + (vw - w) * 0.5, base, &value);
                 }
+                Control::Strip(items) if studio && items.first().is_some_and(|(_,h,_)|workspace::is_studio_font(*h)) => {
+                    self.draw_studio_fonts(scene,Rect::new(cx,y+cap_h,maxw,rh-cap_h),items);
+                }
+                Control::Choice(items) if specimens => {
+                    self.studio_options(scene,Rect::new(cx,y+cap_h,maxw,rh-cap_h),items);
+                }
+                Control::Choice(items) if targets => {
+                    self.studio_targets(scene,Rect::new(cx,y+cap_h,maxw,rh-cap_h),items);
+                }
+                Control::Slider(kind,v,text) if studio => {
+                    self.studio_slider(scene,Rect::new(vx,y+cap_h+self.px(4.0),text_w,rh-cap_h),kind,v,&text);
+                    if kind==Slider::Motion {
+                        self.studio_motion(scene,Rect::new(vx,y+cap_h+self.px(38.0),text_w,self.px(44.0)));
+                    }
+                }
                 Control::Strip(items) => {
                     // Neobrutal tab strip: outlined chips, the current one filled with a hard shadow.
                     let mut x = cx;
@@ -5378,19 +5193,13 @@ impl App {
                     }
                 }
                 Control::Cards(cards) => {
-                    let mut x = cx;
-                    let mut cy = y + cap_h;
-                    let mut n = 0;
-                    for (name, ramp, signal, angle, hit, on, faces) in cards {
-                        if n > 0 && n % per_row == 0 {
-                            x = cx;
-                            cy += card_h + self.px(8.0) + gap;
+                    for (n,sample) in cards.into_iter().enumerate() {
+                        let x=cx+(n%per_row) as f32*(card_w+gap);
+                        let cy=y+cap_h+self.px(7.0)+(n/per_row) as f32*(card_h+gap);
+                        let card=Rect::new(x,cy,card_w,card_h);
+                        if card.bottom()>=content.y && card.y<content.bottom() {
+                            self.studio_sample(scene,card,sample);
                         }
-                        let card = Rect::new(x, cy, card_w, card_h);
-                        self.draw_card(scene, card, &name, &ramp, signal, angle, on, faces, hover_key(&format!("card:{hit:?}"), row_index));
-                        self.settings_hits.push((Rect::new(card.x, card.y, card.w + self.px(6.0), card.h + self.px(6.0)), hit));
-                        x += card_w + gap;
-                        n += 1;
                     }
                 }
                 Control::Art(cards) => {
@@ -5415,6 +5224,8 @@ impl App {
                     let (tw, th) = if big { (self.px(84.0), self.px(64.0)) } else { (self.px(34.0), self.px(34.0)) };
                     let tg = if big { self.px(16.0) } else { self.px(10.0) };
                     let per = ((maxw + tg) / (tw + tg)).floor().max(1.0) as usize;
+                    let cols=per.min(items.len().max(1));
+                    let tw=if big && studio {((maxw+tg)/cols as f32-tg).floor().min(self.px(165.0))} else {tw};
                     let row_h = if big { th + self.px(34.0) + tg } else { th + tg };
                     let mut x = cx;
                     let mut ty = y + cap_h;
@@ -5452,7 +5263,7 @@ impl App {
                     }
                 }
                 Control::Help(v) => {
-                    let st = Style { color: t.dim, ..ui };
+                    let st = Style { color: if studio {surface::mix(t.paper,t.ink,0.75)}else{t.dim}, ..ui };
                     let mut ly = base;
                     for line in crate::reader::wrap(&self.fonts, st, &v, text_w) {
                         self.fonts.draw(scene, st, vx, ly, &line);
@@ -5519,13 +5330,6 @@ impl App {
                         self.fonts.draw(scene, dim, x, base, &ns);
                     }
                 }
-                Control::Proof(runs) => {
-                    let mut x = vx;
-                    for (c, text) in runs {
-                        let st = Style { color: c, ..ui };
-                        x += self.fonts.draw(scene, st, x, base, &text);
-                    }
-                }
                 Control::Tabs(rows) => {
                     // A 248px sidebar in miniature, one row per result.
                     let sw = self.px(248.0);
@@ -5552,7 +5356,7 @@ impl App {
                     let mut x = vx;
                     let mut cb = base;
                     for (text, hit, on) in opts {
-                        let w = self.fonts.measure(label, &text) + self.px(20.0);
+                        let w = (self.fonts.measure(label, &text) + self.px(20.0)).min(text_w.max(1.0));
                         if x > vx && x + w > cx + maxw {
                             x = vx;
                             cb += self.px(m::LABEL_PX) + self.px(20.0);
@@ -5561,10 +5365,15 @@ impl App {
                         let chip = Rect::new(x, base - self.px(m::LABEL_PX) - self.px(6.0), w, self.px(m::LABEL_PX) + self.px(12.0));
                         if on {
                             scene.rect(chip, ink);
+                        } else if studio {
+                            let hot=self.studio_hover(scene, chip,hover_key(&format!("studio-choice:{hit:?}"),row_index));
+                            scene.rect(chip,surface::mix(t.paper,ink,0.06+0.08*hot));
+                            scene.outline(chip,self.px(1.0),fade(ink,0.27+0.45*hot));
                         } else {
                             scene.outline(chip, self.px(m::HAIRLINE), ink);
                         }
                         let st = Style { color: if on { self.on_fill(ink) } else { ink }, ..label };
+                        let text=self.fit(st,&text,(chip.w-self.px(19.0)).max(1.0));
                         self.fonts.draw(scene, st, x + self.px(10.0), base - self.px(1.0), &text);
                         self.settings_hits.push((chip, hit));
                         x += w + self.px(8.0);
@@ -5630,20 +5439,17 @@ impl App {
             if !matches!(control_kind, 0) && !helped[row_index] {
                 scene.hline(cx, y + rh - self.px(m::HAIRLINE), maxw, self.px(m::HAIRLINE), t.tint);
             }
-            // The row under the pointer tells the preview what to point at;
-            // a note row belongs to the setting above it.
-            if let Some(&(_, h)) = self.settings_hits.get(row_hits) { last_row_hit = Some(h); }
-            if content.contains(mx, my) && Rect::new(cx - self.px(8.0), y, maxw + self.px(16.0), rh).contains(mx, my) {
-                live_focus = self.settings_hits.get(row_hits).map(|&(_, h)| h).or(last_row_hit);
-                focus_row = Some(Rect::new(cx - self.px(8.0), y, maxw + self.px(16.0), rh).intersect(&content));
-            }
             y += rh;
         }
         // Remember the reach so the wheel can clamp.
-        self.settings_reach = (y + scroll - top + self.px(40.0)).max(0.0);
+        self.settings_scroll_max = (y + scroll - content.bottom() + self.px(32.0)).max(0.0);
+        if p.scroll > self.settings_scroll_max {
+            p.scroll = self.settings_scroll_max;
+            self.dirty = true;
+        }
         {
             let moving = self.gliding(crate::scrolling::Glider::Settings(self.drawing_tab));
-            let reach = (self.settings_reach - p.rect.h + self.scale * 48.0).max(0.0) + content.h;
+            let reach = self.settings_scroll_max + content.h;
             self.draw_thumb(scene, content, scroll, reach, moving);
         }
         scene.layer(None);
@@ -5652,19 +5458,12 @@ impl App {
             *hr = hr.intersect(&content);
         }
         self.settings_hits.retain(|(hr, _)| hr.w > 0.0 && hr.h > 0.0);
+        if studio {
+            self.settings_focus=prior_focus.and_then(|hit|self.settings_hits.iter().position(|(_,h)|*h==hit));
+        }
         // Scrolling or resizing can hide the recorder without a click.
         if self.hotkey_recording && !self.settings_hits.iter().any(|(_, h)| *h == Hit::HatchRecord) {
             self.hotkey_recording = false;
-        }
-        if let Some(lr) = live_rect {
-            self.live_mark = None;
-            scene.layer(Some(lr));
-            self.draw_live(scene, lr, p.section, live_focus);
-            scene.layer(None);
-            // The leader: from the row you point at to what it changes.
-            if let (Some(row), Some(mark)) = (focus_row.filter(|r| r.h > 0.0), self.live_mark.take()) {
-                self.draw_leader(scene, row, mark, lr);
-            }
         }
         if let Some((r,_))=self.settings_focus.and_then(|i|self.settings_hits.get(i)){scene.outline(*r,self.px(3.0),self.surface.signal);}
 
@@ -5783,6 +5582,9 @@ fn luau_tokens(line: &str) -> Vec<(Tok, String)> {
     out
 }
 
+#[path = "settings_ports_files.rs"]
+mod ports_files;
+
 #[path = "settings_catalog.rs"]
 mod catalog;
 
@@ -5875,44 +5677,6 @@ mod caret_preferences_tests {
         let prefs: CursorPrefs = serde_json::from_str(&encoded).unwrap();
         assert_eq!(prefs.period, 1200);
         assert_eq!(prefs.cadence_version, 1);
-    }
-}
-
-impl App {
-    fn viewer_settings(&self)->Vec<(String,Control)> {
-        use crate::file_viewer::{Setting as S,Kind,Theme,Font};
-        use Control::*;
-        let p=&self.behavior.viewers;
-        let toggle=|on:bool,yes:S,no:S|Choice(vec![("ON".into(),Hit::Viewer(yes),on),("OFF".into(),Hit::Viewer(no),!on)]);
-        let mut rows=vec![("FILE VIEWERS".into(),toggle(p.enabled,S::Enabled(true),S::Enabled(false))),
-            ("".into(),Info("Open supported local files as documents from Files or a file URL. Turn a format off to use its source. Right-click a document to Edit source. Changes apply to open viewers.".into()))];
-        for k in Kind::ALL {let on=match k{Kind::Markdown=>p.markdown,Kind::Json=>p.json,Kind::Csv=>p.csv,Kind::Text=>p.text};rows.push((k.label().to_uppercase(),toggle(on,S::Format(k,true),S::Format(k,false))));}
-        rows.extend([
-            ("THEME".into(),Choice([(Theme::Follow,"FOLLOW APP"),(Theme::Paper,"LIGHT"),(Theme::Ink,"DARK")].into_iter().map(|(v,n)|(n.into(),Hit::Viewer(S::Theme(v)),p.theme==v)).collect())),
-            ("BODY FONT".into(),Choice([(Font::Serif,"SERIF"),(Font::Sans,"SANS"),(Font::Mono,"MONO")].into_iter().map(|(v,n)|(n.into(),Hit::Viewer(S::Font(v)),p.font==v)).collect())),
-            ("TEXT SIZE".into(),Choice([14,16,18,20,24,28].into_iter().map(|v|(format!("{v}"),Hit::Viewer(S::Size(v)),p.text_size==v)).collect())),
-            ("PAGE WIDTH".into(),Choice([640,860,1100,1400].into_iter().map(|v|(format!("{v}"),Hit::Viewer(S::Width(v)),p.width==v)).collect())),
-            ("LINE HEIGHT".into(),Choice([140,170,200].into_iter().map(|v|(format!("{v}%"),Hit::Viewer(S::LineHeight(v)),p.line_height==v)).collect())),
-            ("WRAP TEXT & CODE".into(),toggle(p.wrap,S::Wrap(true),S::Wrap(false))),
-            ("CONTENTS".into(),toggle(p.contents,S::Contents(true),S::Contents(false))),
-            ("LOCAL IMAGES".into(),toggle(p.local_images,S::LocalImages(true),S::LocalImages(false))),
-            ("REMOTE IMAGES".into(),toggle(p.remote_images,S::RemoteImages(true),S::RemoteImages(false))),
-            ("".into(),Info("Relative images resolve beside the document, including ../ paths. Remote images contact the linked server when enabled. Embedded HTML is shown as text; document scripts are never run.".into())),
-            ("CSV HEADER ROW".into(),toggle(p.csv_header,S::CsvHeader(true),S::CsvHeader(false))),
-        ]);
-        if !crate::private::enabled() {
-            use crate::default_browser::files::{self as files,Doc};
-            let (_,opens,note)=files::status();
-            rows.push(("OPENED FROM YOUR COMPUTER".into(),Section));
-            rows.push(("".into(),Info("Files you open from the desktop, a folder or another app. Ask for a kind and the system opens it in nus.".into())));
-            for (k,doc) in Doc::ALL.into_iter().enumerate() {
-                let exts=doc.extensions().iter().map(|e|format!(".{e}")).collect::<Vec<_>>().join(" ");
-                rows.push((doc.label().into(),if opens[k]==Some(true) {Info(format!("opens in nus · {exts}"))} else {Buttons(vec![("OPEN IN NUS".into(),icons::FILES,Hit::DefaultDoc(doc))])}));
-            }
-            rows.push(("".into(),Buttons(vec![("CHECK AGAIN".into(),icons::RELOAD,Hit::DefaultDocCheck)])));
-            if !note.is_empty() {rows.push(("".into(),Info(note)));}
-        }
-        rows
     }
 }
 

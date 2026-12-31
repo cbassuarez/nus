@@ -1,0 +1,72 @@
+settingsat 7
+wait 200
+assertpane settings
+settingsbounds
+shot ports-board
+settingseek PortsPoll(5)
+settingclick PortsPoll(5)
+assertchoice PortsPoll(5)
+settingseek PortsShow(1, true)
+settingclick PortsShow(1, true)
+assertchoice PortsShow(1, true)
+assertchoice PortsShow(0, false)
+settingclick PortsShow(1, false)
+assertchoice PortsShow(1, false)
+settingseek PortsKill(Always)
+settingclick PortsKill(Always)
+assertchoice PortsKill(Always)
+settingseek PortsProbe(false)
+settingclick PortsProbe(false)
+assertchoice PortsProbe(false)
+settingseek PortsRemember(false)
+settingclick PortsRemember(false)
+assertchoice PortsRemember(false)
+settingsbounds
+shot ports-actions
+settingsat 18
+wait 200
+assertpane settings
+settingsbounds
+shot viewer-formats
+settingseek Viewer(Format(Json, false))
+settingclick Viewer(Format(Json, false))
+assertchoice Viewer(Format(Json, false))
+settingsscroll 0
+wait 150
+settingclick Viewer(Enabled(false))
+assertchoice Viewer(Enabled(false))
+assertchoice Viewer(Format(Markdown, true))
+settingclick Viewer(Enabled(true))
+assertchoice Viewer(Format(Json, false))
+key esc
+wait 200
+tab {fixture}/viewer.md
+awaitpage viewer.md
+eval document.querySelector('details.contents').open=true
+awaitreply true
+settingsat 18
+wait 200
+settingseek Viewer(Theme(Ink))
+settingclick Viewer(Theme(Ink))
+assertchoice Viewer(Theme(Ink))
+settingseek Viewer(Size(24))
+settingclick Viewer(Size(24))
+assertchoice Viewer(Size(24))
+settingseek Viewer(Width(1100))
+settingclick Viewer(Width(1100))
+assertchoice Viewer(Width(1100))
+settingsbounds
+shot viewer-reading
+settingseek Viewer(CsvHeader(false))
+settingclick Viewer(CsvHeader(false))
+assertchoice Viewer(CsvHeader(false))
+assertchoice Viewer(RemoteImages(false))
+settingseek DefaultDocCheck
+settingsbounds
+shot viewer-defaults
+key esc
+wait 250
+assertpane web
+eval [document.querySelector('details.contents')?.open,getComputedStyle(document.body).fontSize,getComputedStyle(document.querySelector('main')).maxWidth,getComputedStyle(document.documentElement).backgroundColor].join('|')
+awaitreply true|24px|1100px|rgb(29, 32, 37)
+shot viewer-styled

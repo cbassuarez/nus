@@ -1,6 +1,12 @@
 use super::*;
 use crate::hatch_work::Status;
 
+pub(super) const ROW_HEIGHT: f32 = 64.0;
+
+fn visible_rows(height: f32, scale: f32) -> usize {
+    ((height - (146.0 * scale).round()) / (ROW_HEIGHT * scale).round()).floor().max(1.0) as usize
+}
+
 impl App {
     pub(crate) fn hatch_access_tree(&mut self) -> accesskit::TreeUpdate {
         use accesskit::{Action, Node, NodeId, Role, TreeId, TreeInfo, TreeUpdate};
@@ -8,14 +14,26 @@ impl App {
         if let Some(h)=&self.hatch {
             for (n,(r,hit)) in h.hits.iter().enumerate() {
                 let label=match hit {
+                    Hit::Review(_, action) => action.label().into(),
                     Hit::Job(target)=>self.hatch_state.work.iter().find(|i|i.target==*target).map(|i|format!("{}, {}, {}",i.title,i.status.label(),i.detail())).unwrap_or_else(||"Session no longer available".into()),
                     Hit::Work=>"Ongoing work".into(),Hit::Terminal=>"Return to terminal".into(),Hit::New=>"New shell".into(),Hit::Land=>"Expand into nus".into(),Hit::Close=>"Hide Hatch".into(),Hit::Pin=>if h.pinned {"Unpin Hatch"} else {"Pin Hatch"}.into(),Hit::Previous=>"Previous session".into(),Hit::Next=>"Next session".into(),Hit::Main=>"Open nus window".into(),Hit::Quit=>"Quit nus".into(),_=>continue,
                 };
-                let id=NodeId(n as u64+10);let mut node=Node::new(Role::Button);node.set_label(label);node.add_action(Action::Click);
+                let id=match hit {
+                    Hit::Review(target, action) => action.node_id(*target),
+                    _ => NodeId(n as u64+10),
+                };
+                let mut node=Node::new(Role::Button);node.set_label(label);node.add_action(Action::Click);
                 node.set_bounds(accesskit::Rect{x0:r.x as f64,y0:r.y as f64,x1:r.right() as f64,y1:r.bottom() as f64});
                 self.hatch_state.access.insert(id.0,*hit);children.push(id);nodes.push((id,node));
                 if let Hit::Job(target)=hit {if self.hatch_state.overview && self.hatch_state.work.get(self.hatch_state.selected).is_some_and(|i|i.target==*target){focus=id;}}
             }
+        }
+        if self.review_open() {
+            let id = NodeId(900_000);
+            let mut node = Node::new(Role::Label);
+            node.set_label(self.hatch_state.review.visible_text.clone());
+            children.push(id);
+            nodes.push((id, node));
         }
         if !self.hatch_state.overview {
             if let Some(tab)=self.hatch_tab().map(|i|&self.tabs[i]) {
@@ -36,16 +54,22 @@ impl App {
     }
 
     pub(crate) fn hatch_access_action(&mut self, request:accesskit::ActionRequest) {
-        if request.action==accesskit::Action::Click {if let Some(hit)=self.hatch_state.access.get(&request.target_node.0).copied(){self.hatch_click(hit);}}
+        if self.hatch_accepts_input() && request.action==accesskit::Action::Click {if let Some(hit)=self.hatch_state.access.get(&request.target_node.0).copied(){self.hatch_click(hit);}}
     }
 
     pub(crate) fn show_hatch_work(&mut self) {
+        self.hatch_state.review.open = false;
         self.hatch_state.overview = true;
         self.show_hatch();
     }
 
     pub(crate) fn open_hatch_target(&mut self, target: WorkTarget) -> bool {
         if target.window != u64::from(self.window.id()) { return false; }
+        if target.is_managed() {
+            if self.managed_target() != Some(target) { return false; }
+            self.show_managed_review();
+            return true;
+        }
         let Some(i) = self.tabs.iter().position(|t| t.id == target.tab && t.peek.is_none()) else { return false; };
         if target.right && self.tabs[i].right.is_none() { return false; }
         for t in &mut self.tabs { t.hatch = false; }
@@ -66,21 +90,24 @@ impl App {
 
     pub(crate) fn hatch_click(&mut self, hit: Hit) {
         match hit {
-            Hit::Work => { self.hatch_state.overview = true; self.dirty = true; }
+            Hit::Review(target, action) => self.hatch_review_click(target, action),
+            Hit::Work => { self.hatch_state.review.open = false; self.hatch_state.overview = true; self.dirty = true; }
             Hit::Terminal => { self.hatch_state.overview = false; self.show_hatch(); }
             Hit::New => {
-                if let Some(i) = self.hatch_tab() { self.tabs[i].hatch = false; }
-                self.hatch_state.overview = false;
-                self.show_hatch();
+                if self.new_hatch_tab() {
+                    self.hatch_state.overview = false;
+                    self.show_hatch();
+                }
             }
             Hit::Job(target) => { let _ = self.proxy.send_event(crate::UserEvent::HatchSelect(target)); }
             Hit::Previous | Hit::Next => {
-                let current = self.hatch_tab().map(|i| self.tabs[i].id);
-                let rows = &self.hatch_state.work;
-                if !rows.is_empty() {
-                    let n = rows.iter().position(|r| r.target.window == u64::from(self.window.id()) && Some(r.target.tab) == current).unwrap_or(0);
-                    let next = if hit == Hit::Next { (n+1)%rows.len() } else { (n+rows.len()-1)%rows.len() };
-                    let _ = self.proxy.send_event(crate::UserEvent::HatchSelect(rows[next].target));
+                let current = self.hatch_tab().map(|i| WorkTarget {
+                    window: u64::from(self.window.id()),
+                    tab: self.tabs[i].id,
+                    right: self.tabs[i].focus_right,
+                });
+                if let Some(target) = crate::hatch_work::adjacent_session(&self.hatch_state.work, current, hit == Hit::Next) {
+                    let _ = self.proxy.send_event(crate::UserEvent::HatchSelect(target));
                 }
             }
             Hit::Land => self.land(),
@@ -94,7 +121,7 @@ impl App {
     }
 
     pub(super) fn hatch_visible_rows(&self) -> usize {
-        self.hatch.as_ref().map(|h| ((h.target.size.1 as f32 / h.window.scale_factor() as f32 - 146.0) / 64.0).floor().max(1.0) as usize).unwrap_or(5)
+        self.hatch.as_ref().map(|h| visible_rows(h.target.size.1 as f32, h.window.scale_factor() as f32)).unwrap_or(5)
     }
 
     pub(super) fn draw_hatch(&mut self, h: &mut Hatch) {
@@ -117,6 +144,7 @@ impl App {
         if w > px(620.0) { self.fonts.draw(&mut h.scene,muted,px(112.0),px(30.0),&summary); }
         let mut right = w-edge-px(10.0);
         for (text,hit) in [("HIDE",Hit::Close),(if h.pinned {"PINNED"} else {"PIN"},Hit::Pin),(if w<px(420.0) {"↑"} else {"EXPAND"},Hit::Land)] {
+            if hit == Hit::Land && (self.review_open() || self.hatch_tab().is_none()) { continue; }
             let width = self.fonts.measure(label,text)+px(18.0);
             right -= width;
             let rect = Rect::new(right,px(8.0),width-px(3.0),px(30.0));
@@ -125,8 +153,10 @@ impl App {
             h.hits.push((rect,hit));
         }
         h.scene.hline(edge,px(44.0),w-edge*2.0,px(1.0),ink);
+        let sessions = self.hatch_state.work.iter().filter(|i| i.target.is_terminal()).count();
         let mut x = edge+px(8.0);
         for (text,hit,on) in [("WORK",Hit::Work,self.hatch_state.overview),("TERMINAL",Hit::Terminal,!self.hatch_state.overview),("+ SHELL",Hit::New,false),("‹",Hit::Previous,false),("›",Hit::Next,false)] {
+            if matches!(hit, Hit::Previous | Hit::Next) && sessions < 2 { continue; }
             let width = self.fonts.measure(label,text)+px(20.0);
             let r=Rect::new(x,px(45.0),width,px(35.0));
             if on { h.scene.rect(Rect::new(x,px(77.0),width,px(3.0)),self.surface.signal); }
@@ -134,10 +164,13 @@ impl App {
             h.hits.push((r,hit)); x+=width;
         }
         h.scene.hline(edge,px(81.0),w-edge*2.0,px(1.0),crate::surface::mix(paper,ink,0.2));
-        if self.hatch_state.overview {
-            let row_h=px(64.0);
-            let available=((height-px(146.0))/row_h).floor().max(1.0) as usize;
-            self.hatch_state.scroll=self.hatch_state.scroll.min(self.hatch_state.work.len().saturating_sub(available));
+        if self.review_open() {
+            self.draw_hatch_review(h, edge, label);
+        } else if self.hatch_state.overview {
+            let row_h = px(ROW_HEIGHT);
+            let available = visible_rows(height, scale);
+            // Status changes can reorder the selected item between frames.
+            self.hatch_state.reveal_selection(available);
             if self.hatch_state.work.is_empty() {
                 self.fonts.draw(&mut h.scene,Style{font:self.f.wordmark,px:px(26.0),..label},edge+px(22.0),px(137.0),"Your work will appear here.");
                 let text=self.fit(muted,"Open a shell to get started. Running commands and attention stay one shortcut away.",w-edge*2.0-px(44.0));
@@ -173,7 +206,17 @@ impl App {
         h.scene.layer(None);
         let foot=height-px(32.0);
         h.scene.hline(edge,foot,w-edge*2.0,px(1.0),crate::surface::mix(paper,ink,0.2));
-        let hint=if self.hatch_state.overview { "↑ ↓ select · Enter opens the existing session".into() } else { self.hatch_tab().map(|i|self.tabs[i].title()).unwrap_or_default() };
+        let hint = match &h.notice {
+            Some((message, at)) if crate::clock::since(*at).as_secs() < 4 => message.clone(),
+            _ if self.review_open() => self.hatch_state.review.hint(),
+            _ if self.hatch_state.overview => match self.hatch_state.work.get(self.hatch_state.selected) {
+                Some(item) if item.target.window == 0 => "↑ ↓ select · Enter opens the drawer",
+                Some(item) if item.target.is_managed() => "↑ ↓ select · Enter reviews assistant work",
+                Some(_) => "↑ ↓ select · Enter opens the session",
+                None => "+ Shell starts a terminal",
+            }.into(),
+            _ => self.hatch_tab().map(|i| self.tabs[i].title()).unwrap_or_default(),
+        };
         let hint=self.fit(muted,&hint,(w-px(180.0)).max(0.0));
         self.fonts.draw(&mut h.scene,muted,edge+px(14.0),foot+px(20.0),&hint);
         for (text,hit,offset) in [("NUS",Hit::Main,100.0),("QUIT",Hit::Quit,48.0)] {

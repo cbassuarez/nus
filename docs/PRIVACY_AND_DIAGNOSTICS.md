@@ -73,6 +73,11 @@ Disposable screenshot fixtures may use the mock keychain to avoid permission
 dialogs. Set `NUS_TEST_REAL_KEYCHAIN=1` to test the production Keychain path.
 Both `NUS_SHOT` and `NUS_SHOT_DIR` must be present for the fixture bypass.
 
+The macOS background runner always uses the browser’s mock Keychain and
+a random process-local key for NUS’s own encrypted test state. It refuses
+existing profiles and the real-Keychain override. The normal browser and
+the dedicated real-store check use their existing credential storage.
+
 ## Assistants
 
 The Ask panel sends a question, and the context you have lit, to a backend. It

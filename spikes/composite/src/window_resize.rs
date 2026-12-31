@@ -51,6 +51,11 @@ pub fn gnome_action(value: &str) -> StripAction {
 
 pub use imp::*;
 
+#[cfg(not(target_os = "macos"))]
+pub fn is_zoomed(window: &Window) -> bool {
+    window.is_maximized()
+}
+
 #[cfg(target_os = "macos")]
 mod imp {
     use super::*;
@@ -66,6 +71,13 @@ mod imp {
         let RawWindowHandle::AppKit(handle) = handle.as_raw() else { return None };
         let view = unsafe { &*handle.ns_view.as_ptr().cast::<NSView>() };
         Some(objc2::Message::retain(view))
+    }
+
+    /// winit's is_maximized temporarily reinstalls a title bar on borderless
+    /// windows. Each style change sends a move event and disturbs the content.
+    /// Our resizable window already supports native zoom without that change.
+    pub fn is_zoomed(window: &Window) -> bool {
+        view_of(window).and_then(|v| v.window()).is_some_and(|w| w.isZoomed())
     }
 
     /// AppKit is resizing the window from an edge right now.

@@ -1,7 +1,7 @@
 //! What the assistant sees. Chips above the field — shell · block · page ·
-//! tabs · editor · memory — each an icon that is lit when it goes along.
-//! Shell + the focused block + the split's page are on by default; ALL
-//! TABS and EDITOR are a tap. Skills are rules (`skills = { … }`): a saved
+//! tabs · editor · memory — selected controls use the ink fill.
+//! Only shell + block are on by default. Browser excerpts and tab lists
+//! are selected individually for each submission. Skills are rules (`skills = { … }`): a saved
 //! prompt with its own context, a chip and a palette row. Memory is
 //! `profile/memory.md`, appended by REMEMBER on a turn, read into every
 //! prompt when on.
@@ -11,7 +11,7 @@ use std::time::Instant;
 use nus_render::text::Style;
 use nus_render::{Rect, Scene};
 
-use crate::app::{fade, hover_key, App, IconMotion, Pane};
+use crate::app::{fade, App, Pane};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Ctx {
@@ -25,6 +25,9 @@ pub enum Ctx {
 
 impl Ctx {
     pub const ALL: [Ctx; 6] = [Ctx::Shell, Ctx::Block, Ctx::Page, Ctx::Tabs, Ctx::Editor, Ctx::Memory];
+    pub(crate) fn needs_consent(self) -> bool {
+        matches!(self, Self::Page | Self::Tabs)
+    }
     pub fn icon(self) -> (&'static str, &'static str) {
         use nus_render::text::icons as i;
         match self {
@@ -40,8 +43,8 @@ impl Ctx {
         match self {
             Ctx::Shell => "this shell · cwd and the last command",
             Ctx::Block => "the focused block · command and output",
-            Ctx::Page => "the page beside · its text",
-            Ctx::Tabs => "all tabs · titles and urls",
+            Ctx::Page => "Page · review a snapshot once before sharing",
+            Ctx::Tabs => "Tabs · review titles and URLs once before sharing",
             Ctx::Editor => "the editor · the open file",
             Ctx::Memory => "memory · profile/memory.md",
         }
@@ -142,30 +145,31 @@ pub fn read_memory() -> String {
     crate::protected_state::read_text(&memory_path()).unwrap_or_default()
 }
 
-pub fn remember(line: &str) {
-    let mut m = read_memory();
-    if !m.is_empty() && !m.ends_with('\n') {
-        m.push('\n');
-    }
-    m.push_str(&format!("- {}\n", line.trim()));
-    let _ = std::fs::create_dir_all(memory_path().parent().unwrap());
-    let _ = crate::protected_state::write(&memory_path(), m.as_bytes());
+pub fn remember(line: &str) -> std::io::Result<()> {
+    crate::protected_state::update(&memory_path(), |bytes| {
+        let mut text = std::str::from_utf8(bytes)
+            .map_err(|_| std::io::Error::other("Memory contains invalid text"))?.to_owned();
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str(&format!("- {}\n", line.trim()));
+        Ok(text.into_bytes())
+    })
 }
 
 impl App {
     /// Gather everything the lit chips ask for, except the page (async).
-    pub(crate) fn gather_context(&mut self, on: &[Ctx]) -> Gathered {
+    pub(crate) fn gather_context(&self, on: &[Ctx]) -> Gathered {
+        let right = self.tabs.get(self.active).is_some_and(|tab| tab.focus_right && tab.right.is_some());
+        self.gather_at(self.active, right, on)
+    }
+
+    pub(crate) fn gather_at(&self, active: usize, right: bool, on: &[Ctx]) -> Gathered {
         let mut g = Gathered::default();
         let os = if cfg!(windows) { "Windows 11" } else if cfg!(target_os = "macos") { "macOS" } else { "Linux" };
-        let active = self.active;
         let Some(tab) = self.tabs.get(active) else { return g };
-        // Shell + block: the tab's shell (the left pane, or the focused one).
-        let term = match (&tab.left, tab.right.as_ref()) {
-            (Pane::Term(t), _) => Some(t),
-            (_, Some(Pane::Term(t))) => Some(t),
-            _ => None,
-        };
-        if let Some(t) = term {
+        let source = if right { tab.right.as_ref() } else { Some(&tab.left) };
+        if let Some(Pane::Term(t)) = source {
             if on.contains(&Ctx::Shell) {
                 let profile = self.profiles.get(t.profile).map(|p| p.name.clone()).unwrap_or_else(|| "shell".into());
                 g.shell = Some((profile, t.cwd.clone().unwrap_or_default(), os.into()));
@@ -215,46 +219,24 @@ impl App {
         g
     }
 
-    /// Ask the split's page for its text; the id to wait on, if there is a page.
-    pub(crate) fn request_page_text(&mut self) -> Option<(i32, String, String)> {
+    pub(crate) fn request_page_text(&self) -> Option<PageRequest> {
         let tab = self.tabs.get(self.active)?;
-        for p in std::iter::once(&tab.left).chain(tab.right.as_ref()) {
-            if let Pane::Web(w) = p {
-                let (title, url) = {
-                    let s = w.tab.shared.borrow();
-                    (s.title.clone(), s.url.clone())
-                };
-                let id = w.tab.eval_reply(crate::reader::EXTRACT_JS);
-                return Some((id, title, url));
-            }
+        let (_, Some(Pane::Web(w))) = tab.panes() else { return None };
+        let state = w.tab.shared.borrow();
+        let mut request = PageRequest {
+            source: std::rc::Rc::downgrade(&w.tab.shared),
+            document: state.opened_at,
+            title: state.title.clone(),
+            url: state.url.clone(),
+            began: crate::clock::now(),
+            id: None,
+        };
+        let readable = state.native.is_none() && !state.gone && !state.closing && !state.loading;
+        drop(state);
+        if readable {
+            request.id = Some(w.tab.eval_reply(crate::reader::EXTRACT_JS));
         }
-        None
-    }
-
-    /// The page's text, once its reply is in: the reader's blocks joined.
-    pub(crate) fn take_page_text(&mut self, id: i32) -> Option<String> {
-        let tab = self.tabs.get(self.active)?;
-        for p in std::iter::once(&tab.left).chain(tab.right.as_ref()) {
-            if let Pane::Web(w) = p {
-                if let Some(v) = w.tab.take_reply(id) {
-                    let json = v.pointer("/result/result/value").and_then(|x| x.as_str()).unwrap_or("");
-                    let text = crate::reader::Article::parse(json)
-                        .map(|a| {
-                            a.blocks
-                                .iter()
-                                .filter_map(|b| match b {
-                                    crate::reader::Block::Heading(_, s) | crate::reader::Block::Para(s) | crate::reader::Block::Pre(s) | crate::reader::Block::Item(s) | crate::reader::Block::Quote(s) => Some(s.clone()),
-                                    _ => None,
-                                })
-                                .collect::<Vec<_>>()
-                                .join("\n")
-                        })
-                        .unwrap_or_default();
-                    return Some(text);
-                }
-            }
-        }
-        None
+        Some(request)
     }
 
     /// The chips row above the field: the context icons, then the skills.
@@ -264,27 +246,46 @@ impl App {
         let t = self.theme.clone();
         let ink = t.ink;
         let (mx, my) = self.mouse;
-        let isz = self.px(14.0);
-        let gap = self.px(10.0);
-        let h = self.px(24.0);
-        let mut x = x0;
-        for c in Ctx::ALL {
+        let gap = self.px(4.);
+        let h = self.px(23.);
+        let cols = if w < self.px(211.) { 2 } else { 3 };
+        let column = ((w + gap) / cols as f32 - gap).max(1.);
+        let label = Style {tracking: 0., ..self.label()};
+        let isz = self.px(12.);
+        let labels = ["Shell", "Output", "Page", "Tabs", "Editor", "Memory"];
+        for (i, (c, word)) in Ctx::ALL.into_iter().zip(labels).enumerate() {
             let on = ctx.contains(&c);
-            let hit = Rect::new(x - self.px(4.0), y, isz + self.px(8.0), h);
-            let color = if on { self.surface.signal } else { t.dim };
-            self.icon_button(scene, c.icon(), isz, x, y + (h - isz) / 2.0, color, hit, hover_key("askctx", c as usize), IconMotion::Pop);
-            if hit.contains(mx, my) {
+            let left = x0 + (i % cols) as f32 * (column + gap);
+            let top = y + (i / cols) as f32 * (h + gap);
+            let hit = Rect::new(left, top, column, h);
+            let hot = hit.contains(mx, my);
+            if on || hot {
+                scene.rect(hit, if on { ink } else { t.tint });
+            }
+            let color = if on { self.paper() } else { ink };
+            scene.outline(hit, self.px(1.), if on || hot { ink } else { fade(ink, 0.28) });
+            let icon = column >= self.px(72.);
+            let name = self.fit_as_is(label, word, (column-self.px(if icon { 26. } else { 6. })).max(0.));
+            let text_w = self.fonts.measure_as_is(label, &name);
+            let extra = if icon { isz+self.px(6.) } else { 0. };
+            let start = (left+(column-text_w-extra)/2.).round();
+            if icon {
+                self.fonts.draw_icon(scene,c.icon(),isz,start,(top+(h-isz)/2.).round(),color);
+            }
+            self.fonts.draw_as_is(scene, Style { color, ..label }, start+extra, top+h/2.+self.px(4.), &name);
+            if hot {
+                scene.hline(hit.x,hit.bottom()-self.px(2.),column,self.px(2.),self.surface.signal);
                 self.tip_words(hit, c.words());
             }
             hits.push((hit, crate::ask::AskHit::Ctx(c)));
-            x += isz + gap;
         }
-        // Skills, as text chips after a rule.
+        let rows = Ctx::ALL.len() / cols;
+        let used = (h + gap) * rows as f32;
         let skills = self.skills.clone();
         if !skills.is_empty() {
-            x += self.px(4.0);
-            scene.vline(x, y + self.px(5.0), h - self.px(10.0), self.px(1.0), fade(ink, 0.4));
-            x += self.px(10.0);
+            let y = y + used;
+            let mut x = x0 + self.px(3.);
+            let gap = self.px(15.);
             let label = self.label();
             for (i, sk) in skills.iter().enumerate() {
                 let word = sk.name.to_uppercase();
@@ -303,9 +304,71 @@ impl App {
                 x += ww + gap;
             }
         }
-        (h, hits)
+        (used + if skills.is_empty() { 0. } else { h }, hits)
     }
 }
 
 #[allow(dead_code)]
 fn _unused(_: Instant) {}
+
+/// A CDP message ID is scoped to a browser. A matching number in another
+/// split or on a replacement document does not identify our source.
+pub(crate) struct PageRequest {
+    source: std::rc::Weak<std::cell::RefCell<crate::browser::Shared>>,
+    document: Option<Instant>,
+    title: String,
+    url: String,
+    began: Instant,
+    id: Option<i32>,
+}
+
+impl PageRequest {
+    pub(crate) fn poll(&self, sibling: Option<&Pane>) -> Option<Result<(String, String, String), &'static str>> {
+        let Some(Pane::Web(w)) = sibling else {
+            return Some(Err("The page is no longer beside this shell. Nothing sent."));
+        };
+        let Some(id) = self.id else {
+            return Some(Err("Page unavailable. Wait for it to load or deselect Page and retry. Nothing sent."));
+        };
+        if !self.source.upgrade().is_some_and(|s| std::rc::Rc::ptr_eq(&s, &w.tab.shared)) {
+            return Some(Err("The page was replaced. Nothing sent."));
+        }
+        let state = w.tab.shared.borrow();
+        if state.opened_at != self.document || state.url != self.url || state.gone || state.closing
+            || state.loading || state.native.is_some() {
+            return Some(Err("The page changed. Review it and ask again. Nothing sent."));
+        }
+        drop(state);
+        if let Some(reply) = w.tab.take_reply(id) {
+            return Some(page_text(&reply)
+                .map(|text| (self.title.clone(), self.url.clone(), text))
+                .ok_or("No readable page text. Deselect Page and retry. Nothing sent."));
+        }
+        (crate::clock::since(self.began).as_millis() >= 1500)
+            .then_some(Err("Page text timed out. Retry or deselect Page. Nothing sent."))
+    }
+}
+
+fn page_text(reply: &serde_json::Value) -> Option<String> {
+    if reply.get("exceptionDetails").is_some() { return None; }
+    // CEF's DevTools observer has already removed the outer CDP envelope.
+    let json = reply.pointer("/result/value")?.as_str()?;
+    let article = crate::reader::Article::parse(json)?;
+    use crate::reader::Block;
+    let text = article.blocks.into_iter().filter_map(|block| match block {
+        Block::Heading(_, s) | Block::Para(s) | Block::Pre(s) | Block::Item(s) | Block::Quote(s) => Some(s),
+        _ => None,
+    }).collect::<Vec<_>>().join("\n");
+    (!text.trim().is_empty()).then_some(text)
+}
+
+#[test]
+fn page_context_uses_the_cef_reply_body_and_rejects_unreadable_results() {
+    use serde_json::json;
+    let article = json!({"blocks":[{"t":"h","x":"A"},{"t":"p","x":"B"}]}).to_string();
+    let reply = json!({"result":{"type":"string","value":article}});
+    assert_eq!(page_text(&reply).as_deref(), Some("A\nB"));
+    assert!(page_text(&json!({"exceptionDetails":{},"result":{"value":article}})).is_none());
+    assert!(page_text(&json!({"result":{"value":"{}"}})).is_none());
+    assert!(page_text(&json!({"result":{"value":"{\"blocks\":[]}"}})).is_none());
+}

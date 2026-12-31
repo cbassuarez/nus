@@ -1,0 +1,52 @@
+# Exercise the browser-first prompt's actual Enter route.
+wait 450
+startfixture {fixture}/child-tab.html
+homeclear
+key enter
+wait 400
+assertstart 0
+shot start-open
+startfieldclick
+wait 150
+assertstart 0
+key shift+tab
+wait 160
+assertstart 12
+key down
+wait 160
+assertstart 12
+key tab
+wait 160
+assertstart 0
+text no matching item
+key enter
+wait 210
+assertstart empty
+key esc
+wait 140
+assertstart 0
+key esc
+wait 140
+assertstart closed
+key enter
+wait 350
+text document 12
+key left
+key backspace
+key 1
+wait 200
+assertstart 0
+key enter
+wait 1300
+assertstart closed
+eval location.search
+awaitreply ?doc=12
+home
+homeclear
+key enter
+wait 350
+text restore
+key enter
+wait 500
+assertstart closed
+assertlayout left=downloads

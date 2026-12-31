@@ -1,0 +1,16 @@
+# Opening in a full split must keep both original panes.
+newshell
+wait 1200
+downloads
+wait 350
+pane join 1
+wait 400
+assertlayout tabs=2 active=1 split=yes left=term right=downloads
+url {fixture}/browser-idle.html?new
+wait 1500
+assertlayout tabs=3 active=2 split=no left=web
+eval location.search
+awaitreply ?new
+activatetab 1
+wait 350
+assertlayout tabs=3 active=1 split=yes left=term right=downloads

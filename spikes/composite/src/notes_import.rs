@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use serde_json::{json, Value};
 
 use crate::notes_model::{self as model, Document};
-use crate::notes_store::{NoteError, WriteCap};
+use crate::notes_store::{Home, NoteError, WriteCap};
 
 /// A legacy note as a canonical document: the old `---` header (`space:`,
 /// `made:`) read into metadata, anything else in it kept as written.
@@ -52,21 +52,27 @@ pub fn canonical(legacy: &str, id: &str, fallback_time: u64) -> Document {
 pub fn migrate(path: &Path) -> Result<PathBuf, NoteError> {
     let cap = WriteCap::grant()?;
     let home = crate::notes_session::home_of(path, &cap)?;
-    let snap = home.open(path)?;
-    if !snap.doc.is_legacy() {
-        return Ok(path.to_path_buf());
-    }
+    migrate_in(&home, &cap, path)
+}
+
+/// Bulk migration already knows the home. Avoid running git and opening
+/// the profile registry again for every file.
+pub fn migrate_in(home: &Home, cap: &WriteCap, path: &Path) -> Result<PathBuf, NoteError> {
     let modified = std::fs::metadata(path).ok().and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(crate::notes::now(), |d| d.as_secs());
-    let doc = canonical(&snap.doc.body, &model::new_id()?, modified);
-    let made = home.adopt_legacy(&cap, path, doc)?;
-    crate::notes_index::refresh(vec![crate::notes_session::Committed { home: home.clone(), path: made.path.clone() }]);
+    let made = home.adopt_legacy(cap, path, modified)?;
+    if made.path != path {
+        crate::notes_index::refresh(vec![
+            crate::notes_session::Committed { home: home.clone(), path: path.to_path_buf() },
+            crate::notes_session::Committed { home: home.clone(), path: made.path.clone() },
+        ]);
+    }
     Ok(made.path)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::notes_store::Home;
+    use crate::notes_store::faults;
 
     #[test]
     fn the_old_header_becomes_metadata_and_the_body_stays() {
@@ -90,8 +96,7 @@ mod tests {
         let old = home.root.join("old.md");
         let bytes = "---\nmade: 2026-09-20T10:00Z\n---\n# Old\n\ntext\n";
         std::fs::write(&old, bytes).unwrap();
-        let doc = canonical(bytes, &model::new_id().unwrap(), 0);
-        let made = home.adopt_legacy(&WriteCap::test(), &old, doc).unwrap();
+        let made = home.adopt_legacy(&WriteCap::test(), &old, 0).unwrap();
         assert!(!old.exists(), "the legacy file leaves the list");
         let kept: Vec<_> = std::fs::read_dir(home.root.join(".state/imports")).unwrap().flatten().collect();
         assert_eq!(kept.len(), 1);
@@ -99,8 +104,46 @@ mod tests {
         assert_eq!(home.open(&made.path).unwrap().doc.body, "# Old\n\ntext\n");
         // The same original again (restored by hand): the same note.
         std::fs::write(&old, bytes).unwrap();
-        let again = home.adopt_legacy(&WriteCap::test(), &old, canonical(bytes, &model::new_id().unwrap(), 0)).unwrap();
+        let again = home.adopt_legacy(&WriteCap::test(), &old, 0).unwrap();
         assert_eq!(again.key, made.key);
+        assert!(!old.exists());
         assert_eq!(home.list().unwrap().iter().filter(|e| !e.legacy).count(), 1);
+    }
+
+    #[test]
+    fn separate_legacy_notes_with_identical_text_keep_distinct_identities() {
+        let dir = tempfile::tempdir().unwrap();
+        let cap = WriteCap::test();
+        let home = Home::ensure_folder(dir.path(), &cap).unwrap();
+        let mut ids = Vec::new();
+        for name in ["alpha.md", "beta.md"] {
+            let old = home.root.join(name);
+            std::fs::write(&old, "# Template\n").unwrap();
+            let made = home.adopt_legacy(&cap, &old, 0).unwrap();
+            assert!(!old.exists());
+            ids.push(made.key);
+        }
+        assert_ne!(ids[0], ids[1]);
+        assert_eq!(home.list().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn failed_ledger_write_keeps_the_original_and_retry_reuses_the_new_head() {
+        let dir = tempfile::tempdir().unwrap();
+        let cap = WriteCap::test();
+        let home = Home::ensure_folder(dir.path(), &cap).unwrap();
+        let old = home.root.join("old.md");
+        let bytes = "---\n{\"owner\":\"me\"}\n---\n# Old\n";
+        std::fs::write(&old, bytes).unwrap();
+        faults::writes_fail(Some("imports.json"));
+        let first = home.adopt_legacy(&cap, &old, 0);
+        faults::writes_fail(None);
+        assert!(first.is_err());
+        assert_eq!(std::fs::read_to_string(&old).unwrap(), bytes);
+        let prior = home.list().unwrap().into_iter().find(|e| !e.legacy).unwrap();
+        let saved = home.adopt_legacy(&cap, &old, 0).unwrap();
+        assert_eq!(prior.key, saved.key);
+        assert_eq!(saved.doc.meta["nus"]["legacy_frontmatter"], r#"{"owner":"me"}"#);
+        assert_eq!(home.list().unwrap().len(), 1);
     }
 }

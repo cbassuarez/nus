@@ -53,7 +53,7 @@ pub(crate) fn lamps(work: &[Item]) -> Vec<(&Item, Lamp)> {
 
 /// A lamp's tooltip: the session's title and what it's doing.
 pub(crate) fn words(item: &Item) -> String {
-    if item.target.window==0 { return format!("{} · {}", item.title,item.command); }
+    if !item.target.is_terminal() { return format!("{} · {}", item.title,item.command); }
     let state = match (item.status, item.progress, item.exit) {
         (Status::Running, Some(p), _) => format!("running {p} %"),
         (Status::Running, None, _) => "running".into(),

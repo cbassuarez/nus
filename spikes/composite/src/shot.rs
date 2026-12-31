@@ -97,6 +97,9 @@ use std::time::{Duration, Instant};
 use winit::event::{ElementState, MouseButton};
 use winit::keyboard::ModifiersState;
 
+mod assistants;
+#[cfg(target_os = "macos")]
+mod notes_history;
 use crate::app::{App, PaletteMode, Pane};
 
 impl Shot {
@@ -118,6 +121,7 @@ pub struct Shot {
     /// The last `eval`, for `assertreply`.
     reply: Option<i32>,
     ping: Option<serde_json::Value>,
+    assistant_reply: Option<std::sync::mpsc::Receiver<serde_json::Value>>,
     bench_started: Option<(String, Instant, u64, Option<(std::path::PathBuf, u64)>)>,
     out: PathBuf,
     face: &'static str,
@@ -194,7 +198,7 @@ impl Shot {
         let out = std::env::var_os("NUS_SHOT_OUT").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("docs/media"));
         let face = if std::env::var("NUS_MODE").ok().as_deref() == Some("paper") { "paper" } else { "ink" };
         let no_hover = std::env::var("NUS_SHOT_NO_HOVER").ok().as_deref() == Some("1");
-        Some(Shot { steps, next: 0, until: None, reply: None, ping: None, bench_started: None, out, face, no_hover, pending: None, done: false, rec: None, settle: None })
+        Some(Shot { steps, next: 0, until: None, reply: None, ping: None, assistant_reply: None, bench_started: None, out, face, no_hover, pending: None, done: false, rec: None, settle: None })
     }
 }
 
@@ -205,8 +209,11 @@ impl App {
         let (verb, rest) = step.split_once(' ').unwrap_or((step, ""));
         match verb {
             "awaitbundle"=>{assert!(!self.jobs.failed.contains_key(rest),"tool failed: {:?}",self.jobs.failed.get(rest));!self.jobs.running.iter().any(|id|id==rest)},
+            "awaithatchexit" => self.hatch_tab().is_none() && self.hatch_state.overview,
+            "awaitimport" => self.library.is_loaded() && self.folders_filed && self.library.filing.is_none(),
             "awaitfile" => std::path::Path::new(rest).is_file(),
             "awaitdialog" => { self.dirty = true; self.page_dialog_access().is_some() },
+            "awaitassistant" => self.assistant_ready(rest),
             "awaitpage" => {
                 let Some(Pane::Web(w)) = self.tabs.get(self.active).map(|t| t.focused_ref()) else { return false };
                 let s = w.tab.shared.borrow();
@@ -321,7 +328,8 @@ impl App {
                 }
                 eprintln!("SPACE {:?}: {}",stats,h.space_motion.caption(crate::clock::since(self.started).as_secs_f64()));
             },
-            "awaitspace" | "awaitbundle" | "awaitfile" | "awaitpage" | "awaitreply" | "awaitportowner" | "awaitdialog" | "awaitpaint" | "awaittranscript" => {},
+            "assistant" if crate::background_check::enabled() => self.assistant_step(rest),
+            "awaitassistant" | "awaitimport" | "awaitspace" | "awaitbundle" | "awaithatchexit" | "awaitfile" | "awaitpage" | "awaitreply" | "awaitportowner" | "awaitdialog" | "awaitpaint" | "awaittranscript" => {},
             "benchbegin" => {
                 assert!(crate::perf::enabled() && !crate::clock::recording(), "benchmark requires real-clock NUS_PERF");
                 let s = self.shot.as_mut().unwrap();
@@ -630,6 +638,21 @@ impl App {
                 }).collect();self.board.polls=1;self.board.last=Some(crate::clock::now());self.board.ghosts.clear();self.dirty=true;
             },
             "boardpage"=>self.expand_board(),
+            "assertboard" => {
+                let port = |key: &Option<crate::ports::Key>| key.as_ref()
+                    .and_then(|k| self.board.row(k)).map(|r| r.port.to_string()).unwrap_or_else(|| "-".into());
+                for pair in rest.split_whitespace() {
+                    let (field, expected) = pair.split_once('=').expect("assertboard key=value");
+                    let actual = match field {
+                        "filter" => self.board.filter.as_deref().unwrap_or("-").to_owned(),
+                        "selected" => port(&self.board.sel),
+                        "expanded" => port(&self.board.expanded),
+                        "rename" => port(&self.board.rename.as_ref().map(|(k, _)| k.clone())),
+                        _ => panic!("unknown board field {field}"),
+                    };
+                    assert_eq!(actual, expected, "assertboard {field}");
+                }
+            }
             "stationchange"=>{
                 assert!(std::env::var_os("NUS_PORTS_FIXTURE").is_some());
                 self.board.rows[0].name=Some("updated preview".into());
@@ -780,13 +803,14 @@ impl App {
                     }
                 }
             }
-            "littleclick" | "littleright" | "littledrag" | "littlewheel" | "pagepoint" => {
+            "littleclick" | "littleright" | "littledrag" | "littlewheel" | "pagepoint" | "pageright" => {
                 let args: Vec<f32> = rest.split_whitespace().map(|v| v.parse().unwrap()).collect();
-                if verb == "pagepoint" {
+                if matches!(verb, "pagepoint" | "pageright") {
                     let Pane::Web(w) = self.tabs[self.active].focused_ref() else { panic!("web expected") };
                     self.mouse_moved(w.page.x + args[0]*self.scale, w.page.y + args[1]*self.scale);
-                    self.mouse_button(MouseButton::Left, ElementState::Pressed);
-                    self.mouse_button(MouseButton::Left, ElementState::Released);
+                    let button = if verb == "pageright" { MouseButton::Right } else { MouseButton::Left };
+                    self.mouse_button(button, ElementState::Pressed);
+                    self.mouse_button(button, ElementState::Released);
                 } else {
                     let l = self.little.as_ref().expect("little window");
                     let scale = l.window.scale_factor() as f32;
@@ -883,6 +907,40 @@ impl App {
                 self.timeline_key(&k);
             }
             "share" => self.run(crate::app::Action::ShareReplay),
+            "startfixture" if crate::background_check::enabled() => {
+                use crate::start::{Recent, Saved, SavedTab, Session};
+                self.behavior.lead = crate::settings::Lead::Browser;
+                self.behavior.remember = false;
+                self.last_session = Some(Session {
+                    tabs: vec![SavedTab { left: Some(Saved::Downloads), ..Default::default() }],
+                    ..Default::default()
+                });
+                self.recent = (1..=12).map(|n| Recent {
+                    item: Saved::Page { title: format!("Document {n}"), url: format!("{rest}?doc={n}") },
+                    when: 0, visits: 1,
+                }).collect();
+                self.open_home();
+            }
+            "assertstart" if crate::background_check::enabled() => {
+                if rest == "closed" {
+                    assert!(self.start.is_none());
+                } else {
+                    let picker = self.start.as_ref().expect("Start should be open");
+                    let area = picker.panel.expect("Start should have been drawn");
+                    assert!(area.x >= 0.0 && area.y >= 0.0 && area.right() <= self.target.size.0 as f32 && area.bottom() <= self.target.size.1 as f32);
+                    if rest == "empty" { assert!(picker.rows.is_empty()); }
+                    else {
+                        assert_eq!(picker.sel, rest.parse::<usize>().expect("Start row"));
+                        assert!(picker.rows.iter().any(|(_, i)| *i == picker.sel));
+                    }
+                }
+            }
+            "startfieldclick" if crate::background_check::enabled() => {
+                let (r, _) = self.start.as_ref().and_then(|s| s.field).expect("Start field");
+                self.mouse_moved(r.x + r.w * 0.5, r.y + r.h * 0.5);
+                self.mouse_button(MouseButton::Left, ElementState::Pressed);
+                self.mouse_button(MouseButton::Left, ElementState::Released);
+            }
             "home" => self.open_home(),
             "hometype" => {
                 let i = self.active;
@@ -910,6 +968,7 @@ impl App {
                 self.tree_click(k);
             }
             "mecard" => match rest.trim() {
+                "avatar" => self.open_me_card_at(crate::me::Step::Face),
                 "import" => self.open_me_card_at(crate::me::Step::Import),
                 "next" => self.me_next_pub(),
                 "back" => self.me_back_pub(),
@@ -1263,6 +1322,16 @@ impl App {
             }
             "openfile" => self.run(crate::app::Action::OpenFile(rest.into())),
             "hatchkey" => {self.in_hatch(|a|a.shot_key(rest));},
+            "hatchmenu" if crate::background_check::enabled() => {
+                use crate::application_menu::{Command, Target};
+                let command = match rest {
+                    "close" => Command::CloseWindow,
+                    "new" => Command::NewShell,
+                    "zoom" => Command::ZoomIn,
+                    _ => panic!("unknown Hatch menu command"),
+                };
+                Target::Hatch.dispatch(self, command);
+            }
             "asserthatchzoom" => {let i=self.hatch_tab().expect("Hatch session");let Pane::Term(t)=self.tabs[i].focused_ref() else {panic!("Hatch terminal")};assert_eq!(t.zoom,rest.parse::<u32>().unwrap());},
             "trafficcheck" => self.check_traffic_lights(),
             #[cfg(target_os="macos")]
@@ -1327,9 +1396,9 @@ impl App {
             // Exercise the real idle policy without a minute-long fixture wait.
             "ageinactivetabs" => {
                 let age=Duration::from_secs(rest.parse::<u64>().unwrap());
-                for (i,tab) in self.tabs.iter_mut().enumerate() {if i!=self.active {tab.last_active=crate::clock::now()-age;}}
-                self.last_tend=crate::clock::now()-Duration::from_secs(6);
-                self.tend_idle_tabs();
+                // Advance only the idle comparison. Backdating an Instant by
+                // the archive interval can underflow on a recently booted Mac.
+                self.tend_idle_tabs_at(crate::clock::now() + age);
             }
             "activatetab" => self.activate(rest.parse().unwrap()),
             // A real AppKit click (through NSApp's sendEvent:) in the middle
@@ -1405,6 +1474,14 @@ impl App {
                         other => panic!("{verb}: {other:?}"),
                     }
                 }
+            }
+            "swipelinks" if crate::background_check::enabled() => {
+                self.behavior.links = match rest {
+                    "stack" => crate::settings::Links::Stack,
+                    "split" => crate::settings::Links::Split,
+                    "tab" => crate::settings::Links::NewTab,
+                    _ => panic!("swipelinks stack|split|tab"),
+                };
             }
             // A left click at window pixels, or (clickdt) at a fraction of
             // the focused page's DevTools panel.
@@ -1508,6 +1585,21 @@ impl App {
                 match what {
                     "tags" => self.note_act(NoteAct::SetTags(words.to_string())),
                     "clip" => self.note_act(NoteAct::CaptureBlock(None)),
+                    "history" | "conflicts" => {
+                        use crate::notes_ui::RailHit;
+                        let rail = self.focused_editor().and_then(|e| e.notes.as_ref()).expect("Notes rail");
+                        let r = rail.hits.iter().find(|(_, hit)| matches!(hit, RailHit::History(id)
+                            if id.is_some() == (what == "history"))).expect("History or conflicts button").0;
+                        self.mouse_moved(r.x + r.w * 0.5, r.y + r.h * 0.5);
+                        self.mouse_button(MouseButton::Left, ElementState::Pressed);
+                        self.mouse_button(MouseButton::Left, ElementState::Released);
+                    }
+                    #[cfg(target_os = "macos")]
+                    "fork" if crate::background_check::enabled() => self.shot_note_fork(),
+                    #[cfg(target_os = "macos")]
+                    "rotate" | "rotated" if crate::background_check::enabled() => self.shot_note_rotate(what == "rotated"),
+                    #[cfg(target_os = "macos")]
+                    "verify" if crate::background_check::enabled() => self.shot_note_verify(words),
                     other => panic!("noteact: unknown {other}"),
                 }
             }
@@ -1628,7 +1720,20 @@ impl App {
             "hatchdetail" if crate::background_check::enabled() => {
                 assert!(self.hatch_state.work.iter().any(|item|item.detail()==rest), "missing work detail: {rest}");
             }
-            "hatchassertvisible" => assert_eq!(self.hatch.as_ref().is_some_and(|h|h.visible),rest=="true"),
+            "hatchassertvisible" => assert_eq!(self.hatch.as_ref().is_some_and(|h|h.visible), rest=="true",
+                "requested={} state (visible, hiding, focused)={:?}",self.hatch_request.is_some(),
+                self.hatch.as_ref().map(|h|(h.visible,h.hiding,h.focused))),
+            "hatchcheckblur" if crate::background_check::enabled() => {
+                assert!(self.hatch_accepts_input());
+                let initial = self.behavior.hatch_autohide;
+                self.behavior.hatch_autohide = true;
+                self.hatch_focus(false);
+                assert!(self.hatch_accepts_input(), "an initial unfocused event dismissed Hatch");
+                self.hatch_focus(true);
+                self.hatch_focus(false);
+                assert!(!self.hatch_accepts_input(), "Hatch should dismiss on focus loss");
+                self.behavior.hatch_autohide = initial;
+            }
             "hatchbadgeshot" => {
                 let badge=self.hatch_state.badge.as_ref().expect("island exists");
                 let bytes=self.gpu.snapshot(badge.target.size,&badge.scene,[0.0;4]);
@@ -1787,9 +1892,9 @@ impl App {
             "hatchoptionscheck" => {
                 use crate::settings::{Hit,HatchLook};
                 self.apply_setting(Hit::HatchAutohide(true),0.0);
-                self.hatch.as_mut().unwrap().pinned=true;self.hatch_focus(false);
+                self.hatch.as_mut().unwrap().pinned=true;self.hatch_focus(true);self.hatch_focus(false);
                 assert!(!self.hatch.as_ref().unwrap().hiding,"pinned Hatch dismissed");
-                self.hatch.as_mut().unwrap().pinned=false;self.hatch_focus(false);
+                self.hatch.as_mut().unwrap().pinned=false;self.hatch_focus(true);self.hatch_focus(false);
                 assert!(self.hatch.as_ref().is_some_and(|h|h.hiding||!h.visible),"blur did not dismiss");
                 self.show_hatch();self.apply_setting(Hit::HatchLook(HatchLook::Card),0.0);
                 self.apply_setting(Hit::HatchDim(true),0.0);
@@ -1868,11 +1973,64 @@ impl App {
                 };
                 eprintln!("shot: state {rest} {line}");
             }
+            "workspacepreview" => {
+                use winit::keyboard::{Key, KeyCode, NamedKey, PhysicalKey};
+                let space = |state| crate::app::KeyIn {
+                    physical_key: PhysicalKey::Code(KeyCode::Space), logical_key: Key::Named(NamedKey::Space),
+                    text: None, state, repeat: false,
+                };
+                match rest {
+                    "press" => {
+                        let &(r,_) = self.settings_hits.iter().find(|(_,h)|*h == crate::settings::Hit::Preview).expect("preview button");
+                        self.mouse_moved(r.x+r.w*0.5, r.y+r.h*0.5);
+                        self.mouse_button(MouseButton::Left,ElementState::Pressed);
+                    }
+                    "release" => {
+                        self.mouse_moved(self.target.size.0 as f32 * 0.45, self.target.size.1 as f32 * 0.65);
+                        self.mouse_button(MouseButton::Left,ElementState::Released);
+                    }
+                    "touch" | "cancel" => {
+                        let &(r,_) = self.settings_hits.iter().find(|(_,h)| *h == crate::settings::Hit::Preview).expect("preview button");
+                        let phase = if rest == "touch" { winit::event::TouchPhase::Started } else { winit::event::TouchPhase::Cancelled };
+                        self.touch(42,phase,r.x+r.w*0.5,r.y+r.h*0.5);
+                    }
+                    "keydown" => self.key_in(&space(ElementState::Pressed)),
+                    "keyup" => self.key_in(&space(ElementState::Released)),
+                    _ => panic!("unknown workspacepreview action {rest}"),
+                }
+                assert_eq!(self.settings_preview.is_some(),matches!(rest,"press"|"keydown"|"touch"));
+                assert!(self.settings_pane().is_some(), "preview lost the open Settings page");
+            }
+            "studiokeys" => {
+                use crate::settings::{Hit,LOOK_TABS};
+                let selected=self.look_tab;
+                let i=self.settings_hits.iter().position(|(_,h)|*h==Hit::LookTab(selected)).expect("visible tool");
+                self.settings_focus=Some(i);
+                for (key,target) in [("left",(selected+LOOK_TABS.len()-1)%LOOK_TABS.len()),("right",selected)] {
+                    self.shot_key(key);
+                    assert_eq!(self.look_tab,target);
+                    assert_eq!(self.settings_hits[self.settings_focus.unwrap()].1,Hit::LookTab(target));
+                }
+                self.settings_focus=None;
+            }
+            "assertlookcatalog" => {
+                use crate::settings::{Hit, SEC_LOOK, SEC_FONTS, LOOK_FONTS};
+                let states = self.setting_states(SEC_LOOK);
+                let count = |kind: fn(&Hit)->bool| states.iter().filter(|(h,_)|kind(h)).count();
+                assert_eq!(count(|h| matches!(h,Hit::Preset(_))),crate::themes::all().len());
+                assert_eq!(count(|h| matches!(h,Hit::FooterTheme(_) | Hit::SystemTheme(..) | Hit::UiFont(_) | Hit::TermFont(_))),0);
+                let actions = self.settings_rows_for_palette();
+                assert!(!actions.iter().any(|(_,a)| matches!(a,crate::app::Action::SettingsAt(SEC_FONTS,_))));
+                for query in ["interface font", "terminal weight", "editor font", "notes font"] {
+                    assert!(matches!(self.search_settings(query)[0].action,crate::app::Action::SettingsRow(SEC_LOOK,LOOK_FONTS,_)),"{query}");
+                }
+            }
             "settingseek" => {
                 if !self.settings_hits.iter().any(|(_,h)|format!("{h:?}").starts_with(rest)) {
-                    let reach=self.settings_reach+self.scale*48.0;
+                    let limit=self.settings_scroll_max;
+                    let viewport=self.studio.viewport;
                     let page=self.settings_pane_mut().expect("not settings");
-                    let next=(page.scroll+page.rect.h*0.6).min((reach-page.rect.h).max(0.0));
+                    let next=(page.scroll+viewport*0.6).min(limit);
                     assert!(next>page.scroll,"setting not found: {rest}");page.scroll=next;
                     let script=self.shot.as_mut().unwrap();script.next-=1;script.until=Some(crate::clock::now()+Duration::from_millis(80));
                     self.dirty=true;
@@ -1886,6 +2044,44 @@ impl App {
                 self.mouse_moved(x+w*v,rect.y+rect.h/2.0);
                 self.mouse_button(MouseButton::Left,ElementState::Released);
                 assert!((self.slider_value(kind)-v).abs()<0.02,"slider did not follow drag");
+            }
+            "sessionclick" => {
+                let tab = &self.tabs[self.active];
+                let p = match rest {
+                    "right" => tab.right.as_ref().expect("right pane"),
+                    "left" => &tab.left,
+                    _ => panic!("expected left or right"),
+                };
+                let Pane::Term(t) = p else { panic!("expected terminal") };
+                let target = crate::settings::Hit::Workspace(crate::settings::workspace::terminal_hit(&t.pane_uid));
+                let op = if self.settings_hits.iter().any(|(_, h)| *h == target) { "settingclick" } else { "settingseek" };
+                self.shot_step(&format!("{op} {target:?}"));
+            }
+            "connectionclick" | "assertconnection" => {
+                // Resolve the actual rendered row by name. A hit is bound to
+                // that configuration; its token isn't portable across builds.
+                use crate::settings::workspace::Hit;
+                let (action, name) = rest.split_once(' ').expect("expected operation and connection name");
+                let dir = crate::connections::Directory::read().expect("connection directory");
+                let row = dir.items.iter().find(|c| c.name == name);
+                if verb == "assertconnection" {
+                    match action {
+                        "draft" => assert_eq!(self.ask_term().and_then(|t| t.ask.as_ref()).map(|a| a.input.as_str()), Some(name)),
+                        "absent" => assert!(row.is_none(), "connection should be absent: {name}"),
+                        "ask" => assert_eq!(self.behavior.ask_backend, row.expect("Ask connection").id()),
+                        "work" => assert_eq!(crate::connections::work().expect("Work connection").name, name),
+                        _ => panic!("unknown connection assertion {action}"),
+                    }
+                } else {
+                    let id = row.expect("unknown connection").token();
+                    let target = crate::settings::Hit::Workspace(match action {
+                        "select" => Hit::UseConnection(id),
+                        "edit" => Hit::EditConnection(id),
+                        _ => panic!("unknown connection operation {action}"),
+                    });
+                    let op = if self.settings_hits.iter().any(|(_, h)| *h == target) { "settingclick" } else { "settingseek" };
+                    self.shot_step(&format!("{op} {target:?}"));
+                }
             }
             "settingclick" | "settinghover" => {
                 let (rect,_) = self.settings_hits.iter().find(|(_,hit)|format!("{hit:?}")==rest).copied().unwrap_or_else(||panic!("setting not visible: {rest}"));
@@ -1909,12 +2105,18 @@ impl App {
                 }
             }
             "welcomebounds" => {
-                for (i,(a,act)) in self.welcome_hits.iter().enumerate() {for (b,other) in self.welcome_hits.iter().skip(i+1) {
-                    let overlap=a.intersect(b);assert!(overlap.w<1.0 || overlap.h<1.0,"overlapping Welcome controls: {act:?} / {other:?}");
-                }}
+                for (i, a) in self.welcome_hits.iter().enumerate() {
+                    assert!(!a.label.trim().is_empty());
+                    for b in self.welcome_hits.iter().skip(i+1) {
+                        let overlap=a.bounds.intersect(&b.bounds);
+                        assert!(overlap.w<1.0 || overlap.h<1.0,"overlapping Welcome controls: {:?} / {:?}",a.act,b.act);
+                    }
+                }
             },
             "welcomeclick" => {
-                let (rect,_) = self.welcome_hits.iter().find(|(_,act)|format!("{act:?}")==rest).cloned().unwrap_or_else(||panic!("welcome action not visible: {rest}"));
+                let rect = self.welcome_hits.iter()
+                    .find(|hit| hit.label.eq_ignore_ascii_case(rest) || format!("{:?}",hit.act)==rest)
+                    .unwrap_or_else(||panic!("welcome action not visible: {rest}")).bounds;
                 self.mouse_moved(rect.x+rect.w/2.0,rect.y+rect.h/2.0);
                 self.mouse_button(MouseButton::Left,ElementState::Pressed);
                 self.mouse_button(MouseButton::Left,ElementState::Released);
@@ -2222,6 +2424,23 @@ impl App {
             "importsource"=>self.import_hit(crate::me::CardHit::ImportOpen),
             "importfixture"=>{self.open_me_card_at(crate::me::Step::ImportReview);self.me_card.import.source=0;self.me_card.import.plan=Some(crate::import_flow::parse(0,r#"<a href="https://docs.rs">Rust documentation</a><a href="https://nus.dev">nus</a>"#).unwrap());},
             "importapplycheck"=>{self.import_hit(crate::me::CardHit::ImportApply);assert!(self.folders.iter().any(|f|f.name=="Imported from Arc"&&f.items.len()==2));assert!(self.me_card.import.plan.is_none());},
+            "assertimportfiled" => {
+                let app = crate::import_flow::APPS[self.me_card.import.source].0;
+                let name = format!("Imported from {app}");
+                let expected: Vec<_> = rest.split_whitespace().collect();
+                assert!(!expected.is_empty());
+                assert!(self.library.is_loaded() && self.folders_filed && self.library.filing.is_none());
+                let folder = self.folders.iter().find(|f| f.name == name).expect("import survived sidebar refresh");
+                let (records, errors) = self.library.store().list().unwrap();
+                assert!(errors.is_empty(), "{errors:?}");
+                let filed: Vec<_> = records.values().filter(|e| !e.deleted && e.collections.contains(&name)).collect();
+                assert_eq!(filed.len(), expected.len());
+                assert_eq!(folder.items.len(), expected.len());
+                for url in expected {
+                    assert!(folder.items.iter().any(|i| i.url == url));
+                    assert!(filed.iter().any(|e| e.source == url && e.reading == Some(false)));
+                }
+            }
             "assertpromptfirst"=>{let Some((mode,input))=&self.palette else{panic!("palette not open")};let rows=self.palette_rows(*mode,input);assert!(rows.first().is_some_and(|r|r.text.contains(rest)),"unexpected route: {:?}",rows.iter().map(|r|&r.text).collect::<Vec<_>>());},
             "assertconnections"=>{assert!(self.assistants.pending.is_none(),"connection checks did not finish");for entry in &self.assistants.entries{assert!(entry.checked);assert!(entry.path.is_some());assert!(!entry.version.is_empty());}assert_eq!(self.assistants.entries[2].models,vec!["test-model:latest"],"connections: {:?}",self.assistants.entries);},
             "assertfonts"=>{let c=&self.behavior.typography;let Pane::Term(t)=&self.tabs[self.active].left else{panic!("not terminal")};assert!((t.grid.px-self.terminal_px()).abs()<0.01);let plain=self.fonts.metrics(self.f.term,self.terminal_px());assert!(t.grid.metrics.advance>=plain.advance+c.terminal_spacing*self.scale-0.01);assert!(t.grid.metrics.line_height>=plain.line_height);},
@@ -2387,6 +2606,110 @@ impl App {
             },
             "settingscheck" => self.check_settings_bindings(),
             "assertprofile" => assert_eq!(self.me_card.open, rest == "open"),
+            "assertsetup" => {
+                let c = &self.me_card;
+                assert!(c.first && c.open && self.splash.is_none(), "setup must be visible");
+                assert_eq!(format!("{:?}", c.step.expect("setup step")), rest);
+                assert_eq!(c.shown, Some(c.step), "pending layout");
+                assert!(!c.hits.is_empty(), "no setup actions");
+                for (i, (r, hit)) in c.hits.iter().enumerate() {
+                    assert!(r.w > 0.0 && r.h > 0.0 && r.x >= c.rect.x && r.y >= c.rect.y &&
+                        r.right() <= c.rect.right() && r.bottom() <= c.rect.bottom(), "{hit:?} {r:?} outside {:?}", c.rect);
+                    for (other, id) in &c.hits[..i] {
+                        let overlap = other.intersect(r);
+                        assert!(overlap.w <= 0.0 || overlap.h <= 0.0, "{hit:?} overlaps {id:?}");
+                    }
+                }
+                if let Some((field, _, _)) = c.field {
+                    assert!(field.x >= c.rect.x && field.right() <= c.rect.right() && field.y >= c.rect.y && field.bottom() <= c.rect.bottom());
+                    for (r, hit) in &c.hits {
+                        let overlap = field.intersect(r);
+                        assert!(overlap.w <= 0.0 || overlap.h <= 0.0, "field overlaps {hit:?}");
+                    }
+                }
+                let typing = c.typing();
+                let tree = self.access_tree();
+                assert!(tree.nodes.iter().any(|(_, node)| node.role() == accesskit::Role::Dialog));
+                assert!(!self.access_map.is_empty());
+                assert!(self.access_map.values().all(|target| matches!(target,
+                    crate::access::Target::Profile(_) | crate::access::Target::ProfileField | crate::access::Target::Import(_))));
+                if typing {
+                    assert!(matches!(self.access_map.get(&tree.focus.0), Some(crate::access::Target::ProfileField)));
+                }
+            }
+            "assertemojipicker" => {
+                assert_eq!(self.me_card.picker.is_some(), rest == "open");
+                if let Some(picker) = &self.me_card.picker {
+                    assert!(self.me_card.field.is_some());
+                    assert!(self.me_card.hits.iter().all(|(_,h)| matches!(h,
+                        crate::me::CardHit::Emoji(_) | crate::me::CardHit::EmojiGroup(_) |
+                        crate::me::CardHit::EmojiPage(_) | crate::me::CardHit::CancelEmoji)));
+                    assert!(!picker.results.is_empty());
+                }
+            }
+            "assertsetupinput" => assert_eq!(self.me_card.input, rest),
+            "assertcoloremoji" => {
+                // Some platforms don't ship color emoji. On macOS these
+                // sequences should shape to a single RGBA texture.
+                if cfg!(target_os="macos") {
+                    for text in ["🙂", "👩🏾‍💻", "🇨🇦", "🏳️‍🌈"] {
+                        let (w,h,rgba) = self.fonts.color_grapheme(text).expect("color avatar");
+                        assert_eq!(rgba.len(), (w*h*4) as usize);
+                        assert!(rgba.chunks_exact(4).any(|p| p[0] != p[2] && p[3] != 0),"{text}");
+                    }
+                }
+            }
+            "setupreview" => {
+                assert!(crate::background_check::enabled() && self.me_card.first);
+                assert_eq!(self.me_card.step, Some(crate::me::Step::ImportSources));
+                let source = self.me_card.import.source;
+                let example = r#"<a href="https://example.com/">Example</a>"#;
+                let plan = crate::import_flow::parse(source, example).unwrap();
+                self.me_card.import.plan = Some(plan);
+                self.me_card.step = Some(crate::me::Step::ImportReview);
+                self.dirty = true;
+            }
+            "setupime" => {
+                assert!(self.me_card.open && self.me_card.typing());
+                self.me_ime(rest, false);
+                self.me_ime(rest, true);
+            }
+            "setupclick" => {
+                use crate::me::CardHit;
+                // Only controls that never request a native dialog or external login.
+                let rect = if rest == "Skip" {
+                    assert!(self.arriving());
+                    self.arrival_skip_rect()
+                } else {
+                    assert!(self.me_card.open && self.splash.is_none());
+                    let hit = match rest {
+                        "Avatar" => CardHit::Face(1),
+                        "Initial" => CardHit::Face(0),
+                        "Nature" => CardHit::EmojiGroup(3),
+                        "Moon" => CardHit::Emoji(self.me_card.picker.as_ref().unwrap().results.iter().position(|e| e.0 == "🌙").unwrap()),
+                        "CancelEmoji" => CardHit::CancelEmoji,
+                        "Back" => CardHit::Back,
+                        "Import" => CardHit::ImportOpen,
+                        "Terms" => CardHit::TermsTab(1),
+                        "Licenses" => CardHit::TermsTab(2),
+                        "Agree" if crate::background_check::enabled() => CardHit::Agree,
+                        _ => panic!("unexpected setup target"),
+                    };
+                    self.me_card.hits.iter().find(|(_, h)| *h == hit).expect("visible setup button").0
+                };
+                self.mouse = (rect.x + rect.w * 0.5, rect.y + rect.h * 0.5);
+                self.mouse_button(MouseButton::Left, ElementState::Pressed);
+                self.mouse_button(MouseButton::Left, ElementState::Released);
+            }
+            "assertsetupfinished" => {
+                let me = crate::me::Me::load().expect("saved profile");
+                assert_eq!(me.name, "Zoë");
+                assert_eq!(me.face, crate::me::Face::Emoji("👩🏾‍💻".into()));
+                assert_eq!(crate::me::device(), "Studio");
+                assert!(crate::me::agreed());
+                assert!(self.behavior.sync_folder.is_empty(), "a cancelled folder was saved");
+                assert!(!self.me_card.open);
+            }
             "loadbarfixture" => {
                 let progress: f32 = rest.parse().expect("progress");
                 self.load_bar.style=crate::anim::BarStyle::Radiance;
@@ -2489,7 +2812,9 @@ impl App {
             },
             "arrival" => {
                 let mut sp=crate::splash::Splash::new();sp.arrival=true;sp.begun=true;
-                sp.started=crate::clock::now()-std::time::Duration::from_secs_f32(rest.parse().unwrap());self.splash=Some(sp);self.dirty=true;
+                // Existing phase captures seek in authored seconds, independent of playback speed.
+                let elapsed = rest.parse::<f32>().unwrap() / crate::hyperdrive::PLAYBACK_RATE;
+                sp.started=crate::clock::now()-std::time::Duration::from_secs_f32(elapsed);self.splash=Some(sp);self.dirty=true;
             },
             "arrivalcheck" => {
                 assert_eq!(self.arriving(),rest=="active");
@@ -3346,6 +3671,11 @@ impl App {
                 keep.push(d);
                 continue;
             };
+            if !d.still_matches(self) || tab != self.active || self.settings_view.is_some()
+                || self.tabs.get(tab).is_some_and(|t| t.solo && t.focus_right != right) {
+                let _ = d.reply.send(serde_json::json!({"ok":false,"error":"The original page is no longer visible."}));
+                continue;
+            }
             let rect = self.tabs.get(tab).and_then(|t| if right { t.right.as_ref() } else { Some(&t.left) }).and_then(|p| match p {
                 Pane::Web(w) => Some((w.page, w.tab.shared.borrow().protected_video)),
                 _ => None,

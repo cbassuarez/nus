@@ -51,10 +51,13 @@ pub struct Shared {
     pub suspended: bool,
     /// The first load has finished (redirects before it are one page).
     pub settled: bool,
-    /// Main-frame address changes since then: links, back and forward,
-    /// and a single-page app's own history. Chromium's `can_go_back` is
-    /// a cached answer that trails these; this count does not.
-    pub moves: u32,
+    /// Stable tab ID in this window. Sleep and restore discard the browser
+    /// and its history, and with them permission to close on Back.
+    pub opener_tab: Option<u64>,
+    /// Chromium's back state can lag a main-frame address change. Protect
+    /// that interval without counting redirects, replaceState, or Back as
+    /// permanent evidence of another entry.
+    pub address_changed: Option<std::time::Instant>,
     pub restore_scroll: Option<(f64,f64)>,
     pub capture_guard: bool,
     pub scroll_position: (f64,f64),
@@ -1667,7 +1670,7 @@ wrap_display_handler! {
                 tracing::info!("address {} +{}ms", u, s.created.elapsed().as_millis());
                 let u = u.to_string();
                 if s.settled && u != s.url && !u.starts_with("about:") {
-                    s.moves += 1;
+                    s.address_changed = Some(crate::clock::now());
                 }
                 if u != s.url && !s.find.query.is_empty() {
                     s.find.changed = true;
@@ -2873,6 +2876,7 @@ impl BrowserTab {
         // WebKit's page says for itself: the Chromium page under it is blank.
         let safe = if s.native.is_some() { s.native_sleep_safe } else { s.sleep_safe };
         self.browser.is_some() && safe && !s.capture_guard && !s.loading && s.permission.is_none()
+            && s.dialog.is_none() && !s.closing && !s.gone
             && !self.can_go_back() && !self.can_go_forward() && !self.has_devtools()
     }
     pub fn suspend(&mut self) {
@@ -3802,13 +3806,14 @@ impl BrowserTab {
         self.browser.as_ref().is_some_and(|b|b.can_go_back()!=0)
     }
 
-    /// There is somewhere back to go, or may be: Chromium says so, or the
-    /// page has moved since it first settled, or it is still on its way.
-    /// Only a page that is certainly on its first entry answers false.
+    /// A recent URL change may precede the browser's history update. Once
+    /// settled, trust the current position, even after navigating back to
+    /// the first entry. A forward entry alone is not back history.
     pub fn may_go_back(&self) -> bool {
         if self.can_go_back() { return true; }
         let s = self.shared.borrow();
-        s.native.is_none() && (s.moves > 0 || s.loading || !s.settled)
+        if let Some(native) = &s.native { return native.loading(); }
+        s.loading || !s.settled || s.address_changed.is_some_and(|t| crate::clock::since(t) < std::time::Duration::from_millis(250))
     }
 
     pub fn can_go_forward(&self) -> bool {

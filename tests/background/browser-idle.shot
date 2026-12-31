@@ -1,0 +1,57 @@
+# A plain page may sleep. A live draft must survive both idle deadlines.
+tab {fixture}/browser-idle.html?asleep
+wait 1600
+tab {fixture}/little-draft.html
+wait 1800
+pagepoint 60 40
+key x
+wait 350
+eval draft.value
+awaitreply x
+ageinactivetabs 1900
+assertsleep 1 true
+
+# Keep a real navigation history, and one safe page that is still awake.
+tab {fixture}/browser-idle.html?awake
+wait 1600
+tab {fixture}/browser-idle.html?history
+wait 1600
+eval history.pushState({}, '', '#next'); location.hash
+awaitreply #next
+tab {fixture}/browser-idle.html?active
+wait 1600
+assertlayout tabs=6 active=5
+ageinactivetabs 44000
+assertlayout tabs=4 active=3 left=web
+assertsleep 1 false
+assertsleep 2 false
+eval location.search
+awaitreply ?active
+activatetab 1
+wait 400
+eval draft.value
+awaitreply x
+activatetab 2
+wait 400
+eval location.hash
+awaitreply #next
+
+# Recreating a sleeping page must not lose its Back destination.
+activatetab 3
+tab {fixture}/browser-idle.html?child
+wait 1600
+activatetab 1
+ageinactivetabs 1900
+assertsleep 2 false
+assertsleep 4 true
+activatetab 4
+wait 1800
+eval location.search
+awaitreply ?child
+wheel 0.5 0.5 1000 0 start
+wait 900
+wheel 0.5 0.5 0 0 end
+wait 1600
+assertlayout tabs=4 active=3 left=web
+eval location.search
+awaitreply ?active

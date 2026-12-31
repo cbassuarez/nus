@@ -34,7 +34,27 @@ This is coordination between trusted local tools. The reason describes the propo
 python3 scripts/run-background.py --preflight tests/background/*.shot
 python3 scripts/run-background.py --build --out /tmp/nus-checks tests/background/*.shot
 python3 scripts/run-background.py --app dist/nus.app tests/background/pings.shot
+python3 scripts/run-background.py --first-run --app dist/nus.app tests/first-run/*.shot
+python3 scripts/run-background.py --first-run --app dist/nus.app --mode ink --size 420x520 tests/first-run/profile.shot
 ```
+
+Use `--first-run` for setup scripts. It leaves the disposable profile’s
+onboarding marker absent and allows normal arrival animation. Hatch
+background operation and Keep Alive stay disabled. The regular suite
+continues to start after onboarding. The profile script uses a local
+fixture for import and avoids the operating system’s file chooser. It
+exercises emoji search, cancellation, category selection, input-method
+composition and reopening a saved avatar.
+
+`look-studio.shot` checks that the tool strip works after scrolling,
+including arrow navigation, font changes, material selection and reduced
+motion. Repeat it with `--mode ink --size 420x520` for the compact layout.
+
+`settings-preview.shot` keeps a browser draft open while exercising mouse,
+keyboard and touch. Compare its `actual`, `keyboard` and `original` captures
+to check the workspace at full scale. The three `child-*.shot` cases use
+local links and simulated wheel phases. Physical trackpad behavior is a
+separate check.
 
 The build option uses the normal macOS build prerequisites and a temporary bundle. With an existing bundle the runner first verifies that the binary supports background checks. The runner signs a temporary background-only copy with document handlers removed. Each script gets a disposable profile, a separate log, and its own screenshots. The temporary profile disables Keep Alive so NUS won’t hold test shells open after the check ends. Your normal profile keeps its own settings. The app skips the normal instance handoff, tray, global shortcuts, and Dock startup. The runner requires a completion marker from NUS and writes a JSON report. Tests use synthetic input and app-rendered images. Treat scripts like local programs with access to your files.
 

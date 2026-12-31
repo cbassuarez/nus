@@ -60,11 +60,18 @@ pub enum NoteAct {
     KeepAsNote,
     Trash,
     Restore(PathBuf),
+    /// Personal notes, including closed and trashed ones.
+    History,
+    Versions(String),
+    PreviewVersion(Box<VersionChoice>, usize),
+    UseVersion(Box<VersionChoice>),
+    ForeignSource,
     /// A note changed elsewhere: keep yours (theirs kept as a checkpoint),
     /// take theirs (yours kept), or look at theirs first.
     KeepMine,
     TakeTheirs,
     ShowTheirs,
+    PreviewConflict(NoteKey, usize),
     /// Let go of unsaved changes, on purpose.
     Discard,
     Export { clean: bool },
@@ -92,6 +99,144 @@ pub enum NoteAct {
     Focus,
 }
 
+/// A preview is pinned to the hashes that were shown. A later click
+/// must not apply to a different head or acknowledge newly arrived tips.
+#[derive(Clone, PartialEq, Debug)]
+pub struct VersionChoice {
+    id: String,
+    current: String,
+    selected: String,
+    label: String,
+    boundary: bool,
+    resolve: std::sync::Arc<[String]>,
+}
+
+type HistoryRow = (&'static str, String, Option<NoteAct>);
+
+pub(crate) enum HistoryPicker {
+    Loading(std::sync::mpsc::Receiver<Result<Vec<HistoryRow>, String>>),
+    Ready(Vec<HistoryRow>),
+}
+
+impl HistoryPicker {
+    fn rows(&self, input: &str) -> Vec<PaletteRow> {
+        let placeholder = |text: &str| PaletteRow { num: "".into(), text: text.into(), action: Action::Noop };
+        let Self::Ready(entries) = self else {
+            return vec![placeholder("Opening personal note history…")];
+        };
+        let q = input.trim().to_lowercase();
+        let mut rows = Vec::new();
+        for (num, text, action) in entries {
+            // Searching a preview for words like "restore" must never
+            // promote a write to the default Enter action.
+            if !q.is_empty() && (matches!(action, Some(NoteAct::UseVersion(_))) || !text.to_lowercase().contains(&q)) {
+                continue;
+            }
+            rows.push(PaletteRow {
+                num: (*num).into(),
+                text: text.clone(),
+                action: action.clone().map(Action::Note).unwrap_or(Action::Noop),
+            });
+        }
+        if rows.is_empty() {
+            rows.push(placeholder("No matching versions · clear the search to see all"));
+        }
+        rows
+    }
+}
+
+fn version_time(secs: u64, full: bool) -> String {
+    if secs == 0 { return "Time unknown".into(); }
+    let (year, month, day, h, m) = notes::civil(secs);
+    let month = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"][month as usize - 1];
+    let now = notes::now();
+    if full {
+        format!("{month} {day}, {year} · {h:02}:{m:02}:{:02} UTC", secs % 60)
+    } else if secs / 86400 == now / 86400 {
+        format!("{h:02}:{m:02}:{:02}", secs % 60)
+    } else if year == notes::civil(now).0 {
+        format!("{month} {day} {h:02}:{m:02}")
+    } else {
+        format!("{month} {day}, {year}")
+    }
+}
+
+fn version_rows(id: String, history: crate::notes_history::History) -> Vec<HistoryRow> {
+    let mut rows: Vec<HistoryRow> = Vec::new();
+    let forks: std::sync::Arc<[String]> = history.forks.into();
+    let mut versions = history.versions;
+    versions.sort_by_key(|v| {
+        if v.hash == history.current { 0 } else if forks.contains(&v.hash) { 1 } else { 2 }
+    });
+    let mut copies = std::collections::HashMap::new();
+    for v in &versions {
+        copies.entry(v.revision).or_insert((0usize, 0usize)).1 += 1;
+    }
+    for v in versions {
+        let (icon, role, resolve) = if v.hash == history.current {
+            ("●", "Current", forks.clone())
+        } else if forks.contains(&v.hash) {
+            ("!", "Conflict", forks.clone())
+        } else {
+            ("↺", "Earlier", Default::default())
+        };
+        // Simultaneous edits may have the same title, time and revision.
+        let (index, total) = copies.get_mut(&v.revision).unwrap();
+        *index += 1;
+        let mut label = format!("v{}", v.revision);
+        if *total > 1 { label.push_str(&format!(" ({index}/{total})")); }
+        let choice = VersionChoice {
+            id: id.clone(),
+            current: history.current.clone(),
+            resolve,
+            selected: v.hash,
+            label,
+            boundary: v.boundary,
+        };
+        let state = if v.deleted { " · trashed" } else { "" };
+        let date = version_time(v.updated, false);
+        let summary = if v.summary.trim().is_empty() { &v.title } else { &v.summary };
+        let summary = crate::app::fit_cmd(summary, 72);
+        let label = format!("{role}{state} · {} · {date} · {summary}", choice.label);
+        rows.push((icon, label, Some(NoteAct::PreviewVersion(Box::new(choice), 0))));
+        if v.boundary {
+            rows.push(("", "Earlier versions from before the upgrade are unavailable".into(), None));
+        }
+    }
+    rows.push(("←", "All personal note histories".into(), Some(NoteAct::History)));
+    rows
+}
+
+fn note_history_rows(home: &Home, id: Option<String>) -> Result<Vec<HistoryRow>, String> {
+    use crate::notes_history;
+    if let Some(id) = id {
+        let history = notes_history::history(home, &id)?;
+        return Ok(version_rows(id, history));
+    }
+    let mut rows: Vec<HistoryRow> = Vec::new();
+    let mut forks: std::collections::BTreeSet<_> = notes_history::conflicts(home)?.into_iter().collect();
+    for entry in home.list().map_err(|e| e.to_string())? {
+        let Some(doc) = entry.doc.filter(|d| !d.is_legacy()) else { continue };
+        let id = entry.key.note_id;
+        let conflict = forks.remove(&id);
+        let icon = if conflict { "!" } else { "↺" };
+        let review = if conflict { "Review conflict · " } else { "" };
+        let state = if doc.deleted_at().is_some() { "Trash · " } else { "" };
+        let title = crate::app::fit_cmd(&doc.title(), 54);
+        let title = if title.is_empty() { "Untitled" } else { &title };
+        rows.push((icon, format!("{review}{state}{title} · v{} · history", doc.revision()), Some(NoteAct::Versions(id))));
+    }
+    // A missing or unreadable head must not hide its conflict.
+    for id in forks {
+        rows.push(("!", format!("Review conflict · {}", crate::app::fit_cmd(&id, 12)), Some(NoteAct::Versions(id))));
+    }
+    rows.sort_by_key(|(icon, _, _)| *icon != "!");
+    if rows.is_empty() {
+        rows.push(("", "No personal note versions yet · migrate older notes to start history".into(), None));
+    }
+    Ok(rows)
+}
+
 /// Where a capture goes.
 #[derive(Clone, PartialEq, Debug)]
 pub enum Dest {
@@ -105,6 +250,7 @@ pub enum Dest {
 pub enum RailHit {
     Open(PathBuf),
     New { profile: bool },
+    History(Option<String>),
     Ref(usize),
     Back(usize),
 }
@@ -200,9 +346,15 @@ impl App {
             NoteAct::KeepAsNote => self.with_note(|key| session::set_filed(key, true).map(|_| "Kept As Note")),
             NoteAct::Trash => self.trash_note(),
             NoteAct::Restore(p) => self.restore_note(&p),
+            NoteAct::History => self.show_note_history(None),
+            NoteAct::Versions(id) => self.show_note_history(Some(id)),
+            NoteAct::PreviewVersion(choice, offset) => self.preview_note_version(*choice, offset),
+            NoteAct::UseVersion(choice) => self.use_note_version(*choice),
+            NoteAct::ForeignSource => self.notice(icons::PENCIL, "File On Another Device", "The note keeps the excerpt. Open the original on the device that captured it."),
             NoteAct::KeepMine => self.with_note(|key| session::keep_mine(key).map(|_| "Kept Your Version")),
             NoteAct::TakeTheirs => self.with_note(|key| session::take_theirs(key).map(|_| "Took Their Version")),
             NoteAct::ShowTheirs => self.show_theirs(),
+            NoteAct::PreviewConflict(key, offset) => self.preview_note_conflict(key, offset),
             NoteAct::Discard => self.with_note(|key| session::discard(key).map(|_| "Changes Let Go")),
             NoteAct::Export { clean } => self.export_note(clean),
             NoteAct::Migrate => self.migrate_note(),
@@ -241,6 +393,162 @@ impl App {
     }
 
     /// The focused (else this tab's) note: its view.
+    /// Update the badge on entry and after a transfer or resolution.
+    /// Enumerating sealed history from a paint callback would block input.
+    pub(crate) fn refresh_note_conflicts(&mut self) {
+        let count = if crate::private::enabled() || !session::personal_root().is_dir() {
+            0
+        } else {
+            session::personal_home(None).ok()
+                .and_then(|home| crate::notes_history::conflicts(&home).ok())
+                .map_or(0, |ids| ids.len())
+        };
+        if self.notes_side.conflicts != count {
+            self.notes_side.conflicts = count;
+            self.dirty = true;
+        }
+    }
+
+    fn show_note_history(&mut self, id: Option<String>) {
+        if !session::personal_root().is_dir() {
+            return self.notice(icons::PENCIL, "No Personal Notes Yet", "Your saved versions will appear here.");
+        }
+        let home = match session::personal_home(None) {
+            Ok(home) => home,
+            Err(e) => return self.notice_problem("Personal Notes Unavailable", e.to_string()),
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        if let Err(e) = std::thread::Builder::new().name("nus-note-history".into()).spawn(move || {
+            let _ = tx.send(note_history_rows(&home, id));
+        }) {
+            return self.notice_problem("Could Not Open History", e.to_string());
+        }
+        self.notes_side.history = Some(HistoryPicker::Loading(rx));
+        self.open_palette(PaletteMode::NoteOpen);
+    }
+
+    /// Read exactly the selected version, in memory only. Keep each page
+    /// bounded even for an imported note with an extremely long line.
+    fn preview_note_version(&mut self, choice: VersionChoice, offset: usize) {
+        let home = match session::personal_home(None) {
+            Ok(home) => home,
+            Err(e) => return self.notice_problem("Personal Notes Unavailable", e.to_string()),
+        };
+        let doc = match crate::notes_history::read(&home, &choice.id, &choice.selected) {
+            Ok(d) => d,
+            Err(e) => return self.notice_problem("Could Not Preview Version", e),
+        };
+        let key = NoteKey { home_id: home.id.clone(), note_id: choice.id.clone() };
+        let deleted = doc.deleted_at().is_some();
+        let current = choice.selected == choice.current;
+        let resolving = !choice.resolve.is_empty();
+        let role = if current { "Current" } else if resolving { "Conflicting" } else { "Earlier" };
+        let state = if deleted { " · in trash" } else { "" };
+        let title = crate::app::fit_cmd(&doc.title(), 44);
+        let mut rows: Vec<HistoryRow> = vec![("←", format!("All versions · {role} {}{state} · {title}", choice.label), Some(NoteAct::Versions(choice.id.clone())))];
+        if !session::history_ready(&key) || home.pending_recovery(&choice.id).unwrap_or(true) {
+            rows.push(("!", "Open this note to finish saving changes first".into(), Some(NoteAct::Open(home.head_path(&choice.id, "")))));
+        } else if resolving || deleted || !current {
+            let label = if resolving {
+                let action = match (deleted, current) {
+                    (true, true) => "keep note in trash",
+                    (true, false) => "move note to trash",
+                    (false, true) => "keep current version",
+                    (false, false) => "use this version",
+                };
+                let n = choice.resolve.len();
+                format!("Resolve {n} conflict{} · {action} · history kept", if n == 1 { "" } else { "s" })
+            } else {
+                "Restore as a new version · keep all history".into()
+            };
+            rows.push(("↺", label, Some(NoteAct::UseVersion(Box::new(choice.clone())))));
+        } else {
+            rows.push(("↗", "Open this note".into(), Some(NoteAct::Open(home.head_path(&choice.id, "")))));
+        }
+        if choice.boundary {
+            rows.push(("", "Earlier versions from before the upgrade are unavailable".into(), None));
+        }
+        self.note_preview_page(rows, &doc, offset, Some(&choice.selected), |at| NoteAct::PreviewVersion(Box::new(choice.clone()), at));
+    }
+
+    /// A concurrent edit may still be a draft in the editor. Keep the
+    /// other personal version out of the system temporary directory.
+    fn preview_note_conflict(&mut self, key: NoteKey, offset: usize) {
+        let Some(text) = session::theirs(&key) else {
+            return self.notice(icons::PENCIL, "No Conflict", "The other version is no longer pending.");
+        };
+        let doc = match crate::notes_model::Document::parse(text.as_bytes()) {
+            Ok(doc) => doc,
+            Err(e) => return self.notice_problem("Could Not Preview Version", e.to_string()),
+        };
+        let title = crate::app::fit_cmd(&doc.title(), 48);
+        let rows = vec![
+            ("←", format!("Other version · v{} · {title}", doc.revision()), None),
+            ("", "Return to the editor and type “note conflict” to choose a version.".into(), None),
+        ];
+        self.note_preview_page(rows, &doc, offset, None, |at| NoteAct::PreviewConflict(key.clone(), at));
+    }
+
+    fn note_preview_page(&mut self, mut rows: Vec<HistoryRow>, doc: &crate::notes_model::Document, offset: usize, hash: Option<&str>, turn: impl Fn(usize) -> NoteAct) {
+        let date = version_time(doc.updated().unwrap_or_default(), true);
+        let tags = doc.tags().into_iter().map(|t| format!("#{t}")).collect::<Vec<_>>().join(" ");
+        let tags = if tags.is_empty() { String::new() } else { format!(" · {tags}") };
+        let sources = match doc.sources().len() {
+            0 => String::new(),
+            1 => " · 1 source".to_string(),
+            n => format!(" · {n} sources"),
+        };
+        rows.push(("", format!("{date}{sources}{tags}"), None));
+        const PAGE: usize = 1000;
+        let mut body = doc.body.chars().skip(offset);
+        let chunk: String = body.by_ref().take(PAGE).collect();
+        let page = offset / PAGE + 1;
+        if offset > 0 {
+            rows.push(("↑", format!("Previous page · {}", page - 1), Some(turn(offset.saturating_sub(PAGE)))));
+        }
+        let width = self.px(m::PALETTE).min(self.target.size.0 as f32 - self.px(32.0)) - self.px(72.0);
+        if chunk.is_empty() {
+            rows.push(("", "Empty note".into(), None));
+        } else {
+            for line in crate::assistants::review_lines(&self.fonts, self.ui(), &chunk, width) {
+                rows.push(("", line, None));
+            }
+        }
+        if body.next().is_some() {
+            rows.push(("↓", format!("Next page · {}", page + 1), Some(turn(offset + PAGE))));
+        }
+        if let Some(hash) = hash {
+            for line in crate::assistants::review_lines(&self.fonts, self.ui(), hash, width) {
+                rows.push(("", line, None));
+            }
+        }
+        self.notes_side.history = Some(HistoryPicker::Ready(rows));
+        self.open_palette(PaletteMode::NoteOpen);
+    }
+
+    fn use_note_version(&mut self, choice: VersionChoice) {
+        let home = match session::personal_home(None) {
+            Ok(home) => home,
+            Err(e) => return self.notice_problem("Personal Notes Unavailable", e.to_string()),
+        };
+        let applied = crate::notes_history::choose(&home, &choice.id, &choice.current, &choice.selected, &choice.resolve);
+        // An error can follow a successful head write, or reflect a
+        // concurrent save. Always read back before reporting the result.
+        self.refresh_note_conflicts();
+        let refreshed = session::refresh_synced(vec![home.head_path(&choice.id, "")]);
+        if let Err(mut e) = applied {
+            if let Err(why) = refreshed {
+                e.push_str(&format!(" Could not refresh the editor · {why}"));
+            }
+            return self.notice_problem("Check Note History", e);
+        }
+        if let Err(e) = refreshed {
+            return self.notice_problem("Version Saved · Could Not Refresh", e.to_string());
+        }
+        let title = if choice.resolve.is_empty() { "Version Restored" } else { "Conflict Resolved" };
+        self.notice(icons::PENCIL, title, "Earlier versions are still available in Note history.");
+    }
+
     fn note_view(&self) -> Option<session::View> {
         let tab = self.tabs.get(self.active)?;
         let panes = [(tab.focus_right, if tab.focus_right { tab.right.as_ref() } else { Some(&tab.left) }), (!tab.focus_right, if tab.focus_right { Some(&tab.left) } else { tab.right.as_ref() })];
@@ -289,6 +597,8 @@ impl App {
         let profile = self.project_here().is_none();
         if crate::private::enabled() { self.note_act(NoteAct::New { profile }); return; }
         index::ensure_started();
+        self.notes_side.history = None;
+        self.refresh_note_conflicts();
         self.open_palette(PaletteMode::NoteOpen);
     }
 
@@ -320,6 +630,9 @@ impl App {
     /// The note picker's rows (the header's note button).
     pub(crate) fn note_open_rows(&self, input: &str) -> Vec<crate::app::PaletteRow> {
         use crate::app::PaletteRow;
+        if let Some(history) = &self.notes_side.history {
+            return history.rows(input);
+        }
         let row = |num: &str, text: String, action: Action| PaletteRow { num: num.into(), text, action };
         let q = input.trim();
         let mut rows = Vec::new();
@@ -342,6 +655,13 @@ impl App {
                 rows.push(row("+", format!("new note in {name} · local Markdown, out of git"), Action::Note(NoteAct::New { profile: false })));
             }
             rows.push(row("+", "new personal note · sealed on this device".into(), Action::Note(NoteAct::New { profile: true })));
+            let n = self.notes_side.conflicts;
+            let label = if n == 0 {
+                "Personal note history · review versions and trash".into()
+            } else {
+                format!("Personal note history · review {n} conflict{}", if n == 1 { "" } else { "s" })
+            };
+            rows.push(row(if n == 0 { "↺" } else { "!" }, label, Action::Note(NoteAct::History)));
             // Open in another tab or window: a second view here, the same note.
             for (_, path, title, home, views) in session::open() {
                 if here.contains(&path) || listed.contains(&path) {
@@ -723,7 +1043,7 @@ impl App {
         if session::others(v) {
             return true;
         }
-        if !session::dirty(&v.key) && session::status(&v.key).is_none_or(|s| s == Status::Saved) {
+        if !session::dirty(&v.key) && session::status(&v.key).is_none_or(|s| s.can_close()) {
             return true;
         }
         match session::flush(&v.key) {
@@ -752,7 +1072,7 @@ impl App {
         }
         let mut held: Vec<usize> = Vec::new();
         for (key, (count, title, tabs)) in here {
-            if session::views(&key) > count || session::status(&key).is_none_or(|s| s == Status::Saved) {
+            if session::views(&key) > count || session::status(&key).is_none_or(|s| s.can_close()) {
                 continue;
             }
             match session::flush(&key) {
@@ -803,6 +1123,9 @@ impl App {
 
     fn show_theirs(&mut self) {
         let Some(v) = self.note_view() else { return };
+        if v.scope == Scope::Personal {
+            return self.preview_note_conflict(v.key, 0);
+        }
         let Some(text) = session::theirs(&v.key) else {
             self.notice(icons::PENCIL, "No Conflict", v.title);
             return;
@@ -812,10 +1135,6 @@ impl App {
         let dir = std::env::temp_dir().join("nus-note-conflicts");
         let _ = std::fs::create_dir_all(&dir);
         let path = dir.join(format!("{}-theirs.md", &v.key.note_id[..8]));
-        if v.scope == Scope::Personal {
-            self.notice_problem("Not Shown As A File", "a personal note's other version stays sealed · keep mine, or take theirs");
-            return;
-        }
         match std::fs::write(&path, text) {
             Ok(()) => self.open_file(&path, true),
             Err(e) => self.notice_problem("Could Not Show", e.to_string()),
@@ -845,7 +1164,13 @@ impl App {
                         }
                     }
                 }
-                index::refresh(vec![session::Committed { home, path: path.clone() }]);
+                if home.scope == Scope::Personal {
+                    if let Err(e) = session::refresh_synced(vec![path]) {
+                        return self.notice_problem("Trashed · Could Not Refresh", e.to_string());
+                    }
+                } else {
+                    index::refresh(vec![session::Committed { home, path }]);
+                }
                 self.toast(icons::PENCIL, "Moved To Trash", v.title, None);
             }
             Err(e) => self.notice_problem("Not Trashed", e.to_string()),
@@ -856,12 +1181,21 @@ impl App {
         let cap = match crate::notes_store::WriteCap::grant() { Ok(c) => c, Err(_) => return };
         let result = session::home_of(path, &cap).and_then(|home| {
             let snap = home.open(path)?;
+            if home.scope == Scope::Personal && (!session::history_ready(&snap.key) || home.pending_recovery(&snap.key.note_id)?) {
+                return Err(crate::notes_store::NoteError::Busy);
+            }
             home.restore(&cap, path, &snap.base)?;
             Ok(home)
         });
         match result {
             Ok(home) => {
-                index::refresh(vec![session::Committed { home, path: path.to_path_buf() }]);
+                if home.scope == Scope::Personal {
+                    if let Err(e) = session::refresh_synced(vec![path.to_path_buf()]) {
+                        return self.notice_problem("Restored · Could Not Refresh", e.to_string());
+                    }
+                } else {
+                    index::refresh(vec![session::Committed { home, path: path.to_path_buf() }]);
+                }
                 self.open_note(path, false);
             }
             Err(e) => self.notice_problem("Not Restored", e.to_string()),
@@ -938,7 +1272,7 @@ impl App {
     }
 
     /// The quiet facts about a note: when, which revision, where, and how
-    /// much history its home keeps.
+    /// much space its home's short-term checkpoints use.
     fn note_details(&self, v: &session::View) -> Option<String> {
         let d = session::document(&v.key)?;
         let (path, home_name, scope) = session::where_is(&v.key)?;
@@ -958,14 +1292,15 @@ impl App {
         });
         if let Some(home) = crate::notes_store::WriteCap::grant().ok().and_then(|c| session::home_of(&path, &c).ok()) {
             let mb = home.history_bytes() as f64 / (1024.0 * 1024.0);
-            parts.push(format!("history {mb:.1} of {} MB", crate::notes_store::HISTORY_BUDGET / (1024 * 1024)));
+            parts.push(format!("checkpoints {mb:.1} of {} MB", crate::notes_store::HISTORY_BUDGET / (1024 * 1024)));
         }
         Some(parts.join(" · "))
     }
 
     fn migrate_all(&mut self, project: Option<PathBuf>) {
+        let Ok(cap) = crate::notes_store::WriteCap::grant() else { return };
         let home = match &project {
-            Some(p) => Home::folder(p),
+            Some(p) => session::project_home(p, &cap).ok(),
             None => session::personal_home(None).ok(),
         };
         let Some(home) = home else { return };
@@ -974,8 +1309,7 @@ impl App {
             Err(e) => return self.notice_problem("Not Migrated", e.to_string()),
         };
         let legacy: Vec<PathBuf> = list.into_iter().filter(|e| e.legacy && e.error.is_none()).map(|e| e.path).collect();
-        let open: Vec<PathBuf> = self.tabs.iter().flat_map(|t| std::iter::once(&t.left).chain(t.right.as_ref())).filter_map(|p| match p { Pane::Editor(e) => Some(e), _ => None })
-            .flat_map(|e| e.buffers.iter().filter(|b| b.note.is_some()).filter_map(|b| b.path.clone())).collect();
+        let open = session::held_paths();
         let (mut done, mut skipped, mut failed) = (0, 0, 0);
         for p in &legacy {
             // A note open with unsaved text is left for its own migrate.
@@ -983,7 +1317,7 @@ impl App {
                 skipped += 1;
                 continue;
             }
-            match crate::notes_import::migrate(p) {
+            match crate::notes_import::migrate_in(&home, &cap, p) {
                 Ok(_) => done += 1,
                 Err(e) => {
                     tracing::warn!("notes: {} not migrated: {e}", p.display());
@@ -1065,6 +1399,22 @@ impl App {
     /// Once a loop: the export dialog's answer, and the index kept up.
     pub(crate) fn tend_notes(&mut self) {
         index::ensure_started();
+        if !matches!(&self.palette, Some((PaletteMode::NoteOpen, _))) {
+            // Drop decrypted previews on dismissal, including Escape.
+            self.notes_side.history = None;
+        } else if let Some(HistoryPicker::Loading(rx)) = &self.notes_side.history {
+            use std::sync::mpsc::TryRecvError;
+            let ready = match rx.try_recv() {
+                Ok(Ok(rows)) => Some(rows),
+                Ok(Err(e)) => Some(vec![("!", format!("Could not open history · {e}"), None)]),
+                Err(TryRecvError::Disconnected) => Some(vec![("!", "Could not open history · try again".into(), None)]),
+                Err(TryRecvError::Empty) => None,
+            };
+            if let Some(rows) = ready {
+                self.notes_side.history = Some(HistoryPicker::Ready(rows));
+                self.dirty = true;
+            }
+        }
         if let Some((bytes, mut pick)) = self.note_export.take() {
             match pick.poll() {
                 None => self.note_export = Some((bytes, pick)),
@@ -1114,12 +1464,29 @@ impl App {
         index::ensure_started();
         let project = self.project_here();
         let view = self.note_view();
+        let active = view.as_ref().filter(|v| v.scope == Scope::Personal && !v.legacy);
+        let conflict = view.as_ref().is_some_and(|v| session::status(&v.key) == Some(Status::Conflict));
+        if matches!(q, "note conflicts" | "notes conflicts" | "notes conflict") || (q == "note conflict" && !conflict) {
+            return vec![("!", format!("{q} · review conflicting versions first"), Note(NoteAct::History))];
+        }
+        if matches!(q, "note history" | "notes history") {
+            if let Some(v) = active.filter(|_| q == "note history") {
+                rows.push(("↺", format!("note history · {}", v.title), Note(NoteAct::Versions(v.key.note_id.clone()))));
+            }
+            let prefix = if rows.is_empty() { q } else { "notes history" };
+            rows.push(("↺", format!("{prefix} · all personal notes, including trash"), Note(NoteAct::History)));
+            return rows;
+        }
         if let Some(p) = &project {
             let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             rows.push(("✎", format!("new note in {name} · local Markdown, out of git"), Note(NoteAct::New { profile: false })));
         }
         rows.push(("✎", "new personal note · sealed on this device".into(), Note(NoteAct::New { profile: true })));
         rows.push(("✎", "notes · the whole tab, with the index".into(), Note(NoteAct::Tab)));
+        if let Some(v) = active {
+            rows.push(("↺", format!("note history · {}", v.title), Note(NoteAct::Versions(v.key.note_id.clone()))));
+        }
+        rows.push(("↺", "notes history · personal notes, conflicts and trash".into(), Note(NoteAct::History)));
         rows.push(("✎", "notes in the hatch · over everything".into(), Note(NoteAct::Hatch)));
         rows.push(("✎", "add this block to a note… · clip".into(), Note(NoteAct::CaptureBlock(None))));
         rows.push(("✎", "add the page to a note…".into(), Note(NoteAct::CapturePage)));
@@ -1152,14 +1519,18 @@ impl App {
             rows.push(("✎", "export this note · clean Markdown, sources as captions".into(), Note(NoteAct::Export { clean: true })));
             if v.legacy {
                 rows.push(("✎", "migrate this note · an id and sources; the original is kept".into(), Note(NoteAct::Migrate)));
+            } else if doc.as_ref().is_some_and(|d| d.deleted_at().is_some()) {
+                if let Some((path, _, _)) = session::where_is(&v.key) {
+                    rows.push(("↺", "restore this note from the trash".into(), Note(NoteAct::Restore(path))));
+                }
             } else {
                 rows.push(("✎", "move this note to the trash · kept, restorable".into(), Note(NoteAct::Trash)));
             }
             match session::status(&v.key) {
                 Some(Status::Conflict) => {
+                    rows.push(("!", "note conflict · preview their version".into(), Note(NoteAct::ShowTheirs)));
                     rows.push(("!", "note conflict · keep mine (theirs kept as history)".into(), Note(NoteAct::KeepMine)));
                     rows.push(("!", "note conflict · take theirs (mine kept as history)".into(), Note(NoteAct::TakeTheirs)));
-                    rows.push(("!", "note conflict · show theirs beside".into(), Note(NoteAct::ShowTheirs)));
                     rows.push(("!", "note · let go of my unsaved changes".into(), Note(NoteAct::Discard)));
                 }
                 Some(Status::Failed(_)) => rows.push(("!", "note · let go of my unsaved changes".into(), Note(NoteAct::Discard))),
@@ -1168,7 +1539,7 @@ impl App {
             // Its sources: back to each, the way each can be reached.
             if let Some(d) = doc {
                 let base = session::where_is(&v.key).and_then(|(p, _, _)| notes::folder_of(&p));
-                for row in source_rows(&d, base.as_deref()) {
+                for row in source_rows(&d, base.as_deref(), v.scope) {
                     rows.push(row);
                 }
             }
@@ -1212,6 +1583,9 @@ impl App {
         if rest == "trash" {
             for h in index::trashed(12) {
                 rows.push(("↺", format!("restore · {} · {} · trashed {}", h.title, h.home_name, notes::when(h.modified, notes::now())), Note(NoteAct::Restore(h.path))));
+                if h.scope == Scope::Personal {
+                    rows.push(("↺", format!("history · {} · in trash", h.title), Note(NoteAct::Versions(h.key.note_id))));
+                }
             }
             return rows;
         }
@@ -1326,6 +1700,8 @@ impl App {
             return r;
         }
         self.tend_rails(e);
+        let personal = e.buf().and_then(|b| b.note.as_ref())
+            .filter(|v| v.scope == Scope::Personal && !v.legacy).map(|v| v.key.note_id.clone());
         let Some(rails) = e.notes.as_mut() else { return r };
         rails.hits.clear();
         let t = self.theme.clone();
@@ -1351,6 +1727,25 @@ impl App {
         scene.rect(ix, paper);
         scene.vline(ix.right() - structure, r.y, r.h, structure, ink);
         fonts.draw(scene, word, ix.x + pad, r.y + px(46.0), "notes");
+        let mut edge = ix.right() - pad;
+        if let Some(id) = personal {
+            let width = fonts.measure(strong, "History") + px(19.0);
+            let cell = Rect::new(edge - width - px(7.0), r.y + px(19.0), width + px(14.0), px(32.0));
+            if cell.contains(mx, my) { scene.rect(cell, crate::surface::mix(paper, ink, 0.07)); }
+            fonts.draw_icon(scene, icons::RELOAD, px(12.0), edge - width, r.y + px(29.0), ink);
+            fonts.draw(scene, strong, edge - width + px(19.0), r.y + px(39.0), "History");
+            rails.hits.push((cell, RailHit::History(Some(id))));
+            edge = cell.x - px(6.0);
+        }
+        let conflicts = self.notes_side.conflicts;
+        if conflicts > 0 {
+            let label = if conflicts > 99 { "! 99+".into() } else { format!("! {conflicts}") };
+            let w = fonts.measure(strong, &label) + px(12.0);
+            let cell = Rect::new(edge - w, r.y + px(19.0), w, px(32.0));
+            if cell.contains(mx, my) { scene.rect(cell, crate::surface::mix(paper, signal, 0.15)); }
+            fonts.draw(scene, Style { color: signal, ..strong }, cell.x + px(6.0), r.y + px(39.0), &label);
+            rails.hits.push((cell, RailHit::History(None)));
+        }
         scene.hline(ix.x, r.y + px(62.0), ix.w - structure, structure, ink);
         let foot = Rect::new(ix.x, r.bottom() - px(m::FOOT_H), ix.w - structure, px(m::FOOT_H));
         let mut y = r.y + px(62.0) + px(8.0);
@@ -1525,6 +1920,8 @@ impl App {
         match (hit, target) {
             (RailHit::Open(p), _) => open_here(self, &p, None),
             (RailHit::New { profile }, _) => self.new_note_in_place(profile, right),
+            (RailHit::History(Some(id)), _) => self.note_act(NoteAct::Versions(id)),
+            (RailHit::History(None), _) => self.note_act(NoteAct::History),
             (_, Some(Err(h))) => open_here(self, &h.path, Some(h.line)),
             (_, Some(Ok(r))) => self.open_ref(r, note, right),
             _ => {}
@@ -1559,6 +1956,17 @@ impl App {
         match r {
             Ref::Page { url, .. } => self.open_url(&url, false),
             Ref::File { path, at, .. } => {
+                // The caption beneath a capture is also a clickable file
+                // reference. Apply the same device check as the source menu.
+                let tab = &self.tabs[self.active];
+                let pane = if right { tab.right.as_ref() } else { Some(&tab.left) };
+                if let Some(Pane::Editor(e)) = pane {
+                    if let Some(v) = e.buf().and_then(|b| b.note.as_ref()) {
+                        if foreign_file_ref(v, &path) {
+                            return self.note_act(NoteAct::ForeignSource);
+                        }
+                    }
+                }
                 let base = note.as_deref().and_then(notes::folder_of).or_else(|| self.notes_folder()).unwrap_or_default();
                 let p = Path::new(path.trim_start_matches("./"));
                 let full = if p.is_absolute() { p.to_path_buf() } else { base.join(p) };
@@ -1581,7 +1989,8 @@ impl App {
                 // A link to a note: open it beside, found by its identity
                 // (a renamed file or title still resolves).
                 let home_of_note = note.as_deref().and_then(|p| crate::notes_store::WriteCap::grant().ok().and_then(|c| session::home_of(p, &c).ok()));
-                let target_home = home_id.or_else(|| home_of_note.map(|h| h.id)).unwrap_or_default();
+                let target_home = home_id.as_deref().map(crate::notes_history::map_home)
+                    .or_else(|| home_of_note.map(|h| h.id)).unwrap_or_default();
                 let key = NoteKey { home_id: target_home, note_id };
                 // The index first; its own home's files when the index has
                 // not caught up.
@@ -1659,7 +2068,18 @@ fn recall_count(path: &Path) -> usize {
 /// lines (or where they moved to, or each place when they are in several,
 /// or nothing when they are gone), a page's original, a saved article's
 /// pinned copy, a command to insert.
-fn source_rows(d: &crate::notes_model::Document, project: Option<&Path>) -> Vec<(&'static str, String, Action)> {
+fn foreign_file_ref(v: &session::View, path: &str) -> bool {
+    if v.scope != Scope::Personal { return false; }
+    let Some(doc) = session::document(&v.key) else { return false };
+    doc.sources().iter().any(|s| {
+        s.kind() == crate::notes_model::Kind::File
+            && (s.get("device_path_hint") == Some(path) || s.get("relative_path") == Some(path)
+                || s.label().rsplit_once(':').is_some_and(|(name, _)| name == path))
+            && session::personal_home(None).map_or(true, |home| crate::notes_history::foreign_source(&home, s.id()))
+    })
+}
+
+fn source_rows(d: &crate::notes_model::Document, project: Option<&Path>, scope: Scope) -> Vec<(&'static str, String, Action)> {
     use crate::notes_anchor::{locate, Anchor};
     use crate::notes_model::Kind;
     let mut rows = Vec::new();
@@ -1668,6 +2088,10 @@ fn source_rows(d: &crate::notes_model::Document, project: Option<&Path>) -> Vec<
         let label = crate::app::fit_cmd(s.label(), 48);
         match s.kind() {
             Kind::File => {
+                if scope == Scope::Personal && session::personal_home(None).map_or(true, |home| crate::notes_history::foreign_source(&home, s.id())) {
+                    rows.push(("·", format!("source on another device · {label} · excerpt saved here"), note(NoteAct::ForeignSource)));
+                    continue;
+                }
                 let path = s.get("relative_path").and_then(|r| project.map(|p| p.join(r))).filter(|p| p.is_file())
                     .or_else(|| s.get("device_path_hint").map(PathBuf::from).filter(|p| p.is_file()));
                 let Some(path) = path else {
@@ -2310,7 +2734,8 @@ impl App {
                 em::file(path, *lines, base.as_deref(), since)
             }
             em::Target::Note { id, home } => {
-                let home_id = home.clone().or_else(|| b.note.as_ref().map(|v| v.key.home_id.clone())).unwrap_or_default();
+                let home_id = home.as_deref().map(crate::notes_history::map_home)
+                    .or_else(|| b.note.as_ref().map(|v| v.key.home_id.clone())).unwrap_or_default();
                 let key = NoteKey { home_id, note_id: id.clone() };
                 let live = session::document(&key).map(|d| (d.title().to_string(), d.body.clone()));
                 match live.or_else(|| index::body_of(&key)) {
@@ -2827,6 +3252,68 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn history_pins_each_reviewed_tip_and_restores_earlier_versions_without_resolving() {
+        use crate::notes_history::{History, Version};
+        let version = |name: &str| Version {
+            hash: name.into(), revision: 5, title: "Shared".into(), summary: "From the observatory".into(), updated: 42,
+            deleted: name == "peer", boundary: name == "older",
+        };
+        let history = History {
+            current: "local".into(),
+            forks: vec!["peer".into(), "other".into()],
+            versions: ["older", "peer", "local", "other"].map(version).to_vec(),
+        };
+        let rows = version_rows("note".into(), history);
+        assert!(rows[0].1.contains("Current · v5 (1/4) · Jan 1, 1970 · From the observatory"));
+        assert!(rows[1].1.contains("Conflict · trashed · v5 (2/4)"));
+        let choices: Vec<_> = rows.iter().filter_map(|(_, _, action)| match action {
+            Some(NoteAct::PreviewVersion(choice, 0)) => Some(choice.as_ref()),
+            _ => None,
+        }).collect();
+        assert_eq!(choices.iter().map(|c| c.selected.as_str()).collect::<Vec<_>>(), ["local", "peer", "other", "older"]);
+        for c in &choices[..3] {
+            assert_eq!(c.current, "local");
+            assert_eq!(c.resolve.as_ref(), &["peer", "other"]);
+        }
+        assert!(choices[3].resolve.is_empty());
+        assert!(choices[3].boundary);
+        assert!(rows.iter().any(|(_, text, _)| text.contains("before the upgrade")));
+        let filtered = HistoryPicker::Ready(rows).rows("Trashed");
+        assert_eq!(filtered.len(), 1);
+        assert!(matches!(&filtered[0].action, Action::Note(NoteAct::PreviewVersion(c, 0)) if c.selected == "peer"));
+    }
+
+    #[test]
+    fn searching_a_preview_keeps_the_text_and_never_submits_a_restore() {
+        let choice = VersionChoice {
+            id: "n".into(), current: "new".into(), selected: "old".into(), label: "v2".into(),
+            boundary: false, resolve: Default::default(),
+        };
+        let mut rows = vec![("↺", "Restore this version".into(), Some(NoteAct::UseVersion(Box::new(choice))))];
+        rows.extend((0..64).map(|i| ("", format!("Restore line {i}"), None)));
+        let filtered = HistoryPicker::Ready(rows).rows("restore");
+        assert_eq!(filtered.len(), 64);
+        assert!(filtered.iter().all(|r| r.action == Action::Noop));
+        assert_eq!(filtered.last().unwrap().text, "Restore line 63");
+    }
+
+    #[test]
+    fn closed_trashed_notes_still_offer_their_saved_history() {
+        let _fixture = session::tests::fixture();
+        let cap = crate::notes_store::WriteCap::test();
+        let home = session::personal_home(Some(&cap)).unwrap();
+        let path = session::create(&home, "Field journal", true).unwrap();
+        let snap = home.open(&path).unwrap();
+        home.trash(&cap, &path, &snap.base).unwrap();
+        let list = note_history_rows(&home, None).unwrap();
+        assert!(list[0].1.contains("Trash · Field journal"));
+        assert_eq!(list[0].2, Some(NoteAct::Versions(snap.key.note_id.clone())));
+        let versions = note_history_rows(&home, Some(snap.key.note_id)).unwrap();
+        assert!(versions[0].1.contains("Current · trashed"));
+        assert!(versions[1].1.contains("Earlier"));
+    }
 
     #[test]
     fn a_repository_is_its_own_project_even_under_a_folder_with_notes() {

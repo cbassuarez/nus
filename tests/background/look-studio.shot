@@ -1,0 +1,74 @@
+looktab 0
+wait 350
+shot overview
+settingsbounds
+settingseek Preset(1)
+settinghover Preset(1)
+wait 240
+shot hover
+key pagedown
+wait 350
+settingsbounds
+shot scrolled
+studiokeys
+wait 250
+assertchoice LookTab(0)
+settingclick LookTab(2)
+wait 350
+assertchoice LookTab(2)
+settingclick TokSel(Signal)
+wait 320
+settingsbounds
+shot color-studio
+settingclick LookTab(3)
+wait 380
+assertchoice LookTab(3)
+settingsbounds
+shot fonts-overview
+settingseek Workspace(Pairing(3))
+settingclick Workspace(Pairing(3))
+wait 350
+assertchoice UiFont(Areal)
+assertchoice TermFont(Victor)
+assertchoice Workspace(EditorFont(Victor))
+assertchoice UiWeight(Regular)
+settingseek UiWeight(Bold)
+settingclick UiWeight(Bold)
+wait 280
+assertchoice UiWeight(Bold)
+settingsbounds
+shot font-weight
+settingclick LookTab(4)
+wait 280
+assertchoice LookTab(4)
+settingsbounds
+shot cursor
+settingclick LookTab(6)
+wait 300
+assertchoice LookTab(6)
+settingsbounds
+shot motion
+sliderdrag 0.7
+wait 360
+settingclick Reduce(Some(true))
+wait 300
+shot reduced
+settingclick LookTab(1)
+wait 300
+assertchoice LookTab(1)
+settingsbounds
+shot frame
+settingclick Material(Enamel)
+wait 250
+assertchoice Material(Enamel)
+settingsbounds
+shot enamel
+settingclick LookTab(5)
+wait 280
+assertchoice LookTab(5)
+settingsbounds
+shot icons
+settingclick LookTab(0)
+wait 280
+assertchoice LookTab(0)
+assertlookcatalog

@@ -109,6 +109,13 @@ jobs:
           MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
           MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
         run: bash scripts/sign-mac-release.sh --check-identity
+      - name: Verify personal Notes history, recovery and rotation
+        run: cargo test --locked --release --manifest-path scripts/notes-sync-check/Cargo.toml --lib -- --test-threads=1
+      - name: Recover Notes with Windows Credential Manager
+        if: runner.os == 'Windows'
+        env:
+          NUS_NOTES_KEYCHAIN_GATE: temporary
+        run: bash scripts/notes-sync-check/check-windows.sh --release
       - name: Fetch pinned CEF
         run: bash scripts/fetch-cef.sh
       - name: Test and build native application
@@ -320,14 +327,24 @@ jobs:
           Set-Content "$localProfile\onboarded" 'skip'
           Set-Content "$localProfile\settings.json" '{"behavior":{"splash":"None","then":"Prompt","update_checks":false,"hatch_background":false,"hatch_status":false}}'
           $shot = Join-Path $env:RUNNER_TEMP 'installed.shot'
-          Set-Content $shot "wait 1600`nhome`nwait 300`nshot installed"
           function Test-LocalProfile($phase) {
+            # Only the first launch creates a note. Later processes must
+            # decrypt and preview its history using the retained OS vault.
+            $steps = @('wait 1600', 'home', 'wait 300', 'shot installed')
+            if ($phase -eq 'first') { $steps += Get-Content tests/background/notes-reopen.shot }
+            $steps += Get-Content tests/installed/notes-history.shot
+            Set-Content $shot $steps -Encoding utf8NoBOM
             $env:NUS_SHOT = $shot
             $env:NUS_SHOT_OUT = Join-Path $env:RUNNER_TEMP "installed-$phase-screens"
             Remove-Item Env:NUS_SHOT_DIR -ErrorAction SilentlyContinue
             try {
+              $proof = Join-Path $env:NUS_SHOT_OUT 'notes-preview.png'
+              if (Test-Path $proof) { throw 'Expected a fresh Notes history check' }
               $native = Start-Process "$app\nus.exe" -Wait -PassThru -RedirectStandardError "installed-$phase.log"
               if ($native.ExitCode -ne 0) { Get-Content "installed-$phase.log"; throw 'Installed native app failed' }
+              if (Select-String -Path "installed-$phase.log" -Pattern 'shot: unknown step|panicked' -Quiet) { Get-Content "installed-$phase.log"; throw 'Installed app reported a failed step' }
+              if (!(Test-Path $proof) -or (Get-Item $proof).Length -eq 0) { Get-Content "installed-$phase.log"; throw 'Notes history check incomplete' }
+              Write-Host "PASS installed Notes search, current revision and earlier preview ($phase)"
             } finally { Remove-Item Env:NUS_SHOT,Env:NUS_SHOT_OUT -ErrorAction SilentlyContinue }
             if ((Get-Content "$localProfile\local-here.txt") -ne 'same local profile') { throw 'Native launch changed the local profile' }
           }

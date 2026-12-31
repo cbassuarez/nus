@@ -1,0 +1,15 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Swipe back</title>
+<style>
+  a, input { display: block; width: 200px; height: 56px; margin: 8px; }
+</style>
+<a id="child" target="_blank" href="?child">Open child tab</a>
+<a href="#next">Continue in this tab</a>
+<input id="draft" aria-label="Draft">
+<script>
+  if (location.search === '?child') child.href = '?grandchild';
+  addEventListener('beforeunload', event => {
+    if (draft.value) { event.preventDefault(); event.returnValue = ''; }
+  });
+</script>

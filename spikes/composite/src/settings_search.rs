@@ -46,7 +46,7 @@ fn aliases(title:&str)->String {
         ("hatch","dropdown drop down terminal quake"),("on top","always above floating"),
         ("menu","menubar menu bar tray drawer signal desk modular desktop"),("signal","menubar menu bar tray dot badge count status"),
         ("quick actions","drawer desk shortcuts modules"),("finished items","drawer history completed recent"),
-        ("idle","sleep suspend timeout"),("appearance","light dark paper ink"),
+        ("idle","sleep suspend timeout"),("appearance","theme light dark paper ink look automatic follow os"),("colors","tokens signal accent palette"),("cursor","caret"),
     ] {if title.contains(terms) {out.push_str(synonyms);out.push(' ');}}
     out
 }
@@ -72,11 +72,12 @@ fn rank(query:&str,title:&str,body:&str,context:&str)->Option<i32> {
 fn contents(control:&Control)->String {
     match control {
         Control::Mercury => "Claim replay silver liquid metal app icon early edition".into(),
-        Control::Info(s)|Control::Slider(_,_,s)=>s.clone(),
+        Control::Info(s)|Control::Help(s)|Control::Slider(_,_,s)=>s.clone(),
         Control::Choice(v)|Control::Strip(v)=>v.iter().map(|v|v.0.as_str()).collect::<Vec<_>>().join(" "),
         Control::Pics(v)=>v.iter().map(|v|format!("{} {}",v.0,v.1)).collect::<Vec<_>>().join(" "),
         Control::Actions(v)=>v.iter().map(|v|format!("{} {}",v.0,v.1)).collect::<Vec<_>>().join(" "),
-        Control::Cards(v)=>v.iter().map(|v|v.0.as_str()).collect::<Vec<_>>().join(" "),
+        Control::Tokens(v,_)=>v.iter().map(|v|v.0.as_str()).collect::<Vec<_>>().join(" "),
+        Control::Cards(v)=>v.iter().map(|v|v.name.as_str()).collect::<Vec<_>>().join(" "),
         Control::Buttons(v)=>v.iter().map(|v|v.0.as_str()).collect::<Vec<_>>().join(" "),
         Control::Art(v)=>v.iter().map(|v|format!("{} {}",v.1,v.2)).collect::<Vec<_>>().join(" "),
         Control::Keys(keys,note)=>format!("{} {}",keys.join(" "),note),
@@ -91,20 +92,24 @@ impl App {
         let mut found=Vec::new();
         for (section,(name,_)) in SECTIONS.iter().enumerate() {
             // The experiments are not on the list until the chord has found them.
-            if section==SEC_EXPERIMENTS && !self.behavior.eggs.found {continue;}
+            if section==SEC_FONTS || (section==SEC_EXPERIMENTS && !self.behavior.eggs.found) {continue;}
             for tab in 0..if section==SEC_LOOK {LOOK_TABS.len()} else {1} {
                 let context=if section==SEC_LOOK {format!("{name} · {}",LOOK_TABS[tab])} else {name.to_string()};
                 let rows=self.rows_for_at(section,tab);
                 for (index,(title,control)) in rows.iter().enumerate() {
-                    if matches!(control,Control::Studio|Control::Strip(_)|Control::Caption|Control::Section) {continue;}
+                    if matches!(control,Control::Caption|Control::Section) {continue;}
+                    if matches!(control,Control::Strip(items) if items.iter().any(|(_,h,_)|matches!(h,Hit::LookTab(_)))) {continue;}
                     let body=contents(control);
+                    let title = if matches!(control, Control::Choice(items) if items.iter().any(|(_,h,_)| matches!(h,Hit::ThemeTarget(_)))) {
+                        "THEMES · LIGHT, DARK & FOOTER"
+                    } else {title.as_str()};
                     let title=if title.is_empty() {
-                        if matches!(control,Control::Info(_)|Control::Proof(_)) {continue;}
+                        if matches!(control,Control::Info(_)|Control::Help(_)) {continue;}
                         body.split_whitespace().take(6).collect::<Vec<_>>().join(" ")
-                    } else {title.clone()};
+                    } else {title.to_string()};
                     if title.is_empty() {continue;}
                     // Include adjacent explanatory copy with its actual control.
-                    let note=rows.get(index+1).filter(|(s,_)|s.is_empty()).and_then(|(_,c)|if let Control::Info(s)=c {Some(s.as_str())}else{None}).unwrap_or("");
+                    let note=rows.get(index+1).filter(|(s,_)|s.is_empty()).and_then(|(_,c)|if let Control::Info(s)|Control::Help(s)=c {Some(s.as_str())}else{None}).unwrap_or("");
                     let body=format!("{body} {note}");
                     if let Some(mut score)=rank(query,&title,&body,&context) {
                         if matches!(control,Control::Info(_)|Control::Keys(..)) {score-=200;}

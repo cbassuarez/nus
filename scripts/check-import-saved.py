@@ -42,8 +42,12 @@ importfixture
 wait 200
 shot import-review
 importapplycheck
+awaitimport
+assertimportfiled https://docs.rs/ https://nus.dev/
 importfixture
 importapplycheck
+awaitimport
+assertimportfiled https://docs.rs/ https://nus.dev/
 closeprofile
 savedinsertprobe
 wait 2000

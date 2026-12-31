@@ -15,18 +15,21 @@
 //! token, Forgejo, Gitea or GitLab with a token — that nus makes for you.
 //! The last two share a key you copy; only ciphertext goes anywhere.
 
+pub(crate) mod emoji_picker;
+
 use std::path::PathBuf;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use nus_render::text::{icons, Style};
 use nus_render::theme::metric as m;
 use nus_render::{Rect, Scene, Theme};
 use serde::{Deserialize, Serialize};
+use unicode_segmentation::UnicodeSegmentation;
 use winit::event::{ElementState, MouseButton};
 use winit::keyboard::{Key as WKey, NamedKey};
 
 use crate::anim::{base, Anim};
-use crate::app::{fade, hover_key, App, Caps, Hover, Tip};
+use crate::app::{fade, hover_key, App, Caps};
 
 // ── The file ─────────────────────────────────────────────────────────────
 
@@ -72,9 +75,8 @@ pub fn agreed() -> bool {
     std::fs::read_to_string(agreed_path()).ok().and_then(|s| s.split_whitespace().next().and_then(|v| v.parse::<u32>().ok())).is_some_and(|v| v >= TERMS_VERSION)
 }
 
-fn agree() {
-    let _ = std::fs::create_dir_all(profile_dir());
-    let _ = crate::store::write_atomic(&agreed_path(), format!("{TERMS_VERSION} {}\n", today()).as_bytes());
+fn agree() -> std::io::Result<()> {
+    crate::store::write_atomic(&agreed_path(), format!("{TERMS_VERSION} {}\n", today()).as_bytes())
 }
 
 /// The fine print, as shipped: the repository's own documents, compiled in,
@@ -125,7 +127,7 @@ fn plain(md: &str) -> Vec<String> {
 }
 
 /// The three documents, with a line on top that says what each is.
-fn fine_print(tab: u8) -> (&'static str, Vec<String>) {
+pub(crate) fn fine_print(tab: u8) -> (&'static str, Vec<String>) {
     match tab {
         0 => ("nus has no account and sends no usage data. Your profile stays on this machine unless you turn on sync, which encrypts it first. The full notes follow.", plain(PRIVACY)),
         1 => ("nus is free software under the MIT License. These are its terms: use it, change it, share it; it comes with no warranty.", plain(LICENSE)),
@@ -147,9 +149,8 @@ impl Me {
         crate::store::read_json::<Option<Me>>(&me_path()).value
     }
 
-    pub fn save(&self) {
-        let _ = std::fs::create_dir_all(profile_dir());
-        let _ = crate::store::write_json(&me_path(), self);
+    pub fn save(&self) -> std::io::Result<()> {
+        crate::store::write_json(&me_path(), self)
     }
 
     pub fn forget() {
@@ -171,7 +172,7 @@ impl Me {
     }
 
     pub fn initial(&self) -> String {
-        self.name.trim().chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_else(|| "?".into())
+        initial_for(&self.name)
     }
 }
 
@@ -181,10 +182,8 @@ pub fn device() -> String {
     std::fs::read_to_string(device_path()).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).unwrap_or_else(nus_sync::device_name)
 }
 
-pub fn set_device(name: &str) {
-    let p = device_path();
-    let _ = std::fs::create_dir_all(p.parent().unwrap());
-    let _ = std::fs::write(p, name.trim());
+fn set_device(name: &str) -> std::io::Result<()> {
+    crate::store::write_atomic(&device_path(), name.trim().as_bytes())
 }
 
 /// The OS's name for you, as a first guess.
@@ -301,6 +300,10 @@ pub enum CardHit {
     Close,
     More,
     Face(u8),
+    Emoji(usize),
+    EmojiGroup(usize),
+    EmojiPage(bool),
+    CancelEmoji,
     /// Browse for a picture for the face.
     PickPicture,
     SetupSync,
@@ -341,6 +344,20 @@ pub struct MeCard {
     /// True while a single field is being edited from the view.
     pub editing: bool,
     pub input: String,
+    cursor: crate::field::Cursor,
+    // The input's visible box and its (possibly scrolled) text origin.
+    pub(crate) field: Option<(Rect, f32, Style)>,
+    selecting: bool,
+    composing: String,
+    ime: bool,
+    draft_device: Option<String>,
+    draft_emoji: String,
+    pub(crate) picker: Option<emoji_picker::Picker>,
+    draft_folder: Option<String>,
+    draft_git: Option<String>,
+    pub(crate) staged_avatar: Option<tempfile::TempPath>,
+    /// Tab may focus a new photo without opening a system dialog.
+    pub(crate) photo_focus: bool,
     /// The face picked during the walk (the input holds the emoji).
     pub face: Face,
     pub rise: Anim,
@@ -370,12 +387,8 @@ pub struct MeCard {
     pub leave_from: Option<std::time::Instant>,
     /// The masthead number is being pressed, since when (skyview.rs: the sky it was made under).
     pub badge_held: Option<std::time::Instant>,
-    /// Moving between steps: the step last drawn and when it changed (the
-    /// heading settles and the body fades up from then), the frame's glide
-    /// (from, to, since), and the rail's marker (from, to, since) and the
-    /// check last drawn in.
+    /// Keep pending transitions from accepting clicks on old geometry.
     pub shown: Option<Option<Step>>,
-    pub step_at: Option<std::time::Instant>,
     pub frame: Option<(Rect, Rect, std::time::Instant)>,
     pub rail: Option<(f32, f32, std::time::Instant)>,
     pub checked: Option<(usize, std::time::Instant)>,
@@ -392,6 +405,18 @@ impl Default for MeCard {
             step: None,
             editing: false,
             input: String::new(),
+            cursor: Default::default(),
+            field: None,
+            selecting: false,
+            composing: String::new(),
+            ime: false,
+            draft_device: None,
+            draft_emoji: String::new(),
+            picker: None,
+            draft_folder: None,
+            draft_git: None,
+            staged_avatar: None,
+            photo_focus: false,
             face: Face::Initial,
             rise: Anim::at(0.0),
             rect: Rect::new(0.0, 0.0, 0.0, 0.0),
@@ -406,7 +431,6 @@ impl Default for MeCard {
             first: false,
             leaving: false,
             shown: None,
-            step_at: None,
             frame: None,
             rail: None,
             checked: None,
@@ -418,13 +442,135 @@ impl Default for MeCard {
     }
 }
 
+fn initial_for(name: &str) -> String {
+    name.trim().graphemes(true).next().map(str::to_uppercase).unwrap_or_else(|| "?".into())
+}
+
+impl MeCard {
+    pub(crate) fn seed(&mut self, value: String) {
+        self.input = value;
+        if let Some(picker) = &mut self.picker {
+            picker.search(&self.input);
+            self.hits.clear();
+        }
+        self.cursor.select_all(&self.input);
+        self.composing.clear();
+        self.field = None;
+        self.selecting = false;
+        self.photo_focus = false;
+    }
+
+    pub(crate) fn can_revisit_sync(&self) -> bool {
+        // An unfinished local setup can be edited. Do not replay a remote
+        // sign-in, or an import, when reviewing terms on an existing profile.
+        self.first && self.draft_device.is_some() && self.way == Way::Here
+    }
+
+    pub(crate) fn typing(&self) -> bool {
+        match self.step {
+            Some(Step::Name | Step::Device | Step::Folder | Step::ForgeToken) => true,
+            Some(Step::Face) => self.picker.is_some(),
+            Some(Step::Forge) => self.forge != crate::forge::Kind::GitHub,
+            Some(Step::Key) => self.key_mode == 1,
+            _ => false,
+        }
+    }
+
+    fn valid(&self) -> bool {
+        match self.step {
+            Some(Step::Name | Step::Device | Step::Folder | Step::ForgeToken) => !self.input.trim().is_empty(),
+            Some(Step::Face) if matches!(self.face, Face::Emoji(_)) => self.photo_focus || !self.input.trim().is_empty(),
+            Some(Step::Key) if self.key_mode == 1 => nus_sync::decode_key(self.input.trim()).is_some(),
+            _ => true,
+        }
+    }
+
+    fn display_input(&self) -> String {
+        if self.step == Some(Step::ForgeToken) {
+            "•".repeat(self.input.chars().count())
+        } else {
+            self.input.clone()
+        }
+    }
+
+    fn choose_emoji(&mut self, value: String) {
+        self.face = Face::Emoji(value.clone());
+        self.draft_emoji = value.clone();
+        self.seed(value);
+    }
+
+    fn edit(&mut self, ev: &crate::app::KeyIn, mods: winit::keyboard::ModifiersState) -> bool {
+        if !self.typing() { return false; }
+        let room = match self.step {
+            Some(Step::Name | Step::Device) => 40,
+            Some(Step::Face) => 64,
+            Some(Step::Folder) => 4096,
+            _ => 512,
+        };
+        let took = crate::field::edit_at(&mut self.input, &mut self.cursor, ev, mods, room);
+        if took.changed() {
+            if let Some(picker) = self.picker.as_mut() {
+                picker.search(&self.input);
+                self.hits.clear();
+            }
+        }
+        took.taken()
+    }
+}
+
 impl App {
-    /// The footer's avatar: the card, at the view or at the start of the walk.
+    pub(crate) fn me_ime(&mut self, text: &str, commit: bool) {
+        let c = &mut self.me_card;
+        if !c.typing() || self.splash.is_some() { return; }
+        if commit {
+            c.composing.clear();
+            if !text.is_empty() {
+                let ev = crate::app::KeyIn {
+                    physical_key: winit::keyboard::PhysicalKey::Unidentified(winit::keyboard::NativeKeyCode::Unidentified),
+                    logical_key: WKey::Character(text.into()), text: Some(text.into()),
+                    state: ElementState::Pressed, repeat: false,
+                };
+                c.edit(&ev, winit::keyboard::ModifiersState::empty());
+            }
+        } else {
+            c.composing = text.to_string();
+        }
+        self.dirty = true;
+    }
+
+    fn me_ime_enabled(&mut self, on: bool) {
+        if self.me_card.ime != on {
+            self.me_card.ime = on;
+            self.window.set_ime_allowed(on);
+            if !on { self.me_card.composing.clear(); }
+        }
+    }
+
+    fn discard_avatar_preview(&mut self) {
+        if self.me_card.step == Some(Step::Face) { self.avatar_pick = None; }
+        if self.me_card.staged_avatar.take().is_some() { self.load_avatar(); }
+    }
+
+    /// The footer's avatar opens either the profile or the setup card.
     pub(crate) fn open_me_card(&mut self) {
+        self.discard_avatar_preview();
         let c = &mut self.me_card;
         c.open = true;
+        c.picker = None;
         c.editing = false;
-        c.input.clear();
+        c.seed(String::new());
+        c.hits.clear();
+        c.draft_device = None;
+        c.draft_folder = None;
+        c.draft_git = None;
+        c.draft_emoji.clear();
+        c.face = self.me.as_ref().map_or_else(Face::default, |m| m.face.clone());
+        c.way = Way::Here;
+        c.key_mode = 0;
+        c.made_key.clear();
+        c.terms_scroll = 0.0;
+        c.terms_tab = 0;
+        self.pending_name.clear();
         c.step = if self.me.is_none() { Some(Step::Hello) } else { None };
         c.rise.replay(0.0, 1.0, self.motion.dur(base::PALETTE) * 1.6);
         self.palette = None;
@@ -444,6 +590,8 @@ impl App {
     /// The first walk is done: the card falls away and Welcome takes its
     /// place. Onboarding is complete from here.
     fn finish_first_walk(&mut self) {
+        self.pointer_reset = true;
+        self.me_ime_enabled(false);
         let c = &mut self.me_card;
         c.first = false;
         c.leaving = true;
@@ -476,14 +624,15 @@ impl App {
             self.pending_name = os_user();
             self.me_finish();
         }
-        agree();
+        agree().expect("write agreement to the shot profile");
         self.finish_first_walk();
     }
 
     /// The wheel over the fine print.
     pub(crate) fn me_wheel(&mut self, x: f32, y: f32, dy: f32) -> bool {
-        if !self.me_card.open || self.me_card.step != Some(Step::Terms) || !self.me_card.rect.contains(x, y) {
-            return false;
+        if !self.me_card.open { return false; }
+        if self.me_card.step != Some(Step::Terms) || !self.me_card.rect.contains(x, y) {
+            return true;
         }
         let c = &mut self.me_card;
         c.terms_scroll = (c.terms_scroll - dy).clamp(0.0, c.terms_reach.max(0.0));
@@ -506,25 +655,35 @@ impl App {
         };
         let c = &mut self.me_card;
         c.step = Some(step);
-        if step==Step::Import {c.import.focus=0;c.import.at=crate::clock::now();}
+        if step == Step::Import { c.import = Default::default(); }
         // The sync steps are a walk of their own, never a one-field edit.
         c.editing = self.me.is_some() && !matches!(step, Step::Sync | Step::Folder | Step::Forge | Step::ForgeToken | Step::ForgeWait | Step::Key | Step::Import | Step::ImportSources | Step::ImportReview);
-        c.input = seed;
+        if step == Step::Face { c.draft_emoji = seed.clone(); }
+        c.seed(seed);
         c.face = self.me.as_ref().map(|m| m.face.clone()).unwrap_or_default();
-        c.way = if !self.behavior.sync_git.is_empty() { Way::Forge } else if !self.behavior.sync_folder.is_empty() { Way::Folder } else { Way::Here };
+        c.way = match step {
+            Step::Folder => Way::Folder,
+            Step::Forge | Step::ForgeToken | Step::ForgeWait => Way::Forge,
+            _ if !self.behavior.sync_git.is_empty() => Way::Forge,
+            _ if !self.behavior.sync_folder.is_empty() => Way::Folder,
+            _ => Way::Here,
+        };
         c.forge = crate::forge::load().map(|f| f.kind).unwrap_or_default();
         c.host = c.forge.default_host().to_string();
-        c.key_mode = 0;
-        c.made_key.clear();
         if let Some(f) = c.flow.take() {
             f.cancel();
         }
     }
 
     pub(crate) fn close_me_card(&mut self) {
+        self.discard_avatar_preview();
+        self.me_ime_enabled(false);
+        self.me_card.seed(String::new());
+        self.pointer_reset = true;
         self.me_card.import.picker=None;
         self.me_card.import.pending=None;
         self.me_card.open = false;
+        self.me_card.picker = None;
         self.me_card.mercury_reveal = None;
         self.me_card.hits.clear();
         if let Some(f) = self.me_card.flow.take() {
@@ -548,88 +707,91 @@ impl App {
 
     /// Enter, or NEXT: commit this step and go on.
     fn me_next(&mut self) {
+        if self.me_card.picker.is_some() { return; }
         let Some(step) = self.me_card.step else { return };
+        if !self.me_card.valid() || self.avatar_pick.is_some() { return; }
+        if step == Step::Face && self.me_card.photo_focus {
+            self.me_hit(CardHit::PickPicture);
+            return;
+        }
         let editing = self.me_card.editing;
         let input = self.me_card.input.trim().to_string();
         match step {
             Step::Hello => {
                 self.me_card.step = Some(Step::Name);
-                self.me_card.input = os_user();
+                self.me_card.seed(if self.pending_name.is_empty() { os_user() } else { self.pending_name.clone() });
             }
             Step::Name => {
-                if input.is_empty() {
-                    return;
-                }
                 if editing {
-                    if let Some(me) = self.me.as_mut() {
+                    if let Some(mut me) = self.me.clone() {
                         me.name = input;
-                        me.save();
+                        if !self.save_profile(me) { return; }
                     }
                     self.me_card.step = None;
                     self.me_card.editing = false;
                 } else {
-                    self.me_card.face = Face::Initial;
                     self.pending_name = input;
                     self.me_card.step = Some(Step::Face);
-                    self.me_card.input.clear();
+                    self.me_card.seed(self.me_card.draft_emoji.clone());
                 }
             }
             Step::Face => {
                 let face = match &self.me_card.face {
-                    Face::Emoji(_) if input.is_empty() => Face::Initial,
                     Face::Emoji(_) => Face::Emoji(input.clone()),
                     f => f.clone(),
                 };
                 if editing {
-                    if let Some(me) = self.me.as_mut() {
+                    if let Some(mut me) = self.me.clone() {
                         me.face = face;
-                        me.save();
+                        if !self.save_profile(me) { return; }
                     }
                     self.me_card.step = None;
                     self.me_card.editing = false;
                 } else {
                     self.me_card.face = face;
                     self.me_card.step = Some(Step::Device);
-                    self.me_card.input = device();
+                    self.me_card.seed(self.me_card.draft_device.clone().unwrap_or_else(device));
                 }
             }
             Step::Device => {
-                if !input.is_empty() {
-                    set_device(&input);
+                if let Err(e) = set_device(&input) {
+                    self.notice_problem("Could not save device name", e.to_string());
+                    return;
                 }
+                self.me_card.draft_device = Some(input);
                 if editing {
                     self.me_card.step = None;
                     self.me_card.editing = false;
                 } else {
                     self.me_card.step = Some(Step::Sync);
-                    self.me_card.input.clear();
+                    self.me_card.seed(String::new());
                 }
             }
             Step::Sync => match self.me_card.way {
                 Way::Here => self.me_sync_done(),
                 Way::Folder => {
                     self.me_card.step = Some(Step::Folder);
-                    self.me_card.input = self.behavior.sync_folder.clone();
+                    self.me_card.seed(self.me_card.draft_folder.clone().unwrap_or_else(|| self.behavior.sync_folder.clone()));
                 }
                 Way::Forge => {
                     self.me_card.step = Some(Step::Forge);
-                    self.me_card.input.clear();
+                    self.me_card.seed(String::new());
                 }
             },
             Step::Folder => {
                 if input.is_empty() {
                     return;
                 }
-                self.behavior.sync_folder = input;
-                self.save_prefs();
+                // Backing out at the key screen must not enable a carrier.
+                self.me_card.draft_folder = Some(input);
                 self.me_card.step = Some(Step::Key);
-                self.me_card.input.clear();
+                self.me_card.seed(String::new());
             }
             Step::Forge => {
                 // NEXT here means a token; GitHub's sign-in has its own button.
                 self.me_card.host = if input.is_empty() { self.me_card.forge.default_host().to_string() } else { input };
                 self.me_card.step = Some(Step::ForgeToken);
-                self.me_card.input.clear();
+                self.me_card.seed(String::new());
             }
             Step::ForgeToken => {
                 if input.is_empty() {
@@ -639,16 +801,15 @@ impl App {
                 let host = self.me_card.host.clone();
                 self.me_card.flow = Some(crate::forge::start_token(kind, &host, &input));
                 self.me_card.step = Some(Step::ForgeWait);
-                self.me_card.input.clear();
+                self.me_card.seed(String::new());
             }
             Step::ForgeWait => {
                 // Only on to the key once the worker is done.
                 if let Some(crate::forge::Phase::Done(f)) = self.me_card.flow.as_ref().map(|f| f.phase()) {
-                    self.behavior.sync_git = f.clone_url.clone();
-                    self.save_prefs();
+                    self.me_card.draft_git = Some(f.clone_url.clone());
                     self.me_card.flow = None;
                     self.me_card.step = Some(Step::Key);
-                    self.me_card.input.clear();
+                    self.me_card.seed(String::new());
                 }
             }
             Step::Key => {
@@ -657,18 +818,40 @@ impl App {
                         self.notice(nus_render::text::icons::LOCK_KEY, "Not A nus Key", "keys start nus5-");
                         return;
                     }
-                    crate::syncui::write_key(&input);
+                    if let Err(e) = crate::syncui::write_key(&input) {
+                        self.notice_problem("Could not join sync", e);
+                        return;
+                    }
                 } else if crate::syncui::key().is_none() {
-                    self.me_card.made_key = crate::syncui::make_key();
+                    match crate::syncui::make_key() {
+                        Ok(word) => self.me_card.made_key = word,
+                        Err(e) => self.notice_problem("Could not make sync key", e),
+                    }
                     // Shown first; NEXT again goes on.
                     return;
                 }
+                match self.me_card.way {
+                    Way::Folder => if let Some(folder) = self.me_card.draft_folder.take() {
+                        self.behavior.sync_folder = folder;
+                    },
+                    Way::Forge => if let Some(git) = self.me_card.draft_git.take() {
+                        self.behavior.sync_git = git;
+                    },
+                    _ => {}
+                }
+                self.save_prefs();
                 self.me_sync_done();
-                self.sync_now();
+                if self.me_card.step != Some(Step::Key) { self.sync_now(); }
             }
-            Step::Import => self.me_card.step = Some(if self.me_card.first { Step::Terms } else { Step::Done }),
+            Step::Import => {
+                self.me_card.import.focus = 0;
+                self.me_card.step = Some(if self.me_card.first { Step::Terms } else { Step::Done });
+            }
             Step::Terms => {
-                agree();
+                if let Err(e) = agree() {
+                    self.notice_problem("Could not save agreement", e.to_string());
+                    return;
+                }
                 if self.me_card.first {
                     self.finish_first_walk();
                     return;
@@ -688,30 +871,68 @@ impl App {
     /// The sync walk ends: the profile is saved if it wasn't, and the card
     /// says how it lives now.
     fn me_sync_done(&mut self) {
-        if self.me.is_none() {
+        if self.me.is_none() || (self.me_card.first && !self.pending_name.is_empty()) {
             self.me_finish();
         } else {
             self.me_card.step = Some(Step::Done);
-            self.me_card.input.clear();
+            self.me_card.seed(String::new());
         }
         self.me_card.editing = false;
     }
 
-    /// The walk's end: the file, day 1 (or the day it really began).
-    fn me_finish(&mut self) {
-        let me = Me { name: std::mem::take(&mut self.pending_name), face: self.me_card.face.clone(), created: first_seen() };
-        me.save();
+    /// Change the in-memory profile only once its new contents are safe.
+    pub(crate) fn save_profile(&mut self, me: Me) -> bool {
+        if let Some(staged) = self.me_card.staged_avatar.take() {
+            if me.face == Face::Picture {
+                if let Err(e) = staged.persist(profile_dir().join("avatar.png")) {
+                    self.notice_problem("Could not save photo", e.to_string());
+                    self.me_card.staged_avatar = Some(e.path);
+                    return false;
+                }
+            } else {
+                self.load_avatar();
+            }
+        }
+        if let Err(e) = me.save() {
+            self.notice_problem("Could not save profile", e.to_string());
+            return false;
+        }
         self.me = Some(me);
         self.user_name = self.me_name();
+        true
+    }
+
+    /// The walk's end: the file, day 1 (or the day it really began).
+    fn me_finish(&mut self) {
+        let created = self.me.as_ref().map_or_else(first_seen, |me| me.created.clone());
+        let me = Me { name: self.pending_name.clone(), face: self.me_card.face.clone(), created };
+        if !self.save_profile(me) { return; }
+        self.pending_name.clear();
         self.me_card.step = Some(Step::Import);
         self.me_card.import = Default::default();
-        self.me_card.input.clear();
+        self.me_card.seed(String::new());
         self.play_event("onboarding.tick");
     }
 
     fn me_back(&mut self) {
+        if self.me_card.picker.is_some() {
+            self.me_card.picker_hit(CardHit::CancelEmoji);
+            return;
+        }
+        if self.me_card.step == Some(Step::Face) { self.avatar_pick = None; }
+        if self.me_card.editing { self.discard_avatar_preview(); }
         let c = &mut self.me_card;
-        c.import.picker=None;
+        c.hits.clear();
+        c.import.picker = None;
+        c.import.focus = 0;
+        c.import.plan = None;
+        c.import.message.clear();
+        match c.step {
+            Some(Step::Name) if !c.editing => self.pending_name = c.input.clone(),
+            Some(Step::Device) => c.draft_device = Some(c.input.clone()),
+            Some(Step::Folder) => c.draft_folder = Some(c.input.clone()),
+            _ => {}
+        }
         c.import.pending=None;
         if c.editing {
             c.step = None;
@@ -722,26 +943,45 @@ impl App {
             f.cancel();
         }
         c.step = match c.step {
+            Some(Step::Import) if c.can_revisit_sync() => {
+                if let Some(me) = &self.me {
+                    self.pending_name = me.name.clone();
+                    c.face = me.face.clone();
+                }
+                Some(Step::Sync)
+            }
             Some(Step::ImportSources) => Some(Step::Import),
             Some(Step::Terms) => Some(Step::Import),
             Some(Step::ImportReview) => Some(Step::ImportSources),
             Some(Step::Name) => Some(Step::Hello),
             Some(Step::Face) => Some(Step::Name),
             Some(Step::Device) => Some(Step::Face),
+            Some(Step::Sync) if self.me.is_some() && !c.first => None,
             Some(Step::Sync) => Some(Step::Device),
             Some(Step::Folder) | Some(Step::Forge) => Some(Step::Sync),
             Some(Step::ForgeToken) | Some(Step::ForgeWait) => Some(Step::Forge),
             Some(Step::Key) => Some(if c.way == Way::Forge { Step::Forge } else { Step::Folder }),
             s => s,
         };
-        c.input = match c.step {
-            Some(Step::Name) => std::mem::take(&mut self.pending_name),
-            Some(Step::Device) => device(),
+        c.seed(match c.step {
+            Some(Step::Name) => self.pending_name.clone(),
+            Some(Step::Face) => c.draft_emoji.clone(),
+            Some(Step::Device) => c.draft_device.clone().unwrap_or_else(device),
+            Some(Step::Folder) => c.draft_folder.clone().unwrap_or_else(|| self.behavior.sync_folder.clone()),
+            Some(Step::Forge) if c.forge != crate::forge::Kind::GitHub => c.host.clone(),
             _ => String::new(),
-        };
+        });
     }
 
     pub(crate) fn me_hit(&mut self, hit: CardHit) {
+        if self.me_card.picker.is_some() {
+            self.me_card.picker_hit(hit);
+            self.dirty = true;
+            return;
+        }
+        if matches!(hit, CardHit::Face(_) | CardHit::PickPicture | CardHit::Emoji(_)) {
+            self.me_card.photo_focus = false;
+        }
         match hit {
             CardHit::ImportOpen | CardHit::ImportSource(_) | CardHit::ImportPick | CardHit::ImportApply => self.import_hit(hit),
             CardHit::MercuryDone => self.mercury_action(hit),
@@ -758,28 +998,18 @@ impl App {
             CardHit::Close if self.me_card.first => {}
             CardHit::Close => self.close_me_card(),
             CardHit::PickPicture => {
-                self.me_card.face = Face::Picture;
                 self.pick_avatar();
             }
             CardHit::More => {
                 self.close_me_card();
                 self.open_settings_at(crate::settings::SEC_PROFILE, None);
             }
-            CardHit::Face(k) => {
-                self.me_card.face = match k {
-                    0 => Face::Initial,
-                    1 => Face::Emoji(self.me_card.input.clone()),
-                    _ => Face::Picture,
-                };
-                if k != 1 {
-                    self.me_card.input.clear();
-                }
-                // A picture, and there is none yet (or you picked it
-                // again): browse for one. Every platform has a dialog.
-                if k == 2 {
-                    self.pick_avatar();
-                }
-            }
+            CardHit::Face(0) => self.me_card.face = Face::Initial,
+            CardHit::Face(1) if self.avatar_pick.is_none() => self.me_card.open_emoji(),
+            CardHit::Face(1) => {}
+            CardHit::Face(_) if self.avatar.is_some() => self.me_card.face = Face::Picture,
+            CardHit::Face(_) => self.pick_avatar(),
+            CardHit::Emoji(_) | CardHit::EmojiGroup(_) | CardHit::EmojiPage(_) | CardHit::CancelEmoji => {}
             CardHit::SetupSync => {
                 if self.me.is_none() {
                     self.me_finish();
@@ -793,13 +1023,13 @@ impl App {
                 let kind = crate::forge::Kind::ALL[(k as usize).min(3)];
                 self.me_card.forge = kind;
                 self.me_card.host = kind.default_host().to_string();
-                self.me_card.input = if kind == crate::forge::Kind::GitHub { String::new() } else { kind.default_host().to_string() };
+                self.me_card.seed(if kind == crate::forge::Kind::GitHub { String::new() } else { kind.default_host().to_string() });
             }
             CardHit::ForgeSignIn => {
                 if let Some(id) = crate::forge::client_id() {
                     self.me_card.flow = Some(crate::forge::start_device(&id));
                     self.me_card.step = Some(Step::ForgeWait);
-                    self.me_card.input.clear();
+                    self.me_card.seed(String::new());
                 }
             }
             CardHit::ForgeFound(i) => {
@@ -808,14 +1038,14 @@ impl App {
                 if let Some(f) = hit {
                     self.me_card.flow = Some(crate::forge::start_token(self.me_card.forge, &host, &f.token));
                     self.me_card.step = Some(Step::ForgeWait);
-                    self.me_card.input.clear();
+                    self.me_card.seed(String::new());
                 }
             }
             CardHit::ForgeToken => {
                 let input = self.me_card.input.trim().to_string();
                 self.me_card.host = if input.is_empty() { self.me_card.forge.default_host().to_string() } else { input };
                 self.me_card.step = Some(Step::ForgeToken);
-                self.me_card.input.clear();
+                self.me_card.seed(String::new());
             }
             CardHit::OpenCodePage => {
                 if let Some(crate::forge::Phase::Code { uri, .. }) = self.me_card.flow.as_ref().map(|f| f.phase()) {
@@ -832,13 +1062,13 @@ impl App {
             }
             CardHit::KeyMode(k) => {
                 self.me_card.key_mode = k;
-                self.me_card.input.clear();
-                if k == 0 {
-                    self.me_card.made_key = crate::syncui::make_key();
-                }
+                self.me_card.seed(String::new());
             }
             CardHit::CopyKey => {
-                let word = if self.me_card.made_key.is_empty() { crate::syncui::make_key() } else { self.me_card.made_key.clone() };
+                let word = match crate::syncui::make_key() {
+                    Ok(word) => word,
+                    Err(e) => { self.notice_problem("Could not copy sync key", e); return; }
+                };
                 if let Ok(mut cb) = arboard::Clipboard::new() {
                     let _ = cb.set_text(word);
                 }
@@ -883,16 +1113,34 @@ impl App {
         if ev.state != ElementState::Pressed {
             return true;
         }
+        if (ev.repeat || self.mods.control_key() || self.mods.super_key() || self.mods.alt_key())
+            && matches!(ev.logical_key, WKey::Named(NamedKey::Enter | NamedKey::Escape | NamedKey::Tab)) {
+            return true;
+        }
+        if !self.me_card.composing.is_empty() { return true; }
+        if self.me_card.picker.is_some() {
+            self.me_card.picker_key(ev, self.mods);
+            self.dirty = true;
+            return true;
+        }
         if self.me_card.mercury_reveal.is_some(){
             self.mercury_key(&ev.logical_key);return true;
         }
         if matches!(self.me_card.step,Some(Step::Import|Step::ImportSources|Step::ImportReview)) {
             match &ev.logical_key {
-                WKey::Named(NamedKey::Tab) if self.me_card.step==Some(Step::Import)=>{self.me_card.import.focus=1-self.me_card.import.focus;self.dirty=true;return true;}
+                WKey::Named(NamedKey::Tab) if self.me_card.step==Some(Step::Import)=>{self.me_card.import.focus=usize::from(self.me_card.import.focus==0);self.dirty=true;return true;}
                 WKey::Named(NamedKey::Enter) if self.me_card.step==Some(Step::Import)&&self.me_card.import.focus==1=>{self.import_hit(CardHit::ImportOpen);return true;}
                 WKey::Named(NamedKey::ArrowRight|NamedKey::ArrowDown|NamedKey::ArrowLeft|NamedKey::ArrowUp|NamedKey::Tab) if self.me_card.step==Some(Step::ImportSources)=>{
-                    let back=matches!(ev.logical_key,WKey::Named(NamedKey::ArrowLeft|NamedKey::ArrowUp));
-                    let i=self.me_card.import.source;self.import_hit(CardHit::ImportSource((i+if back{11}else{1})%12));return true;
+                    let len = crate::import_flow::APPS.len();
+                    let delta = match ev.logical_key {
+                        WKey::Named(NamedKey::ArrowUp) => len - 3,
+                        WKey::Named(NamedKey::ArrowDown) => 3,
+                        WKey::Named(NamedKey::ArrowLeft) => len - 1,
+                        WKey::Named(NamedKey::Tab) if self.mods.shift_key() => len - 1,
+                        _ => 1,
+                    };
+                    self.import_hit(CardHit::ImportSource((self.me_card.import.source + delta) % len));
+                    return true;
                 }
                 WKey::Named(NamedKey::Escape) if self.me_card.step!=Some(Step::Import)=>{self.me_back();self.dirty=true;return true;}
                 _=>{}
@@ -919,18 +1167,41 @@ impl App {
                 return true;
             }
         }
-        let typing = matches!(self.me_card.step, Some(Step::Name) | Some(Step::Device) | Some(Step::Folder) | Some(Step::ForgeToken))
-            || (self.me_card.step == Some(Step::Face) && matches!(self.me_card.face, Face::Emoji(_)))
-            || (self.me_card.step == Some(Step::Forge) && self.me_card.forge != crate::forge::Kind::GitHub)
-            || (self.me_card.step == Some(Step::Key) && self.me_card.key_mode == 1);
-        // The line's own editing: typing, erasing, a pasted path, token or
-        // key — one line of it (field.rs). A name is short; the rest have room.
-        if typing {
-            let room = if matches!(self.me_card.step, Some(Step::Name) | Some(Step::Device) | Some(Step::Face)) { 40 } else { 200 };
-            if crate::field::edit(&mut self.me_card.input, ev, self.mods, room).taken() {
-                self.dirty = true;
-                return true;
+        // Tab cycles choices, leaving arrow keys available inside text fields.
+        if matches!(ev.logical_key, WKey::Named(NamedKey::Tab)) {
+            let delta = if self.mods.shift_key() { 2 } else { 1 };
+            match self.me_card.step {
+                Some(Step::Face) => {
+                    let index = if self.me_card.photo_focus { 2 } else {
+                        match self.me_card.face { Face::Initial => 0, Face::Emoji(_) => 1, Face::Picture => 2 }
+                    };
+                    let next = (index + delta) % 3;
+                    if next == 2 && self.avatar.is_none() {
+                        self.me_card.photo_focus = true;
+                        self.me_card.field = None;
+                        self.dirty = true;
+                    } else {
+                        self.me_hit(CardHit::Face(next));
+                    }
+                }
+                Some(Step::Sync) => {
+                    let index = match self.me_card.way { Way::Here => 0, Way::Folder => 1, Way::Forge => 2 };
+                    self.me_hit(CardHit::Way((index + delta) % 3));
+                }
+                Some(Step::Key) => self.me_hit(CardHit::KeyMode(1 - self.me_card.key_mode)),
+                Some(Step::Forge) => {
+                    let kinds = crate::forge::Kind::ALL;
+                    let index = kinds.iter().position(|k| *k == self.me_card.forge).unwrap_or(0);
+                    let delta = if self.mods.shift_key() { kinds.len() - 1 } else { 1 };
+                    self.me_hit(CardHit::ForgeKind(((index + delta) % kinds.len()) as u8));
+                }
+                _ => {}
             }
+            return true;
+        }
+        if self.me_card.edit(ev, self.mods) {
+            self.dirty = true;
+            return true;
         }
         match &ev.logical_key {
             WKey::Named(NamedKey::Escape) => {
@@ -953,6 +1224,33 @@ impl App {
         true
     }
 
+    fn me_place_caret(&mut self, x: f32, extend: bool) {
+        let Some((_, origin, style)) = self.me_card.field else { return };
+        let text = self.me_card.display_input();
+        let stops = self.fonts.stops(style, &text);
+        let mut at = 0;
+        for g in text.graphemes(true) {
+            let end = at + g.chars().count();
+            if x < origin + (stops[at] + stops[end]) * 0.5 { break; }
+            at = end;
+        }
+        self.me_card.cursor.move_to(&text, at, extend);
+        self.last_key = crate::clock::now();
+        self.dirty = true;
+    }
+
+    pub(crate) fn me_pointer(&mut self, x: f32, y: f32) {
+        use winit::window::CursorIcon;
+        if let Some(picker) = &mut self.me_card.picker { picker.hovering = true; }
+        if self.me_card.selecting { self.me_place_caret(x, true); }
+        let cursor = if self.me_card.selecting || self.me_card.field.is_some_and(|(r, _, _)| r.contains(x, y)) {
+            CursorIcon::Text
+        } else if self.me_card.hits.iter().any(|(r, _)| r.contains(x, y)) {
+            CursorIcon::Pointer
+        } else { CursorIcon::Default };
+        self.window.set_cursor(cursor);
+    }
+
     /// Mouse while the card is up: a hit, or outside closes.
     pub(crate) fn me_mouse(&mut self, button: MouseButton, state: ElementState, x: f32, y: f32) -> bool {
         if !self.me_card.open {
@@ -960,16 +1258,26 @@ impl App {
         }
         if state != ElementState::Pressed || button != MouseButton::Left {
             self.me_card.badge_held = None;
+            self.me_card.selecting = false;
+            return true;
+        }
+        // Never use the previous step's rectangles while a new frame is pending.
+        if self.me_card.mercury_reveal.is_none() && self.me_card.shown != Some(self.me_card.step) { return true; }
+        if self.me_card.field.is_some_and(|(r, _, _)| r.contains(x, y)) {
+            self.me_card.selecting = true;
+            self.me_place_caret(x, self.mods.shift_key());
             return true;
         }
         let pad = self.touch_pad();
-        if let Some((_, h)) = self.me_card.hits.iter().find(|(r, _)| crate::touch::grown(*r, pad).contains(x, y)).copied() {
+        let hits = &self.me_card.hits;
+        if let Some((_, h)) = hits.iter().find(|(r, _)| r.contains(x, y)).or_else(|| hits.iter().find(|(r, _)| crate::touch::grown(*r, pad).contains(x, y))).copied() {
             if h == CardHit::Badge && self.behavior.eggs.badge {
                 self.me_card.badge_held = Some(crate::clock::now());
             }
             self.me_hit(h);
-        } else if !self.me_card.rect.contains(x, y) && !self.me_card.first {
-            self.close_me_card();
+        } else if !self.me_card.rect.contains(x, y) {
+            if self.me_card.picker.is_some() { self.me_card.picker_hit(CardHit::CancelEmoji); }
+            else if !self.me_card.first { self.close_me_card(); }
         }
         self.dirty = true;
         true
@@ -980,25 +1288,49 @@ impl App {
         self.offer_tip(key, hit, words);
     }
 
+    // Share the same glyph across the field, picker, profile and Welcome.
+    // Cache misses too. Arbitrary pasted sequences cannot grow this forever.
+    fn avatar_glyph(&mut self, value: &str) -> Option<std::sync::Arc<wgpu::BindGroup>> {
+        if value.is_empty() || value.len() > 128 { return None; }
+        if let Some(found) = self.avatar_glyphs.get(value) { return found.clone(); }
+        let glyph = self.fonts.color_grapheme(value).map(|(w, h, data)| self.bind_rgba(&data, w, h));
+        if self.avatar_glyphs.len() >= 64 { self.avatar_glyphs.clear(); }
+        self.avatar_glyphs.insert(value.into(), glyph.clone());
+        glyph
+    }
+
     /// The face at `r`: the picture, the emoji, or the initial in the signal.
     pub(crate) fn draw_face(&mut self, scene: &mut Scene, r: Rect, face: &Face, name: &str) {
-        let initial = name.trim().chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_else(|| "?".into());
+        let initial = initial_for(name);
+        let saved = scene.clip();
         match (face, self.avatar.clone()) {
             (Face::Picture, Some(b)) => {
-                scene.texture(r, b, None);
-                scene.layer(None);
+                scene.texture(r, b, saved);
+                scene.layer(saved);
             }
             (Face::Emoji(e), _) if !e.trim().is_empty() => {
                 let st = Style { font: self.f.ui, px: (r.h * 0.68).round(), color: self.theme.ink, tracking: 0.0 };
+                let e = e.trim().graphemes(true).next().unwrap_or("?");
+                if let Some(glyph) = self.avatar_glyph(e) {
+                    let side = (r.w.min(r.h) * 0.9).round();
+                    let tile = Rect::new(r.x + (r.w-side)*0.5, r.y + (r.h-side)*0.5, side, side);
+                    scene.texture(tile, glyph, saved);
+                    scene.layer(saved);
+                    return;
+                }
                 let ew = self.fonts.measure(st, e);
+                scene.layer(Some(saved.map_or(r, |clip| clip.intersect(&r))));
                 self.fonts.draw(scene, st, r.x + ((r.w - ew) / 2.0).max(0.0), r.y + r.h * 0.5 + st.px * 0.36, e);
+                scene.layer(saved);
             }
             _ => {
                 scene.rect(r, self.surface.signal);
                 // The signal can be any colour, white included (Blueprint).
                 let st = Style { font: self.f.strong, px: (r.h * 0.5).round(), color: self.on_fill(self.surface.signal), tracking: 0.0 };
                 let iw = self.fonts.measure(st, &initial);
+                scene.layer(Some(saved.map_or(r, |clip| clip.intersect(&r))));
                 self.fonts.draw(scene, st, r.x + (r.w - iw) / 2.0, r.y + r.h * 0.5 + st.px * 0.36, &initial);
+                scene.layer(saved);
             }
         }
     }
@@ -1020,7 +1352,8 @@ impl App {
         let dim = Style { color: t.dim, ..self.label() };
         match found {
             None => {
-                self.fonts.draw(scene, dim, bx, y + self.px(10.0), "LOOKING FOR A SIGN-IN ON THIS MACHINE…");
+                let note = self.fit(dim, "Looking for a local sign-in…", bw);
+                self.fonts.draw(scene, dim, bx, y + self.px(10.0), &note);
                 self.dirty = true;
                 y + self.px(24.0)
             }
@@ -1030,17 +1363,16 @@ impl App {
                     let row = Rect::new(bx, y, bw, self.px(44.0));
                     scene.outline(row, self.px(m::STRUCTURE), t.ink);
                     let base = row.y + row.h * 0.5 + self.px(4.0);
-                    let who = f.user.to_uppercase();
-                    let mut x = bx + self.px(12.0);
-                    x += self.fonts.measure(strong, &who);
-                    self.fonts.draw(scene, strong, bx + self.px(12.0), base, &who);
-                    self.fonts.draw(scene, dim, x + self.px(8.0), base, &format!("SIGNED IN HERE · {}", f.source.to_uppercase()));
-                    let word = format!("CONTINUE AS {who}");
-                    let bw2 = self.fonts.measure(strong, &word) + self.px(24.0);
-                    self.me_button(scene, row.right() - bw2 - self.px(8.0), base, &word, i == 0, CardHit::ForgeFound(i as u8));
+                    let word = "USE ACCOUNT";
+                    let bw2 = self.fonts.measure(strong, word) + self.px(24.0);
+                    let source = format!("{} · {}", f.user, f.source);
+                    let label = self.fit(strong, &source, (row.w - bw2 - self.px(32.0)).max(0.0));
+                    self.fonts.draw(scene, strong, bx + self.px(12.0), base, &label);
+                    self.me_button(scene, row.right() - bw2 - self.px(8.0), base, word, i == 0, CardHit::ForgeFound(i as u8));
                     y += row.h + self.px(8.0);
                 }
-                self.fonts.draw(scene, dim, bx, y + self.px(8.0), "NUS KEEPS ITS OWN COPY, IN THE VAULT · NOTHING IS USED UNTIL YOU CHOOSE");
+                let note = self.fit(dim, "Saved to the vault only if you choose an account.", bw);
+                self.fonts.draw(scene, dim, bx, y + self.px(8.0), &note);
                 y + self.px(22.0)
             }
         }
@@ -1051,15 +1383,21 @@ impl App {
         let t = self.theme.clone();
         let w = self.fonts.measure(strong, word) + self.px(24.0);
         let b = Rect::new(x, base - self.px(m::LABEL_PX) - self.px(8.0), w, self.px(m::LABEL_PX) + self.px(16.0));
+        if hit == CardHit::Next && (!self.me_card.valid() || self.avatar_pick.is_some()) {
+            scene.outline(b, self.px(m::HAIRLINE), t.tint);
+            self.fonts.draw(scene, Style { color: t.dim, ..strong }, b.x + self.px(12.0), base, word);
+            return w;
+        }
+        let hot = b.contains(self.mouse.0, self.mouse.1);
         if primary {
             scene.rect(Rect::new(b.x + self.px(3.0), b.y + self.px(3.0), b.w, b.h), t.ink);
-            scene.rect(b, self.surface.signal);
+            scene.rect(b, if hot { t.ink } else { self.surface.signal });
             scene.outline(b, self.px(m::STRUCTURE), t.ink);
             // Paper or ink, whichever reads on this theme's signal (white in Blueprint).
-            let on = self.on_fill(self.surface.signal);
+            let on = self.on_fill(if hot { t.ink } else { self.surface.signal });
             self.fonts.draw(scene, Style { color: on, ..strong }, b.x + self.px(12.0), base, word);
         } else {
-            scene.rect(b, t.paper);
+            scene.rect(b, if hot { t.tint } else { t.paper });
             scene.outline(b, self.px(m::HAIRLINE), t.ink);
             self.fonts.draw(scene, strong, b.x + self.px(12.0), base, word);
         }
@@ -1067,76 +1405,82 @@ impl App {
         w
     }
 
-    /// A typed line: the text, a block caret, a rule under it.
+    /// The same cursor drives selection, horizontal scrolling and pointer placement.
     fn me_input(&mut self, scene: &mut Scene, x: f32, y: f32, w: f32, hint: &str) -> f32 {
         let t = self.theme.clone();
-        let big = Style { font: self.f.ui, px: self.px(18.0), color: t.ink, tracking: 0.0 };
-        // A token shows as dots but its last four.
-        let text = if self.me_card.step == Some(Step::ForgeToken) {
-            let n = self.me_card.input.chars().count();
-            let tail: String = self.me_card.input.chars().skip(n.saturating_sub(4)).collect();
-            if n > 4 { format!("{}{}", "•".repeat((n - 4).min(24)), tail) } else { "•".repeat(n) }
-        } else {
-            self.me_card.input.clone()
-        };
-        let base = y + self.px(22.0);
+        let large = self.me_card.first && self.me_card.rect.h >= self.px(450.0);
+        let st = Style { font: self.f.ui, px: self.px(if large { 21.0 } else { 16.0 }), color: t.ink, tracking: 0.0 };
+        let r = Rect::new(x, y, w, self.px(if large { 50.0 } else { 40.0 }));
+        let base = y + (r.h * 0.5 + st.px * 0.35).round();
+        let inset = self.px(11.0);
+        let inner = Rect::new(r.x + inset, r.y + self.px(3.0), r.w - 2.0 * inset, r.h - self.px(6.0));
+        scene.rect(r, t.paper);
+        scene.outline(r, self.px(m::STRUCTURE), t.ink);
+        scene.hline(r.x, r.bottom() - self.px(3.0), r.w, self.px(3.0), self.surface.signal);
+        let saved = scene.clip();
+        scene.layer(Some(saved.map_or(inner, |old| old.intersect(&inner))));
+        let c = &self.me_card;
+        let mut text = c.display_input();
+        let mut at = c.cursor.at(&text);
+        let mut range = c.cursor.range(&text);
+        if !c.composing.is_empty() {
+            let (from, to) = range.unwrap_or((at, at));
+            let replacement = if c.step == Some(Step::ForgeToken) { "•".repeat(c.composing.chars().count()) } else { c.composing.clone() };
+            text.replace_range(crate::field::byte_at(&text, from)..crate::field::byte_at(&text, to), &replacement);
+            at = from + replacement.chars().count();
+            range = Some((from, at));
+        }
+        let avatar = if self.me_card.picker.is_some() && !text.is_ascii() && text.graphemes(true).count() == 1 { self.avatar_glyph(&text) } else { None };
+        let size = (st.px * 1.22).round();
+        let stops = if avatar.is_some() { Vec::new() } else { self.fonts.stops(st, &text) };
+        let width = |i: usize| if avatar.is_some() { if i == 0 { 0.0 } else { size } } else { stops[i] };
+        let caret = width(at);
+        let x = inner.x - (caret + self.px(8.0) - inner.w).max(0.0);
+        if let Some((a, b)) = range {
+            scene.rect(Rect::new(x + width(a), base - st.px, width(b) - width(a), st.px * 1.28), fade(t.ink, 0.18));
+        }
+        self.me_card.field = Some((r, x, st));
         if text.is_empty() {
-            self.fonts.draw(scene, Style { color: t.dim, ..big }, x, base, hint);
-            self.draw_line_caret(scene, x, base, big.px, 1.0, self.last_key);
+            let hint = self.fit(st, hint, inner.w);
+            self.fonts.draw(scene, Style { color: t.dim, ..st }, x + self.px(3.0), base, &hint);
+        } else if let Some(glyph) = avatar {
+            let clip = scene.clip();
+            scene.texture(Rect::new(x, y + (r.h - size) * 0.5, size, size), glyph, clip);
+            scene.layer(clip);
         } else {
-            let tw = self.fonts.draw(scene, big, x, base, &self.fit(big, &text, w - self.px(14.0)));
-            self.draw_line_caret(scene, x + tw + self.px(2.0), base, big.px, 1.0, self.last_key);
+            self.fonts.draw(scene, st, x, base, &text);
         }
-        scene.hline(x, base + self.px(8.0), w, self.px(m::STRUCTURE), t.ink);
-        base + self.px(8.0) + self.px(m::STRUCTURE)
+        if range.is_none() {
+            self.draw_line_caret(scene, x + caret, base, st.px, 1.0, self.last_key);
+        }
+        scene.layer(saved);
+        r.bottom()
     }
 
-    /// Draw the card: above the footer's avatar when the sidebar shows,
-    /// centred otherwise.
-    /// How far into the step's arrival we are, 0..1, over `ms` (scaled by
-    /// the motion setting; 1 at once when motion is reduced), after `delay`.
-    fn me_since(&self, delay: f32, ms: f32) -> f32 {
-        let total = self.motion.dur(ms);
-        let Some(at) = self.me_card.step_at else { return 1.0 };
-        if total <= 0.0 {
-            return 1.0;
+    fn me_position_ime(&self) {
+        if let Some((field, origin, style)) = self.me_card.field.filter(|_| self.me_card.ime) {
+            // Keep the system composition popup at the caret, including when
+            // a field is scrolled or its contents have been selected.
+            let text = self.me_card.display_input();
+            let at = self.me_card.cursor.at(&text);
+            let x = origin + self.fonts.measure(style, &text[..crate::field::byte_at(&text, at)]);
+            self.window.set_ime_cursor_area(
+                winit::dpi::PhysicalPosition::new(x as i32, field.y as i32),
+                winit::dpi::PhysicalSize::new(1u32, field.h.max(1.0) as u32),
+            );
         }
-        let d = self.motion.dur(delay);
-        ((crate::clock::since(at).as_secs_f32() - d) / total).clamp(0.0, 1.0)
     }
 
-    /// A step's heading, settling out of noise left to right the way the
-    /// wordmark does: each letter is noise until its moment, flashes the
-    /// signal as it lands, then holds. Plain once settled, or with motion
-    /// reduced.
-    pub(crate) fn me_title(&mut self, scene: &mut Scene, style: Style, x: f32, base: f32, text: &str) -> f32 {
-        let span = self.motion.dur(300.0);
-        let age = self.me_card.step_at.map(|a| crate::clock::since(a).as_secs_f32()).unwrap_or(f32::MAX);
-        if span <= 0.0 || age >= span + 0.12 {
-            return self.fonts.draw(scene, style, x, base, text);
+    // Keep the words legible from frame one. The progress rail alone animates
+    // between steps, so typing never races a title or field reveal.
+    pub(crate) fn me_title(&mut self, scene: &mut Scene, mut style: Style, x: f32, base: f32, text: &str) -> f32 {
+        let room = self.me_card.rect.right() - self.px(14.0) - x;
+        let width = self.fonts.measure(style, text);
+        if width > room && width > 0.0 {
+            style.px = (style.px * room / width).floor().max(self.px(12.0));
         }
-        const NOISE: [&str; 8] = ["#", "%", "&", "*", "+", "=", "-", ":"];
-        let n = text.chars().count().max(1) as f32;
-        let frame = (age * 60.0) as usize;
-        let mut cx = x;
-        for (i, ch) in text.chars().enumerate() {
-            let s = ch.to_string();
-            let w = self.fonts.measure(style, &s);
-            let at = span * (i as f32 / n);
-            if ch == ' ' {
-            } else if age < at {
-                let g = NOISE[(frame + i * 7) % NOISE.len()];
-                let nw = self.fonts.measure(style, g);
-                self.fonts.draw(scene, Style { color: fade(style.color, 0.35), ..style }, cx + (w - nw) * 0.5, base, g);
-            } else if age < at + 0.09 {
-                self.fonts.draw(scene, Style { color: self.surface.signal, ..style }, cx, base, &s);
-            } else {
-                self.fonts.draw(scene, style, cx, base, &s);
-            }
-            cx += w;
-        }
-        self.dirty = true;
-        cx - x
+        let shown = self.fit(style, text, room);
+        self.fonts.draw(scene, style, x, base, &shown)
     }
 
     pub(crate) fn draw_me_card(&mut self, scene: &mut Scene) {
@@ -1150,16 +1494,13 @@ impl App {
             self.me_card.leave_from = None;
             return;
         }
-        let rise = self.me_card.rise.value();
+        // Arrival snapshots the first frame to reveal under the pen. Snapshot
+        // the settled card, not an invisible first frame of its rise.
+        let rise = if self.me_card.first && self.arriving() { 1.0 } else { self.me_card.rise.value() };
         if self.me_card.rise.active() {
             self.dirty = true;
         }
-        // A new step: the heading settles, the body fades up, from now.
-        if self.me_card.shown != Some(self.me_card.step) {
-            let first_draw = self.me_card.shown.is_none();
-            self.me_card.shown = Some(self.me_card.step);
-            self.me_card.step_at = if first_draw { None } else { Some(crate::clock::now()) };
-        }
+        self.me_card.shown = Some(self.me_card.step);
         let (w, h) = (self.target.size.0 as f32, self.target.size.1 as f32);
         let t: Theme = self.theme.clone();
         let ink = t.ink;
@@ -1168,21 +1509,25 @@ impl App {
         let ui = self.ui();
         let ui_strong = self.ui_strong();
         let dim = Style { color: t.dim, ..label };
-        let pad = self.px(20.0);
+        self.me_ime_enabled(self.me_card.open && self.me_card.typing());
+        self.me_card.field = None;
+        let compact = h < self.px(480.0);
+        let pad = self.px(if w < self.px(440.0) { 14.0 } else { 22.0 });
         let step = self.me_card.step;
         let wide = matches!(step, Some(Step::Sync) | Some(Step::Folder) | Some(Step::Forge) | Some(Step::ForgeToken) | Some(Step::ForgeWait) | Some(Step::Key) | Some(Step::Import) | Some(Step::ImportSources) | Some(Step::ImportReview) | Some(Step::Terms));
         // The first walk is a room of its own: bigger, centered, with the
         // steps down its left side so you can see where you are.
         let roomy = self.me_card.first || self.me_card.leaving;
-        let rail_w = if roomy && w > self.px(640.0) { self.px(196.0) } else { 0.0 };
-        let cw = if roomy { self.px(800.0).min(w - self.px(48.0)) } else { self.px(if wide { 440.0 } else { 380.0 }).min(w - self.px(32.0)) };
+        let rail_w = if roomy && w >= self.px(720.0) && h >= self.px(420.0) { self.px(184.0) } else { 0.0 };
+        let margin = self.px(if w < self.px(500.0) || compact { 12.0 } else { 24.0 });
+        let cw = self.px(if roomy { 800.0 } else if wide { 480.0 } else { 402.0 }).min(w - 2.0 * margin);
         self.me_card.hits.clear();
 
         // Height by what's on the card.
         let editing = self.me_card.editing;
         let has_me = self.me.is_some();
-        let head_h = self.px(76.0);
-        let foot_h = self.px(52.0);
+        let head_h = self.px(if compact { 56.0 } else { 76.0 });
+        let foot_h = self.px(if compact { 48.0 } else { 58.0 });
         let row_h = if step.is_none(){((h-head_h-foot_h-self.px(32.0))/6.0).clamp(self.px(24.0),self.px(40.0))}else{self.px(40.0)};
         let body_h = match step {
             Some(Step::Import) => self.px(if self.me_card.import.message.is_empty(){172.0}else{224.0}),
@@ -1191,18 +1536,20 @@ impl App {
             None => row_h * 6.0 + self.px(12.0),
             Some(Step::Hello) => self.px(150.0),
             Some(Step::Name) | Some(Step::Device) => self.px(126.0),
-            Some(Step::Face) => self.px(176.0),
+            Some(Step::Face) => self.px(234.0),
             Some(Step::Sync) => self.px(196.0),
             Some(Step::Folder) => self.px(150.0),
             Some(Step::Forge) => self.px(if self.me_card.forge == crate::forge::Kind::GitHub { 268.0 } else { 212.0 }),
-            Some(Step::ForgeToken) => self.px(206.0),
+            Some(Step::ForgeToken) => self.px(300.0),
             Some(Step::ForgeWait) => self.px(170.0),
-            Some(Step::Key) => self.px(196.0),
+            Some(Step::Key) => self.px(222.0),
             Some(Step::Terms) => self.px(300.0),
             Some(Step::Done) => self.px(126.0),
         };
         let body_h=if matches!(step,Some(Step::Import|Step::ImportSources|Step::ImportReview)){body_h.min((h-head_h-foot_h-self.px(20.0)).max(self.px(150.0)))}else{body_h};
-        let ch = if roomy { (h - self.px(48.0)).min(self.px(580.0)).max(head_h + body_h + foot_h).min(h - self.px(16.0)) } else { head_h + body_h + foot_h };
+        let ch = if roomy { self.px(506.0) } else { head_h + body_h + foot_h };
+        let top = if roomy && self.window.fullscreen().is_none() { self.window_shell_rect().bottom() } else { 0.0 };
+        let ch = ch.min(h - top - self.px(if compact { 14.0 } else { 26.0 }));
 
         // Where: over the avatar, or the middle.
         let sb = self.sidebar_rect();
@@ -1212,7 +1559,7 @@ impl App {
             let y = (sb.bottom() - self.px(m::FOOT_H) - self.px(10.0) - ch).max(self.px(8.0));
             (x, y)
         } else {
-            (((w - cw) / 2.0).round(), ((h - ch) * 0.4).round())
+            (((w - cw) / 2.0).round(), (top + (h - top - ch) * 0.5).round())
         };
         let leaving = self.me_card.leaving;
         if leaving && !self.me_card.rise.active() {
@@ -1260,6 +1607,7 @@ impl App {
 
         scene.layer(None);
         let a = if leaving { rise.sqrt() } else { rise };
+        if roomy { scene.rect(Rect::new(0.0, 0.0, w, h), fade(t.paper, a * 0.90)); }
         scene.rect(Rect::new(frame.x + self.px(8.0), frame.y + self.px(8.0), frame.w, frame.h), fade(ink, a));
         scene.rect(frame, fade(t.paper, a));
         scene.outline(frame, self.px(m::FLOATING), fade(ink, a));
@@ -1270,30 +1618,67 @@ impl App {
             scene.layer(Some(inner));
         }
 
+        if self.me_card.picker.is_some() {
+            self.draw_emoji_picker(scene, r, pad);
+            self.me_position_ime();
+            scene.layer(None);
+            return;
+        }
+
         // Head: the face, the name, the device; the badge.
         let fsz = self.px(40.0);
         let fr = Rect::new(r.x + pad, r.y + ((head_h - fsz) / 2.0).round(), fsz, fsz);
-        let (name, face) = match (&self.me, step) {
-            (Some(me), _) if !(step.is_some() && !editing) => (me.name.clone(), me.face.clone()),
-            _ => {
-                let n = if self.pending_name.is_empty() { self.me_card.input.clone() } else { self.pending_name.clone() };
-                let f = match &self.me_card.face {
-                    Face::Emoji(_) if step == Some(Step::Face) => Face::Emoji(self.me_card.input.clone()),
-                    f => f.clone(),
-                };
-                (if n.trim().is_empty() { os_user() } else { n }, f)
-            }
+        // Never derive a name from another field (in particular a token or key).
+        let name = if step == Some(Step::Name) {
+            self.me_card.input.trim().to_string()
+        } else if !self.pending_name.is_empty() {
+            self.pending_name.clone()
+        } else {
+            self.me_name()
         };
-        self.draw_face(scene, fr, &face, &name);
+        let face = if matches!(step, Some(Step::Name | Step::Face)) || !has_me || !self.pending_name.is_empty() {
+            self.me_card.face.clone()
+        } else {
+            self.me.as_ref().map_or_else(Face::default, |m| m.face.clone())
+        };
+        let hello = step == Some(Step::Hello);
+        if hello {
+            let mark = Style { font: self.f.wordmark, px: self.px(30.0), color: ink, tracking: 0.0 };
+            self.fonts.draw(scene, mark, fr.x, fr.y + self.px(29.0), "nus");
+        } else {
+            self.draw_face(scene, fr, &face, &name);
+        }
         let nx = fr.right() + self.px(14.0);
         let base1 = r.y + head_h / 2.0 - self.px(2.0);
         let big = Style { font: self.f.strong, px: self.px(16.0), color: ink, tracking: 0.0 };
-        let shown_name = if has_me || step.is_some_and(|s| s != Step::Hello) { name.clone() } else { "you".to_string() };
-        let name_w = self.fonts.draw(scene, big, nx, base1, &self.fit(big, &shown_name, r.right() - pad - nx - self.px(90.0)));
-        let _ = name_w;
-        let under = if has_me { format!("on {} · local", device()) } else { "a profile that lives here".to_string() };
-        self.fonts.draw(scene, dim, nx, base1 + self.px(18.0), &self.fit(dim, &under.caps(), r.right() - pad - nx - self.px(90.0)));
-        if let Some(me) = &self.me {
+        let stages = ["Welcome", "Your name", "Avatar", "Device", "Sync", "Import", "Privacy & terms"];
+        let at = match step {
+            Some(Step::Hello) | None => 0,
+            Some(Step::Name) => 1,
+            Some(Step::Face) => 2,
+            Some(Step::Device) => 3,
+            Some(Step::Sync | Step::Folder | Step::Forge | Step::ForgeToken | Step::ForgeWait | Step::Key) => 4,
+            Some(Step::Import | Step::ImportSources | Step::ImportReview) => 5,
+            Some(Step::Terms | Step::Done) => 6,
+        };
+        let progress = format!("STEP {} OF {}", at + 1, stages.len());
+        if !hello {
+            let available = r.right() - pad - nx - self.px(if has_me && !roomy { 82.0 } else { 0.0 });
+            let shown_name = if name.is_empty() { "Your name" } else { &name };
+            self.fonts.draw(scene, big, nx, base1, &self.fit(big, shown_name, available));
+            let under = if roomy && rail_w == 0.0 {
+                format!("{}  /  {}", progress, stages[at].caps())
+            } else if step == Some(Step::Device) {
+                self.me_card.input.clone()
+            } else if let Some(device) = &self.me_card.draft_device {
+                device.clone()
+            } else if has_me { device() } else { "Local profile".into() };
+            self.fonts.draw_as_is(scene, dim, nx, base1 + self.px(18.0), &self.fit_as_is(dim, &under, available));
+        } else {
+            let label = if roomy && rail_w == 0.0 { progress.as_str() } else { "PROFILE SETUP" };
+            self.fonts.draw(scene, dim, r.right() - pad - self.fonts.measure(dim, label), base1 + self.px(6.0), label);
+        }
+        if let Some(me) = self.me.as_ref().filter(|_| !roomy) {
             // The masthead number: the day as the issue number — DAY in small
             // caps over an italic numeral, a hairline above and below, no box.
             let days = me.days();
@@ -1328,16 +1713,6 @@ impl App {
 
         // The steps, down the left of the first walk.
         if rail_w > 0.0 {
-            let stages = ["Hello", "Your name", "Your face", "This device", "Where it lives", "Bring things over", "The fine print"];
-            let at = match step {
-                Some(Step::Hello) | None => 0,
-                Some(Step::Name) => 1,
-                Some(Step::Face) => 2,
-                Some(Step::Device) => 3,
-                Some(Step::Sync | Step::Folder | Step::Forge | Step::ForgeToken | Step::ForgeWait | Step::Key) => 4,
-                Some(Step::Import | Step::ImportSources | Step::ImportReview) => 5,
-                Some(Step::Terms | Step::Done) => 6,
-            };
             let rail = Rect::new(r.x, r.y + head_h, rail_w, r.h - head_h);
             scene.rect(rail, fade(t.tint, 0.6));
             scene.vline(rail.right(), rail.y, rail.h, self.px(m::HAIRLINE), ink);
@@ -1398,14 +1773,17 @@ impl App {
                 ry += self.px(34.0);
             }
             let st = Style { color: t.dim, ..label };
-            let word = format!("STEP {} OF {}", at + 1, stages.len());
+            let word = progress;
             self.fonts.draw(scene, st, rail.x + pad, rail.bottom() - self.px(18.0), &word);
         }
 
         // Body.
         let bx = r.x + rail_w + pad;
         let bw = r.w - rail_w - 2.0 * pad;
-        let mut y = r.y + head_h + self.px(if roomy { 26.0 } else { 14.0 });
+        let large = roomy && r.h >= self.px(450.0);
+        let mut y = r.y + head_h + self.px(if large { 26.0 } else { 14.0 });
+        let title = Style { font: self.f.serif, px: self.px(if large { 27.0 } else { 21.0 }), color: ink, tracking: 0.0 };
+        let note = Style { color: t.dim, ..ui };
         let foot_base = r.bottom() - foot_h / 2.0 + self.px(4.0);
         if roomy {
             scene.hline(r.x + rail_w, r.bottom() - foot_h, r.w - rail_w, self.px(m::HAIRLINE), t.tint);
@@ -1430,7 +1808,7 @@ impl App {
                 };
                 let rows: Vec<(&str, String, (&'static str, &'static str), CardHit)> = vec![
                     ("NAME", me.name.clone(), icons::TEXT_AA, CardHit::Edit(Step::Name)),
-                    ("FACE", face_word, icons::SMILEY, CardHit::Edit(Step::Face)),
+                    ("AVATAR", face_word, icons::SMILEY, CardHit::Edit(Step::Face)),
                     ("DEVICE", device(), icons::DESKTOP, CardHit::Edit(Step::Device)),
                     ("SYNC", sync, icons::BROADCAST, CardHit::SetupSync),
                     ("PRIVATE", "no usage telemetry".into(), icons::EYE_SLASH, CardHit::Folder),
@@ -1448,10 +1826,14 @@ impl App {
                     self.fonts.draw(scene, label, bx + isz + self.px(10.0), base, what);
                     let vx = bx + isz + self.px(10.0) + self.fonts.measure(label,"USED SINCE") + self.px(12.0);
                     let vs = if k == 4 { dim } else { ui };
-                    let shown = if matches!(icon.0, "smiley") && matches!(me.face, Face::Emoji(_)) { value.clone() } else { value.to_lowercase() };
                     let vw = r.right() - pad - vx - self.px(20.0);
-                    let vf = self.fit(vs, &shown, vw);
-                    self.fonts.draw(scene, vs, vx, base, &vf);
+                    if k == 1 && matches!(me.face, Face::Emoji(_)) {
+                        let d = self.px(22.0).min(row_h);
+                        self.draw_face(scene, Rect::new(vx, rr.y + (row_h - d) * 0.5, d, d), &me.face, &me.name);
+                    } else {
+                        let vf = self.fit(vs, &value, vw);
+                        self.fonts.draw(scene, vs, vx, base, &vf);
+                    }
                     if k < 4 {
                         let px = self.px(12.0);
                         self.fonts.draw_icon(scene, if k == 3 { icons::CARET_RIGHT } else { icons::PENCIL }, px, r.right() - pad - px, base - px + self.px(2.0), t.dim);
@@ -1469,158 +1851,132 @@ impl App {
                 self.me_button(scene, r.right() - pad - cw2, foot_base, "CLOSE", false, CardHit::Close);
             }
             Some(Step::Hello) => {
-                let isz = self.px(22.0);
-                let head = Style { font: self.f.strong, px: self.px(15.0), color: ink, tracking: 0.0 };
-                if !roomy {
-                    self.fonts.draw_icon(scene, icons::SHIELD, isz, bx, y, self.surface.signal);
+                self.me_title(scene, title, bx, y + title.px, "Welcome to nus.");
+                y += title.px + self.px(14.0);
+                for line in crate::reader::wrap(&self.fonts, ui, "Set up a local profile for your browser and terminal. Change it anytime in Settings.", bw) {
+                    self.fonts.draw(scene, ui, bx, y + self.px(12.0), &line);
+                    y += self.px(18.0);
                 }
-                if roomy {
-                    let title = Style { font: self.f.serif, px: self.px(30.0), color: ink, tracking: 0.0 };
-                    self.me_title(scene, title, bx, y + self.px(26.0), "First, a little about you.");
-                    y += self.px(52.0);
-                    let lead = "A minute to set up the profile that's yours on this machine. Everything here can be changed later from the avatar in the footer.";
-                    for l in crate::reader::wrap(&self.fonts, ui, lead, bw) {
-                        self.fonts.draw(scene, ui, bx, y + self.px(12.0), &l);
-                        y += self.px(19.0);
-                    }
-                    y += self.px(16.0);
-                    let points: [((&'static str, &'static str), &str, &str); 3] = [
-                        (icons::SHIELD, "It stays here", "A folder on this machine. No nus account, no usage data sent anywhere."),
-                        (icons::BROADCAST, "It can travel, sealed", "If you choose sync, it's encrypted before it leaves, with a key only you hold."),
-                        (icons::DOWNLOAD, "It can start full", "Bring bookmarks, history and settings over from the browser and terminal you use now."),
+                if roomy && r.h > self.px(346.0) {
+                    y += self.px(if large { 20.0 } else { 8.0 });
+                    let points = [
+                        (icons::SHIELD, "Local by default", "Use nus without an account. Your profile stays on this device."),
+                        (icons::BROADCAST, "Optional sync", "Share an encrypted profile using your folder or private repository."),
+                        (icons::DOWNLOAD, "Bring your favorites", "Import bookmarks or colors from another app, now or later."),
                     ];
+                    let space = (r.bottom() - foot_h - y) / points.len() as f32;
                     for (icon, what, why) in points {
-                        let isz = self.px(16.0);
-                        self.fonts.draw_icon(scene, icon, isz, bx, y + self.px(1.0), self.surface.signal);
-                        self.fonts.draw(scene, ui_strong, bx + isz + self.px(12.0), y + self.px(13.0), what);
-                        let mut ly = y + self.px(31.0);
-                        for l in crate::reader::wrap(&self.fonts, Style { color: t.dim, ..ui }, why, bw - isz - self.px(12.0)) {
-                            self.fonts.draw(scene, Style { color: t.dim, ..ui }, bx + isz + self.px(12.0), ly, &l);
-                            ly += self.px(18.0);
+                        let sz = self.px(18.0);
+                        self.fonts.draw_icon(scene, icon, sz, bx, y, ink);
+                        let x = bx + sz + self.px(12.0);
+                        self.fonts.draw(scene, ui_strong, x, y + self.px(14.0), what);
+                        let lines = crate::reader::wrap(&self.fonts, note, why, bw - (x - bx));
+                        if space > self.px(24.0 + 17.0 * lines.len() as f32) {
+                            for (i, line) in lines.iter().enumerate() {
+                                self.fonts.draw(scene, note, x, y + self.px(34.0 + 17.0 * i as f32), line);
+                            }
                         }
-                        y = ly + self.px(10.0);
+                        y += space;
                     }
-                    self.me_button(scene, bx, foot_base, "LET'S BEGIN", true, CardHit::Next);
-                } else {
-                    self.me_title(scene, head, bx + isz + self.px(12.0), y + self.px(16.0), "This is your profile.");
-                    y += self.px(34.0);
-                    let words = "Your profile lives on this machine. No nus account or usage telemetry. Optional sync encrypts profile data. Automatic GitHub update checks can be disabled in Settings.";
-                    for l in crate::reader::wrap(&self.fonts, ui, words, bw) {
-                        self.fonts.draw(scene, ui, bx, y + self.px(12.0), &l);
-                        y += self.px(19.0);
-                    }
-                    let mut x = bx;
-                    x += self.me_button(scene, x, foot_base, "BEGIN", true, CardHit::Next) + self.px(10.0);
-                    self.me_button(scene, x, foot_base, "NOT NOW", false, CardHit::NotNow);
+                }
+                let width = self.me_button(scene, bx, foot_base, "GET STARTED", true, CardHit::Next);
+                if !roomy {
+                    self.me_button(scene, bx + width + self.px(10.0), foot_base, "NOT NOW", false, CardHit::NotNow);
                 }
             }
-            Some(Step::Name) => {
-                self.me_title(scene, strong, bx, y + self.px(8.0), if editing { "YOUR NAME" } else { "WHAT NUS CALLS YOU" });
-                y += self.px(22.0);
-                y = self.me_input(scene, bx, y, bw, "a name");
-                for l in crate::reader::wrap(&self.fonts, dim, "THE INITIAL IS YOUR FACE UNTIL YOU PICK ONE · ENTER GOES ON", bw) {
-                    self.fonts.draw(scene, dim, bx, y + self.px(18.0), &l);
-                    y += self.px(15.0);
+            Some(Step::Name | Step::Device) => {
+                let device = step == Some(Step::Device);
+                let (heading, placeholder, help) = if device {
+                    ("Name this device", "Device name", "This label helps you tell devices apart if you turn on sync.")
+                } else {
+                    ("What should we call you?", "Your name", "This name appears in your nus profile. A nickname works too.")
+                };
+                self.me_title(scene, title, bx, y + title.px, heading);
+                y += title.px + self.px(if large { 24.0 } else { 12.0 });
+                y = self.me_input(scene, bx, y, bw, placeholder);
+                let hint = if self.me_card.valid() { help } else if device {
+                    "Enter a device name to continue."
+                } else { "Enter a name to continue." };
+                for line in crate::reader::wrap(&self.fonts, if self.me_card.valid() { note } else { ui_strong }, hint, bw) {
+                    self.fonts.draw(scene, if self.me_card.valid() { note } else { ui_strong }, bx, y + self.px(21.0), &line);
+                    y += self.px(18.0);
                 }
-                let mut x = bx;
-                x += self.me_button(scene, x, foot_base, if editing { "SAVE" } else { "NEXT" }, true, CardHit::Next) + self.px(10.0);
-                self.me_button(scene, x, foot_base, "BACK", false, CardHit::Back);
+                if large {
+                    let count = format!("{} / 40", self.me_card.input.chars().count());
+                    self.fonts.draw(scene, dim, bx + bw - self.fonts.measure(dim, &count), y + self.px(22.0), &count);
+                }
+                let width = self.me_button(scene, bx, foot_base, if editing { "SAVE" } else { "NEXT" }, true, CardHit::Next);
+                self.me_button(scene, bx + width + self.px(10.0), foot_base, if editing { "CANCEL" } else { "BACK" }, false, CardHit::Back);
             }
             Some(Step::Face) => {
-                self.me_title(scene, strong, bx, y + self.px(8.0), "YOUR FACE");
-                y += self.px(22.0);
-                // Three tiles: the initial, an emoji, the picture.
-                let gap = self.px(12.0);
+                self.me_title(scene, title, bx, y + title.px, "Choose your avatar");
+                y += title.px + self.px(if large { 22.0 } else { 12.0 });
+                let gap = self.px(10.0);
                 let tw = ((bw - 2.0 * gap) / 3.0).floor();
-                let th = self.px(64.0);
-                let picked = self.me_card.face.clone();
-                let n = if self.pending_name.is_empty() { name.clone() } else { self.pending_name.clone() };
-                let tiles: [(u8, &str); 3] = [(0, "INITIAL"), (1, "EMOJI"), (2, "PICTURE")];
-                for (k, word) in tiles {
-                    let tx = bx + k as f32 * (tw + gap);
-                    let tr = Rect::new(tx, y, tw, th);
+                let th = self.px(if !large { 68.0 } else if r.h < self.px(480.0) { 84.0 } else { 98.0 });
+                let picked = if self.me_card.photo_focus { Face::Picture } else { self.me_card.face.clone() };
+                for (k, word) in [(0, "Initial"), (1, "Emoji"), (2, "Photo")] {
+                    let tr = Rect::new(bx + k as f32 * (tw + gap), y, tw, th);
                     let on = matches!((&picked, k), (Face::Initial, 0) | (Face::Emoji(_), 1) | (Face::Picture, 2));
-                    scene.rect(Rect::new(tr.x + self.px(3.0), tr.y + self.px(3.0), tr.w, tr.h), if on { ink } else { fade(ink, 0.25) });
-                    scene.rect(tr, t.paper);
-                    scene.outline(tr, self.px(if on { m::FLOATING } else { m::HAIRLINE }), ink);
-                    let fsz = self.px(26.0);
-                    let fr = Rect::new(tr.x + self.px(10.0), tr.y + ((th - fsz) / 2.0).round(), fsz, fsz);
-                    match k {
-                        0 => self.draw_face(scene, fr, &Face::Initial, &n),
-                        1 => {
-                            let e = self.me_card.input.clone();
-                            if e.trim().is_empty() {
-                                self.fonts.draw_icon(scene, icons::SMILEY, fsz, fr.x, fr.y, t.dim);
-                            } else {
-                                self.draw_face(scene, fr, &Face::Emoji(e), &n);
-                            }
-                        }
-                        _ => {
-                            if self.avatar.is_some() {
-                                self.draw_face(scene, fr, &Face::Picture, &n);
-                            } else {
-                                self.fonts.draw_icon(scene, icons::IMAGE, fsz, fr.x, fr.y, t.dim);
-                            }
-                        }
+                    let hot = tr.contains(self.mouse.0, self.mouse.1);
+                    if on {
+                        scene.rect(Rect::new(tr.x + self.px(3.0), tr.y + self.px(3.0), tw, th), ink);
                     }
-                    let ws = Style { color: if on { ink } else { t.dim }, ..label };
-                    let wf = self.fit(ws, word, tr.right() - fr.right() - self.px(14.0));
-                    self.fonts.draw(scene, ws, fr.right() + self.px(8.0), tr.y + th / 2.0 + self.px(4.0), &wf);
+                    // Tint is translucent. Give it an opaque base over the shadow.
+                    scene.rect(tr, t.paper);
+                    if hot || on { scene.rect(tr, t.tint); }
+                    scene.outline(tr, self.px(if on { m::STRUCTURE } else { m::HAIRLINE }), if on || hot { ink } else { t.dim });
+                    let sz = self.px(if large { 42.0 } else { 28.0 });
+                    let fr = Rect::new(tr.x + ((tw - sz) * 0.5).round(), tr.y + ((th - sz - self.px(20.0)) * 0.5).round(), sz, sz);
+                    match k {
+                        0 => self.draw_face(scene, fr, &Face::Initial, &name),
+                        1 => {
+                            let emoji = if self.me_card.draft_emoji.is_empty() { "🙂".into() } else { self.me_card.draft_emoji.clone() };
+                            self.draw_face(scene, fr, &Face::Emoji(emoji), &name);
+                        }
+                        _ if self.avatar.is_some() => self.draw_face(scene, fr, &Face::Picture, &name),
+                        _ => { self.fonts.draw_icon(scene, icons::IMAGE, sz, fr.x, fr.y, t.dim); }
+                    }
+                    let st = if on { ui_strong } else { ui };
+                    self.fonts.draw(scene, st, tr.x + ((tw - self.fonts.measure(st, word)) * 0.5).round(), tr.bottom() - self.px(10.0), word);
                     self.me_card.hits.push((tr, CardHit::Face(k)));
                 }
-                y += th + self.px(14.0);
-                match &picked {
+                y += th + self.px(if large { 22.0 } else { 14.0 });
+                match picked {
                     Face::Emoji(_) => {
-                        y = self.me_input(scene, bx, y, bw, "type an emoji");
-                        let _ = y;
+                        self.me_button(scene, bx, y + self.px(18.0), "CHANGE EMOJI", false, CardHit::Face(1));
+                    }
+                    Face::Picture if self.me_card.photo_focus => {
+                        for line in crate::reader::wrap(&self.fonts, note, "Choose a photo from this device. A square crop will appear here.", bw) {
+                            self.fonts.draw(scene, note, bx, y + self.px(16.0), &line);
+                            y += self.px(18.0);
+                        }
                     }
                     Face::Picture => {
-                        let words = if self.avatar_pick.is_some() {
-                            "CHOOSING…"
-                        } else if self.avatar.is_some() {
-                            "SQUARED OFF AND KEPT AS PROFILE/AVATAR.PNG"
-                        } else {
-                            "PICK ONE FROM ANYWHERE ON THIS MACHINE"
-                        };
-                        self.fonts.draw(scene, dim, bx, y + self.px(14.0), words);
-                        let word = if self.avatar.is_some() { "CHOOSE ANOTHER" } else { "CHOOSE A PICTURE" };
-                        let fw = self.fonts.measure(strong, word) + self.px(24.0);
-                        self.me_button(scene, r.right() - pad - fw, y + self.px(18.0), word, false, CardHit::PickPicture);
+                        self.me_button(scene, bx, y + self.px(18.0), "CHANGE PHOTO", false, CardHit::PickPicture);
                     }
                     Face::Initial => {
-                        for l in crate::reader::wrap(&self.fonts, dim, "THE FIRST LETTER OF YOUR NAME, IN THE SPACE'S SIGNAL", bw) {
-                            self.fonts.draw(scene, dim, bx, y + self.px(14.0), &l);
-                            y += self.px(15.0);
+                        for line in crate::reader::wrap(&self.fonts, note, "Your initial updates when you change your name.", bw) {
+                            self.fonts.draw(scene, note, bx, y + self.px(16.0), &line);
+                            y += self.px(18.0);
                         }
                     }
                 }
-                let mut x = bx;
-                x += self.me_button(scene, x, foot_base, if editing { "SAVE" } else { "NEXT" }, true, CardHit::Next) + self.px(10.0);
-                self.me_button(scene, x, foot_base, "BACK", false, CardHit::Back);
-            }
-            Some(Step::Device) => {
-                self.me_title(scene, strong, bx, y + self.px(8.0), "THIS DEVICE");
-                y += self.px(22.0);
-                y = self.me_input(scene, bx, y, bw, "a name for this machine");
-                for l in crate::reader::wrap(&self.fonts, dim, "SYNC NAMES WHAT THIS MACHINE WROTE BY IT · IT NEVER SYNCS ITSELF", bw) {
-                    self.fonts.draw(scene, dim, bx, y + self.px(18.0), &l);
-                    y += self.px(15.0);
-                }
-                let mut x = bx;
-                x += self.me_button(scene, x, foot_base, if editing { "SAVE" } else { "NEXT" }, true, CardHit::Next) + self.px(10.0);
-                self.me_button(scene, x, foot_base, "BACK", false, CardHit::Back);
+                let primary = if self.me_card.photo_focus { "CHOOSE PHOTO" } else if editing { "SAVE" } else { "NEXT" };
+                let width = self.me_button(scene, bx, foot_base, primary, true, CardHit::Next);
+                self.me_button(scene, bx + width + self.px(10.0), foot_base, if editing { "CANCEL" } else { "BACK" }, false, CardHit::Back);
             }
             Some(Step::Sync) => {
-                self.me_title(scene, strong, bx, y + self.px(8.0), "WHERE IT LIVES");
-                y += self.px(22.0);
+                self.me_title(scene, title, bx, y + title.px, "Where to keep your profile");
+                y += title.px + self.px(if large { 22.0 } else { 12.0 });
                 // Three tiles: here, a folder you sync, a private repo.
                 let tw = ((bw - 2.0 * self.px(10.0)) / 3.0).floor();
                 let th = self.px(74.0);
                 let picked = self.me_card.way;
                 let tiles: [(u8, &str, &str, (&'static str, &'static str)); 3] = [
-                    (0, "HERE", "nothing leaves", icons::EYE_SLASH),
-                    (1, "A FOLDER", "one you sync", icons::FOLDER_SIMPLE),
-                    (2, "A REPO", "on a forge", icons::GITHUB),
+                    (0, "Local", "This device", icons::EYE_SLASH),
+                    (1, "Folder", "Cloud sync", icons::FOLDER_SIMPLE),
+                    (2, "Git", "Private repo", icons::GITHUB),
                 ];
                 for (k, word, sub, icon) in tiles {
                     let tx = bx + k as f32 * (tw + self.px(10.0));
@@ -1628,10 +1984,11 @@ impl App {
                     let on = matches!((picked, k), (Way::Here, 0) | (Way::Folder, 1) | (Way::Forge, 2));
                     scene.rect(Rect::new(tr.x + self.px(3.0), tr.y + self.px(3.0), tr.w, tr.h), if on { ink } else { fade(ink, 0.25) });
                     scene.rect(tr, t.paper);
-                    scene.outline(tr, self.px(if on { m::FLOATING } else { m::HAIRLINE }), ink);
+                    if on || tr.contains(self.mouse.0, self.mouse.1) { scene.rect(tr, t.tint); }
+                    scene.outline(tr, self.px(if on { m::STRUCTURE } else { m::HAIRLINE }), ink);
                     let isz = self.px(16.0);
                     self.fonts.draw_icon(scene, icon, isz, tr.x + self.px(10.0), tr.y + self.px(10.0), if on { self.surface.signal } else { t.dim });
-                    self.fonts.draw(scene, Style { color: if on { ink } else { t.dim }, ..strong }, tr.x + self.px(10.0), tr.y + self.px(44.0), word);
+                    self.fonts.draw(scene, ui_strong, tr.x + self.px(10.0), tr.y + self.px(44.0), word);
                     let small = Style { px: self.px(9.5), ..dim };
                     let sw = self.fit(small, sub, tw - self.px(16.0));
                     self.fonts.draw(scene, small, tr.x + self.px(10.0), tr.y + self.px(60.0), &sw);
@@ -1639,49 +1996,49 @@ impl App {
                 }
                 y += th + self.px(14.0);
                 let words = match picked {
-                    Way::Here => "A FOLDER ON THIS MACHINE · NO ACCOUNT, NO SERVER, NOTHING SENT",
-                    Way::Folder => "ICLOUD, ONEDRIVE, DROPBOX, SYNCTHING, A STICK · SEALED WITH A KEY YOU COPY",
-                    Way::Forge => "GITHUB · FORGEJO · GITEA · GITLAB · NUS MAKES NUS-PROFILE, PRIVATE · SEALED",
+                    Way::Here => "Keep your profile on this device. You can set up sync later in Settings.",
+                    Way::Folder => "Choose a folder you already sync, such as iCloud Drive or Dropbox. Use your key to connect another device.",
+                    Way::Forge => "Sync an encrypted profile through a private repository on GitHub, GitLab, Forgejo or Gitea.",
                 };
-                for l in crate::reader::wrap(&self.fonts, dim, words, bw) {
-                    self.fonts.draw(scene, dim, bx, y + self.px(12.0), &l);
-                    y += self.px(15.0);
+                for l in crate::reader::wrap(&self.fonts, note, words, bw) {
+                    self.fonts.draw(scene, note, bx, y + self.px(14.0), &l);
+                    y += self.px(18.0);
                 }
                 let mut x = bx;
                 x += self.me_button(scene, x, foot_base, if picked == Way::Here { "KEEP IT HERE" } else { "NEXT" }, true, CardHit::Next) + self.px(10.0);
-                if !editing && !has_me && !self.me_card.first {
+                if !editing && !has_me && !self.me_card.first && bw >= self.px(340.0) {
                     x += self.me_button(scene, x, foot_base, "NOT NOW", false, CardHit::NotNow) + self.px(10.0);
                 }
                 self.me_button(scene, x, foot_base, "BACK", false, CardHit::Back);
             }
             Some(Step::Folder) => {
-                self.me_title(scene, strong, bx, y + self.px(8.0), "THE FOLDER THAT TRAVELS");
-                y += self.px(22.0);
-                y = self.me_input(scene, bx, y, bw, "a path your OS already syncs");
-                for l in crate::reader::wrap(&self.fonts, dim, "SEALED FILES PER DEVICE LAND THERE · CTRL+V PASTES · NEXT: THE KEY", bw) {
-                    self.fonts.draw(scene, dim, bx, y + self.px(18.0), &l);
-                    y += self.px(15.0);
+                self.me_title(scene, title, bx, y + title.px, "Choose a sync folder");
+                y += title.px + self.px(if large { 24.0 } else { 12.0 });
+                y = self.me_input(scene, bx, y, bw, "Folder path");
+                for l in crate::reader::wrap(&self.fonts, note, "Paste a folder path. Next, set up your encryption key.", bw) {
+                    self.fonts.draw(scene, note, bx, y + self.px(21.0), &l);
+                    y += self.px(18.0);
                 }
                 let mut x = bx;
                 x += self.me_button(scene, x, foot_base, "NEXT", true, CardHit::Next) + self.px(10.0);
                 self.me_button(scene, x, foot_base, "BACK", false, CardHit::Back);
             }
             Some(Step::Forge) => {
-                self.me_title(scene, strong, bx, y + self.px(8.0), "WHICH FORGE");
-                y += self.px(22.0);
+                self.me_title(scene, title, bx, y + title.px, "Choose your Git host");
+                y += title.px + self.px(if large { 22.0 } else { 12.0 });
                 // Four chips.
                 let picked = self.me_card.forge;
                 let mut x = bx;
                 for (k, kind) in crate::forge::Kind::ALL.iter().enumerate() {
                     let on = *kind == picked;
-                    let w = self.fonts.measure(label, kind.name()) + self.px(20.0);
+                    let w = ((bw - self.px(24.0)) / 4.0).floor();
                     let chip = Rect::new(x, y, w, self.px(m::LABEL_PX) + self.px(14.0));
                     if on {
                         scene.rect(chip, ink);
                     } else {
                         scene.outline(chip, self.px(m::HAIRLINE), ink);
                     }
-                    self.fonts.draw(scene, Style { color: if on { self.on_fill(ink) } else { ink }, ..label }, x + self.px(10.0), chip.y + chip.h / 2.0 + self.px(4.0), kind.name());
+                    self.fonts.draw(scene, Style { color: if on { self.on_fill(ink) } else { ink }, ..label }, x + ((w - self.fonts.measure(label, kind.name())) * 0.5).round(), chip.y + chip.h / 2.0 + self.px(4.0), kind.name());
                     self.me_card.hits.push((chip, CardHit::ForgeKind(k as u8)));
                     x += w + self.px(8.0);
                 }
@@ -1700,8 +2057,8 @@ impl App {
                     }
                     let mut x = bx;
                     if signin {
-                        x += self.me_button(scene, x, foot_base, "SIGN IN WITH GITHUB", true, CardHit::ForgeSignIn) + self.px(10.0);
-                        x += self.me_button(scene, x, foot_base, "A TOKEN", false, CardHit::ForgeToken) + self.px(10.0);
+                        x += self.me_button(scene, x, foot_base, "SIGN IN", true, CardHit::ForgeSignIn) + self.px(10.0);
+                        x += self.me_button(scene, x, foot_base, "TOKEN", false, CardHit::ForgeToken) + self.px(10.0);
                     } else {
                         x += self.me_button(scene, x, foot_base, "USE A TOKEN", true, CardHit::ForgeToken) + self.px(10.0);
                     }
@@ -1724,8 +2081,8 @@ impl App {
                 y = self.me_found_rows(scene, bx, y, bw, &host);
                 self.me_title(scene, strong, bx, y + self.px(8.0), &format!("{}A {} TOKEN", if self.me_found_any(&host) { "OR " } else { "" }, kind.name().to_uppercase()));
                 y += self.px(22.0);
-                y = self.me_input(scene, bx, y, bw, "paste it · ctrl+v");
-                let hint = format!("{} · IT STAYS IN PROFILE/SYNC, NEVER IN A URL OR ON THE CARRIER", kind.token_hint()).to_uppercase();
+                y = self.me_input(scene, bx, y, bw, "Paste your access token");
+                let hint = format!("{}. Your token stays on this device.", kind.token_hint());
                 for l in crate::reader::wrap(&self.fonts, dim, &hint, bw) {
                     self.fonts.draw(scene, dim, bx, y + self.px(18.0), &l);
                     y += self.px(15.0);
@@ -1749,18 +2106,17 @@ impl App {
                         self.fonts.draw_icon(scene, icons::GITHUB, isz, bx, y, self.surface.signal);
                         self.me_title(scene, head, bx + isz + self.px(12.0), y + self.px(16.0), "Enter this code on GitHub");
                         y += self.px(36.0);
-                        let code = Style { font: self.f.strong, px: self.px(28.0), color: ink, tracking: self.px(2.0) };
+                        let code = Style { font: self.f.strong, px: self.px(if bw < self.px(340.0) { 19.0 } else { 28.0 }), color: ink, tracking: self.px(2.0) };
                         let cw = self.fonts.measure(code, user_code);
                         let cr = Rect::new(bx, y, cw + self.px(28.0), self.px(44.0));
                         scene.rect(Rect::new(cr.x + self.px(3.0), cr.y + self.px(3.0), cr.w, cr.h), ink);
                         scene.rect(cr, t.paper);
                         scene.outline(cr, self.px(m::STRUCTURE), ink);
                         self.fonts.draw(scene, code, cr.x + self.px(14.0), cr.y + self.px(31.0), user_code);
-                        let cbw = self.fonts.measure(strong, "COPY") + self.px(24.0);
                         self.me_button(scene, cr.right() + self.px(12.0), cr.y + self.px(29.0), "COPY", false, CardHit::CopyCode);
-                        let _ = cbw;
                         y += self.px(44.0) + self.px(12.0);
-                        self.fonts.draw(scene, dim, bx, y + self.px(12.0), &format!("{} · NUS WAITS HERE", uri.trim_start_matches("https://").to_uppercase()));
+                        let url = self.fit(dim, uri.trim_start_matches("https://"), bw);
+                        self.fonts.draw(scene, dim, bx, y + self.px(12.0), &url);
                         self.dirty = true;
                     }
                     Phase::Verifying => {
@@ -1777,8 +2133,10 @@ impl App {
                         self.fonts.draw_icon(scene, icons::CHECK, isz, bx, y, self.surface.signal);
                         self.me_title(scene, head, bx + isz + self.px(12.0), y + self.px(16.0), &format!("{} · {}/{}", f.kind.name(), f.user, f.repo));
                         y += self.px(34.0);
-                        self.fonts.draw(scene, ui, bx, y + self.px(12.0), "Private, and empty until the first sync. Next, the key");
-                        self.fonts.draw(scene, ui, bx, y + self.px(31.0), "that seals what goes there.");
+                        for line in crate::reader::wrap(&self.fonts, ui, "Your private repository is ready. Next, choose the key that encrypts your profile.", bw) {
+                            self.fonts.draw(scene, ui, bx, y + self.px(12.0), &line);
+                            y += self.px(19.0);
+                        }
                     }
                     Phase::Failed(e) => {
                         self.fonts.draw_icon(scene, icons::WARNING, isz, bx, y, self.surface.signal);
@@ -1799,12 +2157,12 @@ impl App {
                 self.me_button(scene, x, foot_base, "BACK", false, CardHit::Back);
             }
             Some(Step::Key) => {
-                self.me_title(scene, strong, bx, y + self.px(8.0), "THE KEY THAT SEALS IT");
-                y += self.px(22.0);
+                self.me_title(scene, title, bx, y + title.px, "Set up your sync key");
+                y += title.px + self.px(if large { 22.0 } else { 12.0 });
                 // Two chips: the first device makes one; the next joins with the word.
                 let mode = self.me_card.key_mode;
                 let mut x = bx;
-                for (k, word) in [(0u8, "THE FIRST DEVICE · MAKE ONE"), (1u8, "I HAVE THE WORD")] {
+                for (k, word) in [(0u8, "NEW KEY"), (1u8, "USE MY KEY")] {
                     let on = mode == k;
                     let w = self.fonts.measure(label, word) + self.px(20.0);
                     let chip = Rect::new(x, y, w, self.px(m::LABEL_PX) + self.px(14.0));
@@ -1820,14 +2178,17 @@ impl App {
                 y += self.px(m::LABEL_PX) + self.px(14.0) + self.px(14.0);
                 if mode == 1 {
                     y = self.me_input(scene, bx, y, bw, "nus5-…");
-                    for l in crate::reader::wrap(&self.fonts, dim, "THE WORD FROM THE OTHER DEVICE · ITS CARD SHOWS IT UNDER THE KEY", bw) {
+                    let help = if self.me_card.input.is_empty() || self.me_card.valid() {
+                        "Paste the sync key from your other device."
+                    } else { "Check your key. It should start with nus5-." };
+                    for l in crate::reader::wrap(&self.fonts, dim, help, bw) {
                         self.fonts.draw(scene, dim, bx, y + self.px(18.0), &l);
                         y += self.px(15.0);
                     }
                 } else {
                     let word = if self.me_card.made_key.is_empty() { crate::syncui::key().map(|k| nus_sync::encode_key(&k)).unwrap_or_default() } else { self.me_card.made_key.clone() };
                     if word.is_empty() {
-                        for l in crate::reader::wrap(&self.fonts, ui, "DONE makes it: 32 random bytes, shown once as a word to copy to the next device. It never leaves your devices.", bw) {
+                        for l in crate::reader::wrap(&self.fonts, ui, "Create a key to encrypt your profile. Save a copy before connecting another device.", bw) {
                             self.fonts.draw(scene, ui, bx, y + self.px(14.0), &l);
                             y += self.px(19.0);
                         }
@@ -1839,20 +2200,20 @@ impl App {
                         }
                         let cw2 = self.fonts.measure(strong, "COPY") + self.px(24.0);
                         self.me_button(scene, r.right() - pad - cw2, y - self.px(2.0), "COPY", false, CardHit::CopyKey);
-                        for l in crate::reader::wrap(&self.fonts, dim, "COPY IT TO THE NEXT DEVICE · IT IS IN PROFILE/SYNC/KEY", bw - self.px(70.0)) {
+                        for l in crate::reader::wrap(&self.fonts, dim, "Keep this key somewhere safe. You’ll need it on your next device.", bw - self.px(70.0)) {
                             self.fonts.draw(scene, dim, bx, y + self.px(14.0), &l);
                             y += self.px(15.0);
                         }
                     }
                 }
                 let mut x = bx;
-                x += self.me_button(scene, x, foot_base, "DONE", true, CardHit::Next) + self.px(10.0);
+                let make = mode == 0 && self.me_card.made_key.is_empty() && crate::syncui::key().is_none();
+                x += self.me_button(scene, x, foot_base, if make { "CREATE KEY" } else { "CONTINUE" }, true, CardHit::Next) + self.px(10.0);
                 self.me_button(scene, x, foot_base, "BACK", false, CardHit::Back);
             }
             Some(Step::Terms) => {
-                let title = Style { font: self.f.serif, px: self.px(if roomy { 26.0 } else { 20.0 }), color: ink, tracking: 0.0 };
-                self.me_title(scene, title, bx, y + self.px(20.0), "The fine print");
-                y += self.px(38.0);
+                self.me_title(scene, title, bx, y + title.px, "Privacy and terms");
+                y += title.px + self.px(14.0);
                 // Three tabs: privacy, terms, licenses.
                 let mut tx = bx;
                 for (k, word) in ["PRIVACY", "TERMS", "LICENSES"].iter().enumerate() {
@@ -1865,14 +2226,19 @@ impl App {
                     tx += tw + self.px(8.0);
                 }
                 y += self.px(36.0);
-                let (lead, lines) = fine_print(self.me_card.terms_tab);
+                let (lead, mut lines) = fine_print(self.me_card.terms_tab);
+                // On a short screen scroll the summary with the document.
+                let lead = if foot_base - y < self.px(205.0) {
+                    lines.insert(0, lead.to_string());
+                    ""
+                } else { lead };
                 for l in crate::reader::wrap(&self.fonts, ui_strong, lead, bw) {
                     self.fonts.draw(scene, ui_strong, bx, y + self.px(12.0), &l);
                     y += self.px(19.0);
                 }
                 y += self.px(8.0);
                 // The document itself, scrolling in its own box.
-                let boxr = Rect::new(bx, y, bw, (foot_base - self.px(34.0) - y).max(self.px(60.0)));
+                let boxr = Rect::new(bx, y, bw, (foot_base - self.px(34.0) - y).max(self.px(30.0)));
                 scene.outline(boxr, self.px(m::HAIRLINE), t.dim);
                 let inner = Rect::new(boxr.x + self.px(12.0), boxr.y + self.px(4.0), boxr.w - self.px(24.0), boxr.h - self.px(8.0));
                 let body = Style { px: self.px(12.0), ..ui };
@@ -1885,7 +2251,8 @@ impl App {
                 let total = wrapped.len() as f32 * lh + self.px(16.0);
                 self.me_card.terms_reach = (total - inner.h).max(0.0);
                 self.me_card.terms_scroll = self.me_card.terms_scroll.min(self.me_card.terms_reach);
-                scene.layer(Some(inner));
+                let outer = scene.clip();
+                scene.layer(Some(outer.map_or(inner, |c| c.intersect(&inner))));
                 let mut ly = inner.y + self.px(16.0) - self.me_card.terms_scroll;
                 for l in &wrapped {
                     if ly > inner.y - lh && ly < inner.bottom() + lh {
@@ -1893,7 +2260,7 @@ impl App {
                     }
                     ly += lh;
                 }
-                scene.layer(None);
+                scene.layer(outer);
                 if self.me_card.terms_reach > 0.0 {
                     let k = self.me_card.terms_scroll / self.me_card.terms_reach;
                     let th = (inner.h * inner.h / total).max(self.px(24.0));
@@ -1913,24 +2280,14 @@ impl App {
                 let isz = self.px(22.0);
                 self.fonts.draw_icon(scene, icons::HAND_WAVING, isz, bx, y, self.surface.signal);
                 let head = Style { font: self.f.strong, px: self.px(15.0), color: ink, tracking: 0.0 };
-                let word = self.me.as_ref().map(|m| m.day_word()).unwrap_or_else(|| "day 1".into());
-                self.me_title(scene, head, bx + isz + self.px(12.0), y + self.px(16.0), &format!("{}. Everything here stays here.", word.caps()));
+                self.me_title(scene, head, bx + isz + self.px(12.0), y + self.px(16.0), "Your profile is ready.");
                 y += self.px(34.0);
-                let how = if self.sync_ready() {
-                    match crate::forge::load() {
-                        Some(f) if f.clone_url == self.behavior.sync_git => format!("Sealed and carried by {}.", f.word()),
-                        _ if !self.behavior.sync_folder.is_empty() => "Sealed and carried by your folder.".to_string(),
-                        _ => "Sealed and carried by your git remote.".to_string(),
-                    }
-                } else {
-                    "The avatar in the footer opens this card; MORE takes".to_string()
-                };
                 let words = if self.sync_ready() {
-                    format!("{how} The avatar in the footer opens this card; MORE takes you to the full page under settings.")
+                    "Sync is set up. Open Settings to manage your profile and connected devices."
                 } else {
-                    format!("{how} you to the full page under settings — profile, sync, and what lives in the folder.")
+                    "Your profile is on this device. Click your avatar to edit it or open Settings for more options."
                 };
-                for l in crate::reader::wrap(&self.fonts, ui, &words, bw) {
+                for l in crate::reader::wrap(&self.fonts, ui, words, bw) {
                     self.fonts.draw(scene, ui, bx, y + self.px(12.0), &l);
                     y += self.px(19.0);
                 }
@@ -1939,34 +2296,15 @@ impl App {
                 self.me_button(scene, x, foot_base, "MORE", false, CardHit::More);
             }
         }
-        let _ = (ui_strong, foot_base);
-        // A new step's body fades up band by band, top to bottom, about
-        // 30 ms apart, under its settling heading; the buttons come last.
-        if self.me_card.step_at.is_some() {
-            let top = r.y + head_h + self.px(if roomy { 60.0 } else { 30.0 });
-            let band = self.px(32.0);
-            let left = r.x + rail_w;
-            // However tall the step, the last band (the buttons) starts by
-            // 180 ms: about 30 ms apart on a short step, closer on a tall one.
-            let bands = ((r.bottom() - top) / band).ceil().max(1.0);
-            let gap = (180.0 / bands).min(30.0);
-            let mut k = 0;
-            let mut by = top;
-            let mut showing = false;
-            while by < r.bottom() {
-                let p = self.me_since(gap * k as f32, 160.0);
-                let veil = 1.0 - (1.0 - (1.0 - p).powi(2));
-                if veil > 0.001 {
-                    let hgt = band.min(r.bottom() - by);
-                    scene.rect(Rect::new(left + self.px(1.0), by, r.right() - left - self.px(2.0), hgt), fade(t.paper, veil * a));
-                    showing = true;
-                }
-                by += band;
-                k += 1;
-            }
-            if showing {
-                self.dirty = true;
-            }
+        self.me_position_ime();
+        if large && self.me_card.valid() && matches!(step, Some(Step::Hello | Step::Name | Step::Device | Step::Face | Step::Sync | Step::Folder)) {
+            let hint = match step {
+                Some(Step::Sync | Step::Face) => "Tab to choose · Enter to continue",
+                _ => "Enter to continue",
+            };
+            let x = bx + bw - self.fonts.measure(dim, hint);
+            let fits = self.me_card.hits.iter().all(|(r, _)| !r.contains(r.x + r.w * 0.5, foot_base) || r.right() + self.px(12.0) < x);
+            if fits { self.fonts.draw(scene, dim, x, foot_base, hint); }
         }
         scene.hline(r.x, r.bottom() - foot_h, r.w, self.px(m::HAIRLINE), t.tint);
         scene.layer(None);
@@ -1980,6 +2318,56 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn key(logical_key: WKey) -> crate::app::KeyIn {
+        crate::app::KeyIn {
+            physical_key: winit::keyboard::PhysicalKey::Unidentified(winit::keyboard::NativeKeyCode::Unidentified),
+            logical_key, text: None, state: ElementState::Pressed, repeat: false,
+        }
+    }
+
+    #[test]
+    fn name_starts_selected_and_can_be_edited_in_place() {
+        let mut card = MeCard { step: Some(Step::Name), ..Default::default() };
+        card.seed("suggestion".into());
+        let plain = winit::keyboard::ModifiersState::empty();
+        card.edit(&key(WKey::Character("Zo".into())), plain);
+        assert_eq!(card.input, "Zo");
+        card.edit(&key(WKey::Named(NamedKey::ArrowLeft)), plain);
+        card.edit(&key(WKey::Character("é".into())), plain);
+        assert_eq!(card.input, "Zéo");
+        card.seed("   ".into());
+        assert!(!card.valid());
+        assert_eq!(initial_for("  élodie"), "É");
+    }
+
+    #[test]
+    fn picker_handles_compound_emoji_search_and_cancellation() {
+        let mut card = MeCard { step: Some(Step::Face), ..Default::default() };
+        let plain = winit::keyboard::ModifiersState::empty();
+        card.choose_emoji("🙂".into());
+        for emoji in ["👩🏾‍💻", "🇨🇦", "👩‍👧‍👧", "🌈"] {
+            card.open_emoji();
+            for ch in emoji.chars() {
+                card.picker_key(&key(WKey::Character(ch.to_string().into())), plain);
+            }
+            assert_eq!(card.input, emoji);
+            card.picker_key(&key(WKey::Named(NamedKey::Enter)), plain);
+            assert_eq!(card.face, Face::Emoji(emoji.into()));
+            assert!(card.picker.is_none());
+        }
+        card.open_emoji();
+        card.picker_key(&key(WKey::Character("zzzz".into())), plain);
+        card.picker_key(&key(WKey::Named(NamedKey::Enter)), plain);
+        assert!(card.picker.is_some());
+        card.picker_key(&key(WKey::Named(NamedKey::Escape)), plain);
+        assert_eq!(card.face, Face::Emoji("🌈".into()));
+        assert_eq!(card.input, "🌈");
+        card.open_emoji();
+        card.picker_key(&key(WKey::Character("MOON".into())), plain);
+        card.picker_key(&key(WKey::Named(NamedKey::Enter)), plain);
+        assert_eq!(card.face, Face::Emoji("🌙".into()));
+    }
 
     #[test]
     fn civil_dates_round_trip() {

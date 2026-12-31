@@ -25,7 +25,13 @@ impl Target {
 
     fn enabled(self, app: &App, command: Command) -> bool {
         self.accepts(command) && match self {
-            Self::Main | Self::Hatch => app.command_enabled(command),
+            Self::Main => app.command_enabled(command),
+            Self::Hatch => app.hatch_accepts_input() && match command {
+                Command::Quit | Command::CloseWindow | Command::CloseTab | Command::Minimize |
+                Command::Hatch | Command::NewShell | Command::NewWindow | Command::NewPrivateWindow => true,
+                Command::PreviousTab | Command::NextTab => app.hatch_state.work.iter().any(|row| row.target.window != 0),
+                _ => !app.hatch_state.overview && app.hatch_tab().is_some() && app.command_enabled(command),
+            },
             Self::Little => matches!(command, Command::Quit | Command::CloseTab | Command::CloseWindow | Command::Minimize)
                 || app.little.as_ref().is_some_and(|l| !l.document_blocked()),
             Self::Pip => true,
@@ -37,7 +43,18 @@ impl Target {
         match self {
             Self::Pip => app.close_pip(),
             Self::Little => app.little_command(command),
-            Self::Hatch => { app.in_hatch(|a| a.application_command(command)); }
+            Self::Hatch => {
+                use crate::hatch::Hit;
+                if !self.enabled(app, command) { return; }
+                match command {
+                    Command::Hatch | Command::CloseWindow | Command::CloseTab | Command::Minimize => app.hide_hatch(),
+                    Command::NewShell => app.hatch_click(Hit::New),
+                    Command::NextTab => app.hatch_click(Hit::Next),
+                    Command::PreviousTab => app.hatch_click(Hit::Previous),
+                    Command::Quit | Command::NewWindow | Command::NewPrivateWindow => app.application_command(command),
+                    _ => { app.in_hatch(|a| a.application_command(command)); }
+                }
+            }
             Self::Main => app.application_command(command),
         }
     }
@@ -228,9 +245,17 @@ impl NativeMenu {
 impl App {
     pub(crate) fn command_enabled(&self, command:Command)->bool {
         if crate::private::enabled() && matches!(command, Command::Settings | Command::NewShell | Command::History | Command::Hatch) { return false; }
+        if self.me_card.open && !self.hatch.as_ref().is_some_and(|h| h.window.has_focus()) {
+            return match command {
+                Command::Quit | Command::Minimize | Command::CloseWindow => true,
+                Command::Paste => self.me_card.typing(),
+                Command::Cut | Command::Copy | Command::SelectAll => self.me_card.typing() && !self.me_card.input.is_empty(),
+                _ => false,
+            };
+        }
         let index=if self.hatch.as_ref().is_some_and(|h|h.window.has_focus()) {self.hatch_tab().unwrap_or(self.active)} else {self.active};
         let pane=self.settings_view.as_ref().or_else(|| self.tabs.get(index).map(|t|t.focused_ref()));
-        let field=self.palette.is_some() || matches!(pane,Some(Pane::Home(_)));
+        let field=self.palette.is_some() || self.board_editing() || matches!(pane,Some(Pane::Home(_)));
         match command {
             Command::Reload|Command::HardReload|Command::Devtools=>matches!(pane,Some(Pane::Web(_))),
             Command::History=>matches!(pane,Some(Pane::Term(_))),
@@ -297,7 +322,7 @@ impl App {
         // address being edited, the find bar, a page's own question. Those
         // get the chord as a key (below). ⌘C/⌘V in the address used to copy
         // from and paste into the page instead.
-        let field_has_keys = self.settings_view.is_some() || self.address.is_some() || self.find_bar.as_ref().is_some_and(|b| b.focused) || self.page_dialog_up();
+        let field_has_keys = self.me_card.open || self.board_focused() || self.settings_view.is_some() || self.address.is_some() || self.find_bar.as_ref().is_some_and(|b| b.focused) || self.page_dialog_up();
         if self.palette.is_none() && command!=Find && !field_has_keys {
             if let Some(Pane::Web(w))=self.tabs.get(self.active).map(|t|t.focused_ref()) {
                 let target=if w.focus_devtools{w.devtools.as_ref().unwrap_or(&w.tab)}else{&w.tab};
@@ -309,10 +334,10 @@ impl App {
         let saved=self.mods;
         let terminal=matches!(self.tabs.get(self.active).map(|t|t.focused_ref()),Some(Pane::Term(_)));
         self.mods=if cfg!(target_os="macos") {ModifiersState::SUPER} else {ModifiersState::CONTROL};
-        if command==Redo || (terminal&&!cfg!(target_os="macos")) {self.mods|=ModifiersState::SHIFT;}
+        if command==Redo || (terminal&&!self.me_card.open&&!cfg!(target_os="macos")) {self.mods|=ModifiersState::SHIFT;}
         let ev=KeyIn{physical_key:PhysicalKey::Code(code),logical_key:Key::Character(text.into()),text:None,state:winit::event::ElementState::Pressed,repeat:false};
         // Editors need their standard editing chord before global app chords.
-        if !(self.settings_view.is_none() && self.palette.is_none() && self.editor_key(&ev)) {self.key_in(&ev);}
+        if !(!self.me_card.open && !self.board_focused() && self.settings_view.is_none() && self.palette.is_none() && self.editor_key(&ev)) {self.key_in(&ev);}
         self.mods=saved;
     }
 }

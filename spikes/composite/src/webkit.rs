@@ -264,7 +264,7 @@ pub use imp::*;
 mod imp {
     use objc2::rc::Retained;
     use objc2::runtime::{AnyClass, AnyObject, NSObject, NSObjectProtocol};
-    use objc2::{define_class, msg_send, MainThreadMarker, MainThreadOnly};
+    use objc2::{define_class, msg_send, DefinedClass, MainThreadMarker, MainThreadOnly};
     use objc2_app_kit::{NSResponder, NSTrackingArea, NSView};
     use objc2_foundation::{NSArray, NSDictionary, NSError, NSHTTPCookie, NSPoint, NSRect, NSSize, NSString, NSURL, NSURLRequest};
     use objc2_web_kit::{WKUserScript, WKUserScriptInjectionTime, WKWebView, WKWebViewConfiguration};
@@ -296,6 +296,24 @@ mod imp {
             #[unsafe(method(hitTest:))]
             fn hit_test(&self, _point: NSPoint) -> *mut NSView {
                 std::ptr::null_mut()
+            }
+        }
+    );
+
+    define_class!(
+        // SAFETY: AppKit owns dispatch on the main thread. The flag only
+        // affects hit testing while the page is visible under Settings.
+        #[unsafe(super(NSView, NSResponder, NSObject))]
+        #[thread_kind = MainThreadOnly]
+        #[name = "NusPageClip"]
+        #[ivars = Cell<bool>]
+        struct PageClip;
+        impl PageClip {
+            #[unsafe(method(hitTest:))]
+            fn hit_test(&self, point: NSPoint) -> *mut NSView {
+                if self.ivars().get() { return std::ptr::null_mut(); }
+                // SAFETY: forward NSView's original selector and arguments.
+                unsafe { msg_send![super(self), hitTest: point] }
             }
         }
     );
@@ -360,7 +378,7 @@ mod imp {
         view: Retained<WKWebView>,
         /// The view's parent: as big as the part of the page nus's own
         /// drawing isn't over (a sliding sidebar), clipping the rest away.
-        clip: Retained<NSView>,
+        clip: Retained<PageClip>,
         /// The window view it belongs in (and comes back to after picture
         /// in picture).
         home: Retained<NSView>,
@@ -414,7 +432,8 @@ mod imp {
                 let view = WKWebView::initWithFrame_configuration(WKWebView::alloc(mtm), frame, &config);
                 view.setAllowsBackForwardNavigationGestures(true);
                 view.setInspectable(true);
-                let clip = NSView::initWithFrame(NSView::alloc(mtm), frame);
+                let allocated = PageClip::alloc(mtm).set_ivars(Cell::new(false));
+                let clip: Retained<PageClip> = msg_send![super(allocated), initWithFrame: frame];
                 clip.setClipsToBounds(true);
                 clip.setHidden(true);
                 clip.addSubview(&view);
@@ -498,7 +517,7 @@ mod imp {
                 return None;
             }
             let parent = unsafe { self.view.superview() }?;
-            (Retained::as_ptr(&parent) == Retained::as_ptr(&self.clip)).then(|| self.home.clone())
+            (Retained::as_ptr(&parent) == Retained::as_ptr(&self.clip).cast()).then(|| self.home.clone())
         }
 
         /// Lay the page over `page`, showing only `shown` of it (physical
@@ -527,6 +546,8 @@ mod imp {
                 self.view.setFrame(inner);
             }
         }
+
+        pub fn set_preview(&self, preview: bool) { self.clip.ivars().set(preview); }
 
         pub fn show(&self, on: bool) {
             let Some(home) = self.at_home() else { return };
@@ -796,6 +817,7 @@ mod imp {
         pub fn tend(&self) {}
         pub fn load(&self, _url: &str) {}
         pub fn place(&self, _page: nus_render::Rect, _shown: nus_render::Rect) {}
+        pub fn set_preview(&self, _preview: bool) {}
         pub fn show(&self, _on: bool) {}
         pub fn visible_at_home(&self) -> bool { false }
         pub fn rehome(&mut self, _window: &winit::window::Window) -> bool { false }

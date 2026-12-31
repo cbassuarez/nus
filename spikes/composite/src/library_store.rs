@@ -57,6 +57,39 @@ pub struct Entry {
     #[serde(flatten)] pub extra: BTreeMap<String, serde_json::Value>,
 }
 
+/// Query parameters that only say where a link was followed from.
+const TRACKING: &[&str] = &["fbclid", "gclid", "dclid", "msclkid", "mc_cid", "mc_eid", "igshid", "yclid", "ref_src", "_hsenc", "_hsmi"];
+
+/// The address two saves of one page share: the host lowercased and
+/// without `www.`, no default port, no tracking parameters, no empty
+/// query or fragment, no trailing slash on a path. Anything that isn't an
+/// http(s) URL is its own canonical form. Only used to compare; the
+/// stored source stays exactly as it was given.
+pub fn canon(source: &str) -> String {
+    let Ok(mut u) = url::Url::parse(source.trim()) else { return source.to_string() };
+    if !matches!(u.scheme(), "http" | "https") { return source.to_string(); }
+    if let Some(host) = u.host_str().map(|h| h.trim_start_matches("www.").to_string()) {
+        if u.set_host(Some(&host)).is_err() { return source.to_string(); }
+    }
+    let kept: Vec<(String, String)> = u
+        .query_pairs()
+        .filter(|(k, _)| !k.starts_with("utm_") && !TRACKING.contains(&k.as_ref()))
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    if kept.is_empty() {
+        u.set_query(None);
+    } else {
+        u.query_pairs_mut().clear().extend_pairs(kept);
+    }
+    if u.fragment() == Some("") { u.set_fragment(None); }
+    let path = u.path().to_string();
+    if path.len() > 1 && path.ends_with('/') { u.set_path(path.trim_end_matches('/')); }
+    let mut out = u.to_string();
+    // `https://example.org/` and `https://example.org` are one page.
+    if u.path() == "/" && u.query().is_none() && u.fragment().is_none() { out.pop(); }
+    out
+}
+
 pub fn id(source: &str) -> String {
     // The ORIGINAL library identifier, retained for existing personal entries.
     let mut a = 0xcbf29ce484222325u64;
@@ -186,7 +219,7 @@ impl Store {
         if e.id != key { return Err(invalid("Library identifier does not match its filename")); }
         Ok(e)
     }
-    fn write(&self, e: &mut Entry) -> io::Result<()> {
+    fn encode_revision(&self, e: &mut Entry) -> io::Result<Vec<u8>> {
         check_entry(e)?;
         e.schema = 1;
         e.revision = e.revision.checked_add(1).ok_or_else(|| invalid("Library revision overflow"))?;
@@ -195,6 +228,10 @@ impl Store {
         #[cfg(test)] if self.fail_record_write {
             return Err(io::Error::other("injected failure before record replacement"));
         }
+        Ok(bytes)
+    }
+    fn write(&self, e: &mut Entry) -> io::Result<()> {
+        let bytes = self.encode_revision(e)?;
         atomic(&self.path(&e.id)?, &bytes, false)
     }
     pub fn list(&self) -> io::Result<(BTreeMap<String, Entry>, Vec<String>)> {
@@ -229,8 +266,8 @@ impl Store {
         let _lock = self.lock()?;
         let (entries,errors)=self.list()?;
         if !errors.is_empty(){return Err(invalid("Unreadable library records; save was not applied"));}
-        let canon=crate::keep::canon(source);
-        if let Some(mut existing)=entries.into_values().find(|e|(e.source==source || crate::keep::canon(&e.source)==canon) && e.container==container) {
+        let canonical = canon(source);
+        if let Some(mut existing)=entries.into_values().find(|e|(e.source==source || canon(&e.source)==canonical) && e.container==container) {
             if existing.deleted {existing.deleted=false;existing.capture=None;self.write(&mut existing)?;}
             return Ok((existing,false));
         }
@@ -436,11 +473,11 @@ impl Store {
     /// but not put on the reading list. A removed item comes back, kept.
     pub fn keep(&self, source: &str, title: &str, container: Option<String>, now: u64) -> io::Result<(Entry, bool)> {
         if source.is_empty() || source.len() > 16384 || title.len() > 8192 { return Err(invalid("Invalid kept source or title")); }
-        let canon = crate::keep::canon(source);
+        let canonical = canon(source);
         let _lock = self.lock()?;
         let (entries, errors) = self.list()?;
         if !errors.is_empty() { return Err(invalid("Unreadable library records; nothing was kept")); }
-        if let Some(mut e) = entries.into_values().find(|e| (e.source == source || crate::keep::canon(&e.source) == canon) && e.container == container) {
+        if let Some(mut e) = entries.into_values().find(|e| (e.source == source || canon(&e.source) == canonical) && e.container == container) {
             if !e.deleted { return Ok((e, false)); }
             e.deleted = false; e.capture = None; e.reading = Some(false);
             self.write(&mut e)?;
@@ -456,6 +493,79 @@ impl Store {
         self.write(&mut e)?;
         Ok((e, true))
     }
+    /// Import a sidebar snapshot into kept collections. One locked scan for
+    /// the whole export, one revision per changed record. The sidebar file
+    /// stays intact until this succeeds, so retrying a partial write is safe.
+    pub(crate) fn file_links(&self, rows: Vec<(String, String, String)>, now: u64) -> io::Result<Vec<Entry>> {
+        use std::collections::{BTreeSet, HashMap};
+        let _lock = self.lock()?;
+        let (mut entries, errors) = self.list()?;
+        if !errors.is_empty() {
+            return Err(invalid("Unreadable library records. Your sidebar links are still saved."));
+        }
+        let mut by_source = HashMap::new();
+        // Prefer live records to a tombstone for another spelling of a URL.
+        for e in entries.values().filter(|e| e.container.is_none()) {
+            let key = canon(&e.source);
+            let entry = by_source.entry(key).or_insert(e);
+            if entry.deleted && !e.deleted { *entry = e; }
+        }
+        let mut by_source: HashMap<_, _> = by_source.into_iter().map(|(key, e)| (key, e.id.clone())).collect();
+        let mut touched = BTreeSet::new();
+        let mut changed = BTreeSet::new();
+        let mut fresh = BTreeSet::new();
+        for (collection, source, title) in rows {
+            if source.is_empty() { return Err(invalid("Empty sidebar link")); }
+            let key = canon(&source);
+            let record = if let Some(existing) = by_source.get(&key) {
+                existing.clone()
+            } else {
+                if entries.len() >= MAX_ENTRIES { return Err(invalid("Library would exceed 20,000 records")); }
+                let mut record = id(&source);
+                while entries.contains_key(&record) { record = id(&token()?); }
+                entries.insert(record.clone(), Entry {
+                    id: record.clone(), source, title, saved: now, reading: Some(false), ..Default::default()
+                });
+                fresh.insert(record.clone());
+                by_source.insert(key, record.clone());
+                record
+            };
+            let e = entries.get_mut(&record).unwrap();
+            if e.deleted {
+                // A stale folder file arriving after a deletion is not an
+                // explicit Keep. Never bring a tombstoned record back here.
+                continue;
+            }
+            if !e.collections.contains(&collection) {
+                e.collections.push(collection);
+                changed.insert(record.clone());
+            }
+            touched.insert(record);
+        }
+        // Reject malformed inputs and overfull collections before any writes.
+        for key in &changed { check_entry(&entries[key])?; }
+        for key in changed {
+            let e = entries.get_mut(&key).unwrap();
+            if !fresh.contains(&key) {
+                self.write(e)?;
+                continue;
+            }
+            // The saved sidebar is the recovery source for newly created,
+            // link-only records. Publish each atomically without replacing
+            // anything, then sync the directory once for the batch. Existing
+            // records always retain their ordinary full durability path.
+            let bytes = self.encode_revision(e)?;
+            let mut tmp = tempfile::NamedTempFile::new_in(&self.root)?;
+            tmp.write_all(&bytes)?;
+            nus_compat::flush_batch_file(tmp.as_file())?;
+            tmp.persist_noclobber(self.path(&key)?).map_err(|e| e.error)?;
+        }
+        if !fresh.is_empty() { sync_dir(&self.root)?; }
+        // Other windows may have filed some of the same links while this
+        // worker was queued. Return those too, without rewriting them.
+        Ok(touched.into_iter().filter_map(|key| entries.remove(&key)).collect())
+    }
+
     /// Change a live record's roles under the writer lock: the record is
     /// reread, so a change made elsewhere since is kept, not overwritten.
     pub fn update(&self, key: &str, change: impl FnOnce(&mut Entry)) -> io::Result<Entry> {
@@ -778,6 +888,60 @@ mod tests {
         let p = Position {quote:"日本語".into(),before:"a ".into(),after:" b".into(),..Default::default()};
         assert_eq!(locate_quote("a 日本語 b", &p), Some(2));
     }
+    #[test]
+    fn filing_links_preserves_roles_containers_and_tombstones_and_retries_once() {
+        let (_t, s) = store();
+        let (reading, _) = s.save_link("https://example.test/read", "My title", None, 1).unwrap();
+        let reading = s.update(&reading.id, |e| {
+            e.collections.push("Original".into());
+            e.finished = true;
+            e.extra.insert("user_notes".into(), "My notes".into());
+        }).unwrap();
+        let (work, _) = s.keep("https://example.test/doc", "Work", Some("work".into()), 1).unwrap();
+        let (removed, _) = s.keep("https://example.test/gone", "Removed", None, 1).unwrap();
+        let removed = s.remove(&removed.id).unwrap();
+        let rows = vec![
+            ("Bookmarks".into(), "https://www.example.test/read/?utm_source=x".into(), "Changed".into()),
+            ("Bookmarks".into(), "https://example.test/doc".into(), "Document".into()),
+            ("Research".into(), "https://example.test/doc/".into(), "Other".into()),
+            ("Bookmarks".into(), "https://example.test/gone".into(), "Removed".into()),
+        ];
+        let result = s.file_links(rows.clone(), 2).unwrap();
+        assert_eq!(result.len(), 2);
+        let doc = result.iter().find(|e| e.title == "Document").unwrap();
+        assert_eq!(doc.collections, ["Bookmarks", "Research"]);
+        assert_eq!((doc.revision, doc.reading), (1, Some(false)));
+        let mut expected = reading;
+        expected.collections.push("Bookmarks".into());
+        expected.revision += 1;
+        assert_eq!(s.read(&expected.id).unwrap(), expected);
+        assert_eq!(s.read(&work.id).unwrap(), work);
+        assert_eq!(s.read(&removed.id).unwrap(), removed);
+        let before = s.list().unwrap();
+        assert_eq!(s.file_links(rows, 3).unwrap(), result);
+        assert_eq!(s.list().unwrap(), before);
+    }
+
+    #[test]
+    fn filing_links_validates_before_writing_and_recovers_an_interrupted_batch() {
+        let (_t, mut s) = store();
+        let rows = vec![
+            ("Docs".into(),"https://example.test/a".into(),"A".into()),
+            ("Docs".into(),"https://example.test/b".into(),"B".into()),
+        ];
+        let mut invalid: Vec<(String,String,String)> = rows.clone();
+        invalid[1].0 = " ".into();
+        assert!(s.file_links(invalid, 2).is_err());
+        assert!(s.list().unwrap().0.is_empty());
+        let first = s.file_links(rows[..1].to_vec(), 2).unwrap().remove(0);
+        s.fail_record_write = true;
+        assert!(s.file_links(rows.clone(), 3).is_err());
+        assert_eq!(s.list().unwrap().0.len(), 1);
+        s.fail_record_write = false;
+        assert_eq!(s.file_links(rows, 4).unwrap().len(), 2);
+        assert_eq!(s.read(&first.id).unwrap(), first);
+    }
+
     #[test]
     fn keeping_is_one_record_per_page_and_off_the_reading_list() {
         let (_t, s) = store();

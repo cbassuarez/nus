@@ -44,14 +44,33 @@ pub struct Part {
     pub kind: Kind,
 }
 
+/// Only a leading scheme counts. A path or query may itself contain a URL.
+/// Scheme characters are ASCII, so this offset counts both bytes and chars.
+fn scheme_len(line: &str) -> usize {
+    let Some((scheme, _)) = line.split_once("://") else { return 0 };
+    if scheme.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+        && scheme.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'-' | b'.')) {
+        scheme.len() + 3
+    } else {
+        0
+    }
+}
+
 /// The parts of an address that can be changed one at a time. The scheme
 /// and the fragment are not parts; empty path steps are skipped.
 pub fn parts(line: &str) -> Vec<Part> {
     let chars = |b: usize| line[..b].chars().count();
     let mut out = Vec::new();
-    let host_at = line.find("://").map_or(0, |i| i + 3);
+    let host_at = scheme_len(line);
     let rest = &line[host_at..];
-    let host_end = host_at + rest.find([':', '/', '?', '#']).unwrap_or(rest.len());
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    // Colons in a bracketed IPv6 literal belong to the host. Until the
+    // closing bracket is typed there is no port to select or replace.
+    let host_end = host_at + if authority.starts_with('[') {
+        authority.find(']').map_or(authority.len(), |i| i + 1)
+    } else {
+        authority.find(':').unwrap_or(authority.len())
+    };
     if host_end > host_at {
         out.push(Part { start: chars(host_at), end: chars(host_end), kind: Kind::Host });
     }
@@ -101,7 +120,7 @@ pub fn swap(line: &str, part: &Part, with: &str) -> String {
 
 /// An address without its scheme, as it is shown.
 fn bare(url: &str) -> &str {
-    url.find("://").map_or(url, |i| &url[i + 3..])
+    &url[scheme_len(url)..]
 }
 
 /// Alternatives for part `i` of `line` among `known` addresses: those with
@@ -131,7 +150,7 @@ pub fn alternatives<'a>(line: &str, i: usize, known: impl Iterator<Item = &'a st
 
 /// A part, counted from after the scheme (as `bare` shows the address).
 fn shift(part: &Part, line: &str) -> Part {
-    let off = line.find("://").map_or(0, |i| line[..i + 3].chars().count());
+    let off = scheme_len(line);
     Part { start: part.start - off, end: part.end - off, ..*part }
 }
 
@@ -277,7 +296,7 @@ impl App {
             (bare(url).to_string(), Some((p.start, p.end)))
         };
         let mut rows = Vec::new();
-        if part.kind == Kind::Port || (part.kind == Kind::Host && matches!(text_of(line, part).as_str(), "localhost" | "127.0.0.1")) {
+        if part.kind == Kind::Port || (part.kind == Kind::Host && matches!(text_of(line, part).as_str(), "localhost" | "127.0.0.1" | "[::1]")) {
             let own = all.iter().find(|p| p.kind == Kind::Port).map(|p| text_of(line, p));
             for p in &self.ports {
                 let port = p.port.to_string();
@@ -734,6 +753,29 @@ mod tests {
         );
         assert_eq!(texts("example.com"), [("example.com".to_string(), Kind::Host)]);
         assert!(parts("").is_empty());
+    }
+
+    #[test]
+    fn ipv6_colons_stay_in_the_host_when_replacing_a_port() {
+        let line = "http://[::1]:8080/ページ";
+        assert_eq!(texts(line), [
+            ("[::1]".into(), Kind::Host), ("8080".into(), Kind::Port), ("ページ".into(), Kind::Path),
+        ]);
+        assert_eq!(swap(line, &parts(line)[1], "3000"), "http://[::1]:3000/ページ");
+        assert_eq!(texts("https://[2001:db8::1]/"), [("[2001:db8::1]".into(), Kind::Host)]);
+        assert_eq!(texts("[::"), [("[::".into(), Kind::Host)]);
+    }
+
+    #[test]
+    fn query_url_is_not_the_scheme_of_a_bare_address() {
+        let line = "localhost:8080/return?next=https://example.com/x";
+        assert_eq!(bare(line), line);
+        assert_eq!(texts(line), [
+            ("localhost".into(), Kind::Host), ("8080".into(), Kind::Port),
+            ("return".into(), Kind::Path), ("next=https://example.com/x".into(), Kind::Query),
+        ]);
+        let other = "http://localhost:3000/return?next=https://example.com/x";
+        assert_eq!(alternatives(line, 1, [other].into_iter()), ["3000"]);
     }
 
     #[test]

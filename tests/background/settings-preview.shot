@@ -1,0 +1,38 @@
+tab {fixture}/child-tab.html?draft
+wait 1600
+eval document.getElementById('draft').value='Keep this draft'
+awaitreply Keep this draft
+eval window.clicks=0; document.addEventListener('click',()=>window.clicks++); window.clicks
+awaitreply 0
+looktab 3
+wait 300
+settingseek Workspace(TypeSize(1, 1))
+shot before
+workspacepreview press
+wait 300
+key cmd+r
+shot actual
+workspacepreview release
+wait 300
+assertchoice LookTab(3)
+settinghover Workspace(TypeSize(1, 1))
+shot after
+workspacepreview keydown
+wait 300
+key cmd+r
+shot keyboard
+workspacepreview keyup
+wait 250
+assertchoice LookTab(3)
+settinghover Workspace(TypeSize(1, 1))
+workspacepreview touch
+wait 200
+workspacepreview cancel
+wait 200
+assertchoice LookTab(3)
+key esc
+wait 350
+assertpane web
+eval document.getElementById('draft').value + ' ' + window.clicks
+awaitreply Keep this draft 0
+shot original

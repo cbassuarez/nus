@@ -160,7 +160,11 @@ fn run() -> Result<()> {
     let mut idle_since: Option<Instant> = None;
     loop {
         // Drain the pty: into the ring, and to the client if any.
-        let out = pty.take_output();
+        let out = if exit.is_none() {
+            pty.take_output()
+        } else {
+            Vec::new()
+        };
         if !out.is_empty() {
             // ConPTY's conhost asks where the cursor is (DSR 6) and waits for
             // the answer before it draws anything. With a client attached its
@@ -183,7 +187,7 @@ fn run() -> Result<()> {
             }
         }
         if exit.is_none() {
-            exit = pty.exit_code();
+            exit = pty.exit_after_output();
             if let Some(code) = exit {
                 if let Some(c) = client.as_mut() {
                     let _ = send(c, b'x', &code.to_le_bytes());
@@ -215,7 +219,7 @@ fn run() -> Result<()> {
                 let greeting = serde_json::to_vec(&info).unwrap_or_default();
                 if send(&mut s, b'i', &greeting).is_ok() {
                     let bytes = ring.lock().unwrap().bytes().to_vec();
-                    if send(&mut s, b'h', &bytes).is_ok() {
+                    if send_replay(&mut s, &bytes, exit).is_ok() {
                         s.set_nonblocking(true).ok();
                         // One at a time: the newcomer replaces whoever was attached.
                         client = Some(s);
@@ -278,6 +282,15 @@ fn run() -> Result<()> {
     Ok(())
 }
 
+// A short-lived command can already be gone when its first client arrives.
+fn send_replay(w: &mut impl Write, bytes: &[u8], exit: Option<u32>) -> std::io::Result<()> {
+    send(w, b'h', bytes)?;
+    if let Some(code) = exit {
+        send(w, b'x', &code.to_le_bytes())?;
+    }
+    Ok(())
+}
+
 fn valid_hello(bytes: &[u8], token: &str) -> bool {
     let Ok(v) = serde_json::from_slice::<serde_json::Value>(bytes) else {
         return false;
@@ -288,6 +301,52 @@ fn valid_hello(bytes: &[u8], token: &str) -> bool {
 
 #[cfg(test)]
 mod compatibility_tests {
+    #[test]
+    fn late_attach_replays_output_before_the_actual_exit_status() {
+        let mut wire = Vec::new();
+        super::send_replay(&mut wire, b"tail", Some(17)).unwrap();
+        assert_eq!(
+            super::parse_frames(&mut wire),
+            vec![
+                (b'h', b"tail".to_vec()),
+                (b'x', 17u32.to_le_bytes().to_vec())
+            ]
+        );
+        super::send_replay(&mut wire, b"live", None).unwrap();
+        assert_eq!(
+            super::parse_frames(&mut wire),
+            vec![(b'h', b"live".to_vec())]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn live_holder_delivers_the_last_bytes_before_exit() {
+        use super::*;
+        let profile = Profile {
+            name: "held".into(),
+            program: "/bin/sh".into(),
+            args: vec!["-c".into(), "printf tail; exit 17".into()],
+            cwd: None,
+            env: vec![],
+        };
+        let mut pty = Pty::spawn(&profile, 80, 24, || {}).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut received = Vec::new();
+        // The holder forwards a batch, then polls the exit status.
+        loop {
+            received.extend(pty.take_output());
+            if let Some(code) = pty.exit_after_output() {
+                assert_eq!(received, b"tail");
+                assert_eq!(code, 17);
+                break;
+            }
+            assert!(Instant::now() < deadline, "did not report exit");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        pty.kill_reaped();
+    }
+
     #[test]
     fn handshake_rejects_other_protocols_and_missing_fields() {
         assert!(super::valid_hello(br#"{"token":"t","protocol":1}"#, "t"));

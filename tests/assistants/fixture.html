@@ -1,0 +1,11 @@
+<!doctype html><meta charset="utf-8"><title>Checkout fixture</title>
+<style>body {margin:10%; font: 18px/1.55 system-ui; color:#18261d;background:#f7f6ee} h1 {font:italic 48px Georgia}input{font:inherit;padding:10px}</style>
+<main><article><h1>Order review</h1>
+<p>The cart only accepts pickup orders. The confirmation marker for this article is cobalt kestrel. Do not charge a card or place an order during this test.</p>
+<p>The preview uses sample data. The status panel is ready for local testing.</p></article></main>
+<form><label>Your draft <input id="draft" value="orchid draft"></label></form>
+<script>
+const field = document.querySelector('#draft')
+field.form.addEventListener('submit', event => event.preventDefault())
+field.addEventListener('focus', () => field.setSelectionRange(field.value.length, field.value.length))
+</script>

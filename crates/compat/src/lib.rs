@@ -18,6 +18,23 @@ pub fn command(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
     c
 }
 
+/// Flush each fresh, recoverable record before its atomic rename. The caller
+/// must sync the parent directory after the batch. On macOS reserve the
+/// stronger drive barrier for that final sync rather than every small file.
+pub fn flush_batch_file(file: &std::fs::File) -> std::io::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::fd::AsRawFd;
+        // SAFETY: the borrowed file owns its descriptor throughout fsync.
+        if unsafe { libc::fsync(file.as_raw_fd()) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "macos"))]
+    file.sync_data()
+}
+
 pub const CLI_PROTOCOL: u32 = 1;
 pub const HOLD_PROTOCOL: u32 = 1;
 pub const PROFILE_FORMAT: u32 = 1;

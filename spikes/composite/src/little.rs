@@ -124,9 +124,10 @@ pub fn listen(urls: &[String], token: String) -> (Receiver<Inbound>, u16, Sender
                                     break;
                                 }
                                 let cmd = v.get("cmd").and_then(|c| c.as_str()).unwrap_or("").to_string();
-                                // A hand may wait on the user; the rest answers within seconds.
-                                let patience = if cmd == "hands" { 180 } else { 10 };
                                 let args = v.get("args").cloned().unwrap_or(serde_json::Value::Null);
+                                // Both a hand and a one-time MCP read need a human decision.
+                                let read = cmd == "page" && (args["_mcp"] == true || args["who"].is_string()) && args["what"] != "open";
+                                let patience = if cmd == "hands" || read { 180 } else { 10 };
                                 if cmd == "__handoff" {
                                     let Some(urls) = args.as_array().filter(|a| a.len() <= 128) else { break };
                                     if urls.iter().any(|u| !u.as_str().is_some_and(|u| u.starts_with("file://") || crate::app::strict_url(u).is_some())) { break; }

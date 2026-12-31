@@ -1,0 +1,36 @@
+# The real page context menu opens a link beside a draft.
+tab {fixture}/child-tab.html?parent
+wait 1600
+pagepoint 90 162
+key x
+wait 350
+pageright 90 30
+wait 550
+key home
+key down
+key enter
+wait 1500
+assertnodialog
+assertlayout tabs=2 active=1 split=yes focus=right left=web right=web
+eval location.search
+awaitreply ?child
+
+# A full split opens the next link in its stack. Both pages survive.
+pageright 90 30
+wait 550
+key home
+key down
+key enter
+wait 1500
+assertlayout tabs=3 active=2 split=no left=web
+eval location.search
+awaitreply ?grandchild
+activatetab 1
+wait 400
+assertlayout tabs=3 active=1 split=yes focus=right
+eval location.search
+awaitreply ?child
+focus left
+wait 300
+eval location.search+'|'+draft.value
+awaitreply ?parent|x

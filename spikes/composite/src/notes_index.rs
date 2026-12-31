@@ -178,8 +178,8 @@ impl Index {
         }
         // Written links to other notes: the only backlinks there are.
         for l in doc.links() {
-            let target_home = l.home_id.clone().unwrap_or_else(|| home.id.clone());
-            let sid = &model::sha256(format!("{}:{}:{}:{}", home.id, note_id, target_home, l.line).as_bytes())[..32];
+            let target_home = l.home_id.as_deref().map(|id| crate::notes_history::alias(home, id)).unwrap_or_else(|| home.id.clone());
+            let sid = &model::sha256(format!("{}:{}:{}:{}:{}", home.id, note_id, target_home, l.note_id, l.line).as_bytes())[..32];
             let json = serde_json::json!({"line": l.line}).to_string();
             tx.execute(
                 "INSERT OR IGNORE INTO note_source(source_id, home_id, note_id, kind, target_note_id, target_home_id, source_json, label, captured_ms) VALUES (?1, ?2, ?3, 'note', ?4, ?5, ?6, ?7, 0)",
@@ -272,40 +272,47 @@ impl Index {
     /// Every tag in these homes' notes, with how many notes carry it, most
     /// used first.
     pub fn tags(&self, homes: &[String]) -> Vec<(String, usize)> {
-        let sql = format!("SELECT d.tags_text FROM note_document d WHERE d.deleted = 0{}", Self::home_clause(Some(homes)));
+        let sql = format!(
+            "SELECT min(t.tag), count(*) FROM note_tag t JOIN note_document d
+             ON d.home_id = t.home_id AND d.note_id = t.note_id
+             WHERE d.deleted = 0{} GROUP BY t.normalized_tag ORDER BY count(*) DESC, min(t.tag)",
+            Self::home_clause(Some(homes))
+        );
         let Ok(mut st) = self.conn.prepare(&sql) else { return Vec::new() };
-        let rows: Vec<String> = st.query_map([], |r| r.get::<_, String>(0)).map(|it| it.flatten().collect()).unwrap_or_default();
-        let mut counts: HashMap<String, usize> = HashMap::new();
-        for t in rows.iter().flat_map(|r| r.split_whitespace()) {
-            *counts.entry(t.to_string()).or_default() += 1;
-        }
-        let mut out: Vec<(String, usize)> = counts.into_iter().collect();
-        out.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        out
+        st.query_map([], |r| Ok((r.get(0)?, r.get::<_, i64>(1)? as usize))).map(|it| it.flatten().collect()).unwrap_or_default()
     }
 
     /// The notes carrying a tag, newest first.
     pub fn tagged(&self, homes: &[String], tag: &str, limit: usize) -> Vec<Hit> {
         let sql = format!(
-            "SELECT d.* FROM note_document d WHERE d.deleted = 0 AND (' ' || d.tags_text || ' ') LIKE ?1{} ORDER BY d.modified_ms DESC LIMIT {limit}",
+            "SELECT d.* FROM note_document d JOIN note_tag t ON t.home_id = d.home_id AND t.note_id = d.note_id
+             WHERE d.deleted = 0 AND t.normalized_tag = ?1{} ORDER BY d.modified_ms DESC LIMIT {limit}",
             Self::home_clause(Some(homes))
         );
-        let like = format!("% {} %", tag.replace(['%', '_'], ""));
-        self.rows(&sql, &[&like])
+        self.rows(&sql, &[&tag.to_lowercase()])
     }
 
     /// Open checklist items in these homes' notes, newest note first.
-    pub fn tasks(&self, homes: &[String], limit: usize) -> Vec<Task> {
-        let sql = format!("SELECT d.* FROM note_document d WHERE d.deleted = 0{} ORDER BY d.modified_ms DESC, d.home_id, d.note_id", Self::home_clause(Some(homes)));
+    pub fn tasks(&self, homes: &[String], tag: Option<&str>, limit: usize) -> Vec<Task> {
+        // Filter before the sidebar's limit. Stop reading bodies as soon
+        // as the visible list is full, even in a large notes folder.
+        let sql = format!(
+            "SELECT d.* FROM note_document d WHERE d.deleted = 0{} AND
+             (?1 IS NULL OR EXISTS (SELECT 1 FROM note_tag t WHERE t.home_id = d.home_id
+              AND t.note_id = d.note_id AND t.normalized_tag = ?1))
+             ORDER BY d.modified_ms DESC, d.home_id, d.note_id",
+            Self::home_clause(Some(homes))
+        );
         let Ok(mut st) = self.conn.prepare(&sql) else { return Vec::new() };
-        let notes: Vec<(Hit, String)> = st.query_map([], |r| Ok((self.hit(r)?, r.get::<_, String>("body")?))).map(|it| it.flatten().collect()).unwrap_or_default();
+        let Ok(notes) = st.query_map(params![tag.map(str::to_lowercase)], |r| Ok((self.hit(r)?, r.get::<_, String>("body")?))) else { return Vec::new() };
         let mut out = Vec::new();
-        for (hit, body) in notes {
+        if limit == 0 { return out; }
+        for (hit, body) in notes.flatten() {
             for (line, text, words) in crate::notes_format::open_tasks(&body) {
+                out.push(Task { note: hit.clone(), line, text, words });
                 if out.len() >= limit {
                     return out;
                 }
-                out.push(Task { note: hit.clone(), line, text, words });
             }
         }
         out
@@ -691,11 +698,10 @@ pub fn tagged(here: Option<&str>, tag: &str, limit: usize) -> Vec<Hit> {
 
 /// Open tasks in this project's notes (when there is one) and the
 /// personal ones.
-pub fn tasks(here: Option<&str>, limit: usize) -> Vec<Task> {
+pub fn tasks(here: Option<&str>, tag: Option<&str>, limit: usize) -> Vec<Task> {
     read(|i| {
-        let mut ids: Vec<String> = i.homes.iter().filter(|(_, (_, s))| *s == Scope::Personal).map(|(id, _)| id.clone()).collect();
-        ids.extend(here.map(str::to_string));
-        if ids.is_empty() { Vec::new() } else { i.tasks(&ids, limit) }
+        let ids = here_and_personal(i, here);
+        if ids.is_empty() { Vec::new() } else { i.tasks(&ids, tag, limit) }
     }).unwrap_or_default()
 }
 
@@ -806,6 +812,21 @@ mod tests {
     }
 
     #[test]
+    fn sidebar_tags_match_whole_names_and_filter_tasks_before_the_limit() {
+        let (mut i, _, f) = fixture();
+        let homes = [f.id.clone()];
+        for (id, tag, time) in [("3", "design_doc", 3), ("4", "designdoc", 4), ("5", "Design_Doc", 5)] {
+            let mut d = doc(id, "tasks", &format!("- [ ] task {id}\n"));
+            d.set_tags(&[tag.into()]);
+            i.put(&f, &f.root.join(format!("{id}.md")), &d, &"0".repeat(64), time).unwrap();
+        }
+        assert_eq!(i.tags(&homes), [("Design_Doc".to_string(), 2), ("designdoc".to_string(), 1)]);
+        assert_eq!(ids(&i.tagged(&homes, "design_doc", 9)), ["5", "3"]);
+        let tasks = i.tasks(&homes, Some("design_doc"), 2);
+        assert_eq!(tasks.iter().map(|t| t.words.as_str()).collect::<Vec<_>>(), ["task 5", "task 3"]);
+    }
+
+    #[test]
     fn finds_by_body_title_tag_and_source() {
         let (i, ..) = fixture();
         assert_eq!(ids(&find(&i, "quartz")), vec!["1"]);
@@ -877,6 +898,17 @@ mod tests {
         assert_eq!(b[0].line, 1);
         let other = NoteKey { home_id: "e".repeat(32), note_id: "1".repeat(32) };
         assert!(i.backlinks(&other).is_empty(), "a copied home's note is another note");
+    }
+
+    #[test]
+    fn two_links_on_one_line_reach_both_notes() {
+        let (mut i, _, f) = fixture();
+        let body = format!("see [one](note:{}) and [two](note:{})", "1".repeat(32), "2".repeat(32));
+        i.put(&f, &f.root.join("3.md"), &doc("3", "Both", &body), &"0".repeat(64), 3).unwrap();
+        for id in ["1", "2"] {
+            let key = NoteKey { home_id: f.id.clone(), note_id: id.repeat(32) };
+            assert_eq!(ids(&i.backlinks(&key)), ["3"]);
+        }
     }
 
     #[test]

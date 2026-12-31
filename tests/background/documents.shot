@@ -1,0 +1,60 @@
+# Assertions wait on the page. The short waits let the compositor present each change before capture.
+# Repeated headings must have distinct destinations, including a literal suffix.
+tab {fixture}/documents-outline.md
+awaitpage documents-outline.md
+awaitpaint
+eval document.querySelector('details.contents').open=true; [...document.querySelectorAll('nav a')].map(a=>a.getAttribute('href')).join('|')
+awaitreply #field-notes|#reading|#reading-1|#reading-2
+eval window.outline=document.querySelector('details.contents'); outline.querySelector('a[href="#reading-2"]').click(); 'jump'
+awaitreply jump
+eval [location.hash,document.querySelector(':target')?.id,window.outline===document.querySelector('details[open]'),document.querySelector('.table-scroll td strong')?.textContent].join('|')
+awaitreply #reading-2|reading-2|true|Ready
+wait 200
+shot documents-outline
+
+# JSON spellings, key order and duplicate keys must survive both views.
+tab {fixture}/documents-values.json
+awaitpage documents-values.json
+awaitpaint
+eval [...document.querySelectorAll('article > details > dl > dt')].map(e=>e.textContent).join('|')
+awaitreply "id"|"amount"|"id"
+eval [...document.querySelectorAll('code.value')].map(e=>e.textContent).join('|')
+awaitreply 18446744073709551619|1.2300000e+1000|false|null|"<literal>"
+eval document.querySelector('#json-source summary').click(); document.querySelector('#json-source[open] pre').textContent==='{"id":18446744073709551619, "amount":1.2300000e+1000, "id":[false,null,"<literal>"]}\n'
+awaitreply true
+wait 200
+shot documents-values
+
+# Quoted newlines stay in one record. Missing fields differ from empty ones.
+tab {fixture}/documents-records.csv
+awaitpage documents-records.csv
+awaitpaint
+eval [document.querySelector('.table-stats').textContent,document.querySelector('.uneven').id,document.querySelector('#R1 td:nth-of-type(2)').textContent.replace('\n','/'),document.querySelector('#R3 td:last-child').textContent===''].join('|')
+awaitreply 3 rows · 3 columns · 1 row with a different field count|R2|First, line/Second line|true
+eval window.table=document.querySelector('table'); table.querySelector('#R2 a').click(); 'jump'
+awaitreply jump
+eval [location.hash,document.querySelector(':target')?.id,window.table===document.querySelector('table'),getComputedStyle(document.querySelector('thead th')).position,getComputedStyle(document.querySelector('#R2 th')).position].join('|')
+awaitreply #R2|R2|true|sticky|sticky
+wait 200
+shot documents-records
+
+tab {fixture}/documents-columns.tsv
+awaitpage documents-columns.tsv
+awaitpaint
+eval [...document.querySelectorAll('tbody td')].map(e=>e.textContent).join('|')
+awaitreply 007|North, west|2.00
+wait 200
+shot documents-columns
+
+# The first blank line, a literal tag and the final newline must survive.
+tab {fixture}/documents-lines.txt
+awaitpage documents-lines.txt
+awaitpaint
+eval document.querySelector('article pre').innerText==='\nStart\n\n<status> complete\n'
+awaitreply true
+eval window.logText=document.querySelector('article pre'); logText.querySelector('#L4 a').click(); 'jump'
+awaitreply jump
+eval [location.hash,document.querySelector(':target')?.textContent.trim(),window.logText===document.querySelector('article pre'),document.querySelectorAll('article .line').length].join('|')
+awaitreply #L4|<status> complete|true|4
+wait 200
+shot documents-lines

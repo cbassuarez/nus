@@ -8,6 +8,7 @@ use nus_render::{Color, Instance, Rect, Scene};
 use std::{f32::consts::TAU, sync::Arc};
 
 pub(crate) const DURATION: f32 = 14.6;
+pub(crate) const PLAYBACK_RATE: f32 = 3.0;
 const GATHER: f32 = 4.4;
 const ORBIT: f32 = 6.6;
 const ESCAPE: f32 = 8.6;
@@ -282,9 +283,17 @@ impl App {
         }
     }
 
+    pub(crate) fn arrival_skip_rect(&self) -> Rect {
+        let (w, h) = (self.target.size.0 as f32, self.target.size.1 as f32);
+        Rect::new((w - self.px(128.0)) * 0.5, h - self.px(40.0), self.px(128.0), self.px(30.0))
+    }
+
     pub(crate) fn draw_arrival(&mut self, scene: &mut Scene, t: f32) {
         let _timing = crate::perf::scope("arrival_draw");
         let still = self.motion.reduced() || self.behavior.splash == SplashMode::Still;
+        // Keep the authored timeline and motion samples intact. First launch
+        // runs the full reveal in under five seconds, and can be skipped.
+        let t = if still { t } else { t * PLAYBACK_RATE };
         if self.behavior.splash == SplashMode::None || t >= if still { 0.45 } else { DURATION } {
             self.finish_arrival();
             self.splash = None;
@@ -485,21 +494,15 @@ impl App {
                 phase(t, 6.3, 0.4) * (1.0 - phase(t, DURATION - 0.35, 0.35)),
             );
         }
-        if t > 1.2 && t < ESCAPE {
-            let style = nus_render::text::Style {
-                color: fade(white, 0.42 * phase(t, 1.2, 0.5)),
-                ..self.label()
-            };
-            let hint = "ENTER TO CONTINUE";
-            let width = self.fonts.measure(style, hint);
-            self.fonts.draw(
-                scene,
-                style,
-                w * 0.5 - width * 0.5,
-                card.bottom() - s * 23.0,
-                hint,
-            );
-        }
+        let skip = self.arrival_skip_rect();
+        let hot = skip.contains(self.mouse.0, self.mouse.1);
+        let style = nus_render::text::Style { color: if hot { black } else { white }, ..self.label() };
+        let hint = "SKIP  ↵";
+        let width = self.fonts.measure(style, hint);
+        scene.layer(None);
+        scene.rect(skip, if hot { white } else { black });
+        scene.outline(skip, self.px(1.0), if hot { black } else { white });
+        self.fonts.draw(scene, style, skip.x + (skip.w - width) * 0.5, skip.y + skip.h * 0.5 + self.px(4.0), hint);
         self.dirty = true;
     }
 }

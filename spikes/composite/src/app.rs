@@ -294,8 +294,6 @@ pub struct Fonts {
 }
 
 pub struct TermPane {
-    /// The size the shell was last told (SIGWINCH); the grid may be ahead.
-    pub pty_dims: (u16, u16),
     pub zoom: u32,
     pub term: Term,
     pub pty: nus_pty::Pty,
@@ -730,7 +728,7 @@ pub fn tip_for(key: u64) -> Option<&'static str> {
         ("foot", 1, "settings · ctrl+shift+,"),
         ("foot", 2, "downloads"),
         ("foot", 3, "recently closed"),
-        ("look", 0, "the look studio"),
+        ("look", 0, "open Look settings"),
         ("quick", 0, "shuffle the look"),
         ("quick", 1, "rotate the ramp"),
         ("quick", 2, "ink · paper"),
@@ -807,8 +805,8 @@ pub struct Tab {
     /// Stack parent (a top-level tab's id). One level only: a child never
     /// has children; links from a child join the same stack.
     pub parent: Option<u64>,
-    /// Opened onto its page (a link, a popup, the prompt): back from that
-    /// first page closes it. Never for a restored or reopened tab.
+    /// A new start tab can close on Back. Link-opened pages carry their
+    /// own opener ID in the browser instead, so it follows the page.
     pub closes_on_back: bool,
     pub left: Pane,
     pub right: Option<Pane>,
@@ -998,6 +996,7 @@ pub struct App {
     pub target: nus_render::Target,
     pub fonts: FontSystem,
     pub assistants: crate::assistants::State,
+    pub managed: Option<crate::managed::Task>,
     pub system_font_cache: Vec<(String,u16,FontId)>,
     pub prompt_cache: std::cell::RefCell<std::collections::VecDeque<crate::prompt::PromptCache>>,
     pub font_cache: Vec<(crate::fonts::Family,crate::fonts::Weight,FontId)>,
@@ -1135,8 +1134,7 @@ pub struct App {
     pub resize_cursor: Option<crate::tiles::Divider>,
     /// Names of the shells that came from profile/shells.json (shells.rs).
     pub custom_shells: Vec<String>,
-    /// Where the live preview marked what the pointed-at row governs, this frame (live.rs).
-    pub live_mark: Option<Rect>,
+    pub settings_preview: Option<crate::live::Preview>,
     /// Sign-ins waiting on Save or Fill (passwords.rs).
     pub passwords: crate::passwords::Offers,
     pub peek_anim: Anim,
@@ -1200,6 +1198,7 @@ pub struct App {
     /// Block pages we wrote, by their file URL, for copy-as-markdown and gist.
     pub block_pages: std::collections::HashMap<String, crate::blockpage::BlockPage>,
     pub look_tab: usize,
+    pub theme_target: crate::settings::ThemeTarget,
     /// The theme's tab-colour rule, read by rules.luau as ctx.tab_colours.
     pub tab_colours: String,
     pub look_menu: bool,
@@ -1240,7 +1239,8 @@ pub struct App {
     pub preset_name: String,
     pub stop_sel: usize,
     /// How tall the settings column's content was last frame.
-    pub settings_reach: f32,
+    pub settings_scroll_max: f32,
+    pub(crate) studio: crate::settings::studio::Studio,
     pub settings_target: Option<(usize,usize,usize)>,
     pub settings_highlight: Option<(usize,usize,usize,Instant)>,
     pub started: Instant,
@@ -1375,6 +1375,7 @@ pub struct App {
     pub workspace: Option<std::path::PathBuf>,
     /// profile/avatar.png as a texture, when there is one.
     pub avatar: Option<Arc<wgpu::BindGroup>>,
+    pub avatar_glyphs: std::collections::HashMap<String, Option<Arc<wgpu::BindGroup>>>,
     /// A file dialog is up, waiting on a picture for the face.
     pub avatar_pick: Option<crate::pick::Pending>,
     pub next_id: u64,
@@ -1382,7 +1383,7 @@ pub struct App {
     pub hints: [bool; 5],
     pub hint_hits: Vec<(Rect, usize)>,
     /// The welcome page's controls, the icon texture, a demo waiting.
-    pub welcome_hits: Vec<(Rect, crate::welcome::Act)>,
+    pub(crate) welcome_hits: Vec<crate::welcome::Control>,
     /// The slip under the address field after ⌘D (keep_ui.rs).
     pub keep_slip: Option<crate::keep_ui::Slip>,
     /// The kept item the keyword palette is for.
@@ -1449,6 +1450,7 @@ pub struct App {
 
     pub mods: ModifiersState,
     pub prompt_composing: bool,
+    pub(crate) ask_ime: Option<crate::ask::Composition>,
     pub prompt_accept_keys: std::collections::HashSet<PhysicalKey>,
     pub mouse: (f32, f32),
     pub mouse_down_in_web: bool,
@@ -1470,6 +1472,8 @@ pub struct App {
     pub next_begin_frame: Instant,
     /// When trackpad fingers last lifted (swipe.rs `wheel_phase`).
     pub wheel_lifted: Option<Instant>,
+    /// A swipe which closed a tab must not keep going on its opener.
+    pub swipe_closed: Option<Instant>,
     pub frames: u64,
     /// When the last frame was built, and the monitor's refresh interval
     /// (looked up now and then): frames are paced to the display.
@@ -1513,6 +1517,7 @@ impl App {
             target,
             fonts,
             assistants: Default::default(),
+            managed: None,
             system_font_cache: Vec::new(),
             prompt_cache: Default::default(),
             font_cache: Vec::new(),
@@ -1610,7 +1615,7 @@ impl App {
             tile_drag: None,
             resize_cursor: None,
             custom_shells: Vec::new(),
-            live_mark: None,
+            settings_preview: None,
             passwords: Default::default(),
             peek_anim: Anim::at(0.0),
             compact_tip: None,
@@ -1656,6 +1661,7 @@ impl App {
             taskbar_shown: None,
             block_pages: std::collections::HashMap::new(),
             look_tab: 0,
+            theme_target: crate::settings::ThemeTarget::Current,
             tab_colours: "family".into(),
             look_menu: false,
             look_anim: Anim::at(0.0),
@@ -1685,7 +1691,8 @@ impl App {
             prefs_revision: std::cell::Cell::new(0),
             preset_name: "broadsheet".into(),
             stop_sel: 0,
-            settings_reach: 0.0,
+            settings_scroll_max: 0.0,
+            studio: Default::default(),
             settings_target: None,
             settings_highlight: None,
             started: crate::clock::now(),
@@ -1769,6 +1776,7 @@ impl App {
             notes_side: Default::default(),
             workspace: None,
             avatar: None,
+            avatar_glyphs: Default::default(),
             avatar_pick: None,
             next_id: 1,
             hints: App::load_hints(),
@@ -1815,6 +1823,7 @@ impl App {
             ports: Vec::new(),
             mods: ModifiersState::empty(),
             prompt_composing: false,
+            ask_ime: None,
             prompt_accept_keys: std::collections::HashSet::new(),
             mouse: (0.0, 0.0),
             mouse_down_in_web: false,
@@ -1826,6 +1835,7 @@ impl App {
             strip_press: None,
             next_begin_frame: crate::clock::now(),
             wheel_lifted: None,
+            swipe_closed: None,
             frame_at: None,
             refresh: None,
             frames: 0,
@@ -2070,7 +2080,6 @@ impl App {
             })?
         };
         Ok(TermPane {
-            pty_dims: (cols as u16, rows as u16),
             zoom: 100,
             term,
             pty,
@@ -2196,7 +2205,7 @@ impl App {
     /// each over its pane's page when that page is on screen and nothing
     /// of nus's is over it; hide it otherwise.
     fn sync_webkit(&self) {
-        let covered = self.settings_view.is_some() || self.palette.is_some() || self.start.is_some() || self.orrery.is_some() || self.me_card.open || self.timeline.is_some()
+        let covered = (self.settings_view.is_some() && self.settings_preview.is_none()) || self.palette.is_some() || self.start.is_some() || self.orrery.is_some() || self.me_card.open || self.timeline.is_some()
             || self.splash.is_some() || self.board.open || self.scm.open || self.page_menu.is_some() || self.peeking().is_some();
         let narrow = self.width_class() == Width::Narrow;
         for (k, tab) in self.tabs.iter().enumerate() {
@@ -2223,6 +2232,7 @@ impl App {
                     }
                     n.place(w.page, shown);
                 }
+                n.set_preview(on && self.settings_preview.is_some());
                 n.show(on);
             }
         }
@@ -2721,7 +2731,7 @@ impl App {
         self.track_session();
         if self.window_rect_dirty.is_some_and(|t| crate::clock::since(t).as_millis() > 500) {
             self.window_rect_dirty = None;
-            if !self.window.is_maximized() {
+            if !crate::window_resize::is_zoomed(&self.window) {
                 self.save_prefs();
             }
         }
@@ -2755,7 +2765,11 @@ impl App {
         }
         self.tend_folders();
         self.tend_shells();
+        self.tend_hands();
         self.tend_ask();
+        if let Some(task) = &mut self.managed {
+            if task.poll() { self.dirty = true; }
+        }
         self.tend_scrolling();
         self.tend_bundles();
         self.tend_avatar_pick();
@@ -3420,7 +3434,7 @@ impl App {
     }
 
     /// A modal surface owns keyboard focus; its underlying panes do not blink.
-    fn pane_caret_available(&self) -> bool {
+    pub(crate) fn pane_caret_available(&self) -> bool {
         self.painting_hatch || (self.palette.is_none() && self.start.is_none() && self.orrery.is_none()
             && !self.me_card.open && !self.dl_menu && !self.board.open && !self.scm.open
             && !self.tidy.open && self.splash.is_none() && self.timeline.is_none())
@@ -3680,17 +3694,25 @@ impl App {
         let Some(picked) = pending.poll() else { return };
         self.avatar_pick = None;
         match picked {
-            Ok(false)=>{self.dirty=true;return;},
-            Ok(true) => {
-                self.load_avatar();
-                // A picture is only the face once the face says so.
-                if let Some(me) = self.me.as_mut() {
-                    me.face = crate::me::Face::Picture;
-                    me.save();
+            Ok(None) => {}
+            Ok(Some(staged)) => {
+                if self.me_card.open && self.me_card.step == Some(crate::me::Step::Face) {
+                    self.load_avatar_from(&staged);
+                    self.me_card.staged_avatar = Some(staged);
+                } else {
+                    if let Err(e) = staged.persist("profile/avatar.png") {
+                        self.notice_problem("Could not save picture", e.to_string());
+                        return;
+                    }
+                    self.load_avatar();
+                    if let Some(mut me) = self.me.clone() {
+                        me.face = crate::me::Face::Picture;
+                        if !self.save_profile(me) { return; }
+                    }
+                    self.notice(nus_render::text::icons::CHECK, "Picture Set", "profile/avatar.png");
                 }
                 self.me_card.face = crate::me::Face::Picture;
                 self.play_event("page.ready");
-                self.notice(nus_render::text::icons::CHECK, "Picture Set", "profile/avatar.png");
             }
             Err(e) => self.notice_problem("Could Not Save Picture", e.to_string()),
         }
@@ -3699,8 +3721,11 @@ impl App {
 
     /// profile/avatar.png → a texture (any size; drawn at 22px).
     pub(crate) fn load_avatar(&mut self) {
-        let path = std::env::current_dir().unwrap_or_default().join("profile").join("avatar.png");
-        let Ok(file) = std::fs::File::open(&path) else {
+        self.load_avatar_from(std::path::Path::new("profile/avatar.png"));
+    }
+
+    fn load_avatar_from(&mut self, path: &std::path::Path) {
+        let Ok(file) = std::fs::File::open(path) else {
             self.avatar = None;
             return;
         };
@@ -3940,11 +3965,12 @@ impl App {
                         }
                         changed = true;
                     }
-                    if t.pty_dims != (cols as u16, rows as u16) {
+                    // Zoom and display scale can change even at the same grid size.
+                    let (cw, ch) = t.grid.cell_size();
+                    t.term.cell_px = (cw as u16, ch as u16);
+                    if t.pty.needs_resize(cols as u16, rows as u16, t.term.cell_px) {
                         if tell {
-                            let (cw, ch) = t.grid.cell_size();
-                            let _ = t.pty.resize(cols as u16, rows as u16, (cw as u16, ch as u16));
-                            t.pty_dims = (cols as u16, rows as u16);
+                            let _ = t.pty.resize(cols as u16, rows as u16, t.term.cell_px);
                             told = true;
                         } else {
                             untold = true;
@@ -4484,7 +4510,11 @@ impl App {
         self.frame_at = Some(Instant::now());
         self.dirty = false;
         let arrival_frame = self.arriving();
+        self.sync_ask_ime();
+        // Use the normal pane, split, tab and chrome renderers at native scale.
+        let hidden = if self.settings_preview.is_some() { self.settings_view.take() } else { None };
         self.build();
+        if hidden.is_some() { self.settings_view = hidden; }
         self.draw_window_shell();
         self.sync_traffic_lights();
         self.sync_webkit();
@@ -6240,16 +6270,12 @@ impl App {
             }
             SideHit::LookStudio => {
                 self.close_menus();
-                if let Some(row)=self.search_settings("show in footer").into_iter().find(|r|matches!(r.action,Action::SettingsRow(..))) {self.run(row.action);}
-                else {self.open_settings_at(0,Some(0));}
+                self.open_settings_at(crate::settings::SEC_LOOK, Some(crate::settings::LOOK_PRESETS));
+                self.theme_target = crate::settings::ThemeTarget::Footer;
             }
             SideHit::Look => {
                 self.close_menus();
-                self.open_settings();
-                if let Some(s) = self.settings_pane_mut() {
-                    s.section = crate::settings::SEC_LOOK;
-                }
-                self.look_tab = crate::settings::LOOK_PRESETS;
+                self.open_settings_at(crate::settings::SEC_LOOK, Some(crate::settings::LOOK_PRESETS));
             }
             SideHit::LookPreset(k) => {
                 // The callout lists originals only; map to the full list.
@@ -6987,6 +7013,7 @@ impl App {
         use crate::settings::{LOOK_TABS, SECTIONS};
         let mut out = Vec::new();
         for (sec, (name, _)) in SECTIONS.iter().enumerate() {
+            if sec == crate::settings::SEC_FONTS || (sec == crate::settings::SEC_EXPERIMENTS && !self.behavior.eggs.found) { continue; }
             out.push((format!("settings · {name}"), Action::SettingsAt(sec, None)));
             if sec == crate::settings::SEC_LOOK {
                 for (k, tab) in LOOK_TABS.iter().enumerate() {
@@ -7007,10 +7034,19 @@ impl App {
     pub(crate) fn open_settings_at(&mut self, sec: usize, tab: Option<usize>) {
         if crate::private::enabled() { self.notice(nus_render::text::icons::EYE_SLASH, "Not In Incognito", "open Settings in a regular nus window"); return; }
         self.open_settings();
-        if sec == crate::settings::SEC_ASSISTANTS { self.assistants.refresh(self.behavior.assistants.clone()); }
-        if let Some(t) = tab {
-            self.look_tab = t;
-        }
+        use crate::settings::*;
+        let (sec, tab) = if sec == SEC_FONTS { (SEC_LOOK, Some(LOOK_FONTS)) } else { (sec, tab) };
+        if sec >= SECTIONS.len() { return; }
+        self.settings_focus = None;
+        self.glide_stop(crate::scrolling::Glider::Settings(0));
+        self.settings_target = None;
+        self.settings_highlight = None;
+        self.settings_drag = None;
+        if sec == SEC_VIEWERS { crate::default_browser::files::refresh(); }
+        if sec == SEC_BROWSER { self.refresh_register_note(); }
+        if sec == SEC_LOOK { self.theme_target = ThemeTarget::Current; }
+        if sec == SEC_LOOK { self.look_tab = tab.unwrap_or(LOOK_PRESETS).min(LOOK_TABS.len()-1); }
+        else if tab.is_some() { self.look_tab = 0; }
         if let Some(p) = self.settings_pane_mut() {
             p.section = sec;
             p.scroll = 0.0;
@@ -7107,7 +7143,12 @@ impl App {
     }
 
     pub(crate) fn close_settings(&mut self) {
+        self.settings_preview = None;
         if self.settings_view.take().is_none() { return; }
+        self.studio = Default::default();
+        self.theme_target = crate::settings::ThemeTarget::Current;
+        self.settings_target = None;
+        self.settings_highlight = None;
         self.close_page_menu();
         self.settings_hits.clear();
         self.settings_focus = None;
@@ -8258,14 +8299,20 @@ impl App {
             Action::Noop => {}
             Action::SyncNow => self.sync_now(),
             Action::SyncKey => {
-                let word = crate::syncui::make_key();
+                let word = match crate::syncui::make_key() {
+                    Ok(word) => word,
+                    Err(e) => { self.notice_problem("Could not make sync key", e); return; }
+                };
                 if let Ok(mut cb) = arboard::Clipboard::new() {
                     let _ = cb.set_text(word.clone());
                 }
                 self.notice(nus_render::text::icons::COPY, "Copied", format!("sync key · {word}"));
             }
             Action::SyncJoin(word) => {
-                crate::syncui::write_key(&word);
+                if let Err(e) = crate::syncui::write_key(&word) {
+                    self.notice_problem("Could not join sync", e);
+                    return;
+                }
                 self.notice(nus_render::text::icons::CHECK, "Joined Sync", "this device has the key");
                 self.sync_now();
             }
@@ -8299,7 +8346,12 @@ impl App {
                         t.ask = Some(crate::ask::Ask::new());
                     }
                     if let Some(a) = t.ask.as_mut() {
+                        if a.in_use() {
+                            self.notice_problem("Ask is in use", "Finish the current question or draft before running a skill.");
+                            return;
+                        }
                         a.input = subject;
+                        a.reset_input_cursor();
                     }
                 }
                 self.layout();
@@ -8447,7 +8499,12 @@ impl App {
             Action::SettingsAt(sec, tab) => self.open_settings_at(sec, tab),
             Action::SettingsRow(sec, tab, row) => {
                 if sec == 14 {self.update_details=[true;2];}
+                let target = self.theme_target;
                 self.open_settings_at(sec,Some(tab));
+                if sec == crate::settings::SEC_LOOK && tab == crate::settings::LOOK_PRESETS {
+                    // Search indexed this exact gallery, including conditional rows.
+                    self.theme_target = target;
+                }
                 self.settings_target=Some((sec,tab,row));
             }
             Action::Tile => self.tile_selected(),
@@ -8570,6 +8627,7 @@ impl App {
     }
 
     pub fn key_in(&mut self, ev: &KeyIn) {
+        if self.preview_key(ev) { return; }
         let _key = crate::perf::scope("input_handler");
         let page_press = if ev.repeat && ev.state == ElementState::Pressed {
             self.page_keys.get(&ev.physical_key).cloned()
@@ -8608,8 +8666,26 @@ impl App {
         let pressed = ev.state == ElementState::Pressed;
         let tip_was_visible = self.tooltips.visible();
         if pressed { self.dismiss_tip(); }
+        // The profile is modal, including over Settings and a page editing an address.
+        if self.me_key(ev) { return; }
         if self.page_menu_key(ev) { return; }
         let settings_open = self.settings_view.is_some();
+        // The Ports overlay sits above the page and its address field. Route
+        // editing chords here too, before native paste can reach a shell.
+        if self.board_focused() && !settings_open && self.palette.is_none() && !self.scm.open
+            && self.start.is_none() && self.orrery.is_none() && !self.dl_menu {
+            let edit = crate::field::command(self.mods) && matches!(ev.physical_key,
+                PhysicalKey::Code(KeyCode::KeyV | KeyCode::KeyC | KeyCode::KeyX | KeyCode::KeyU));
+            let app_chord = if cfg!(target_os = "macos") { self.mods.super_key() }
+                else { self.mods.control_key() && self.mods.shift_key() };
+            if edit && self.board_editing() {
+                self.board_key(ev);
+                return;
+            }
+            if self.board.open && (edit || (!app_chord && self.board_key(ev))) {
+                return;
+            }
+        }
         // Keep the page's draft, but stop sending input to it while covered.
         if !settings_open && (self.keep_slip_key(ev) || self.address_key(ev)) { return; }
         // Esc leaves a page's fullscreen, as in any browser; the page is told.
@@ -8718,10 +8794,7 @@ impl App {
             return;
         }
 
-        // The profile card, then the atlas, own the keyboard while open.
-        if self.me_key(ev) {
-            return;
-        }
+        // The atlas owns the keyboard while open.
         if self.orrery_key(ev) {
             return;
         }
@@ -8754,10 +8827,16 @@ impl App {
                 if matches!(ev.logical_key, WKey::Named(NamedKey::Enter | NamedKey::Tab)) { self.prompt_accept_keys.insert(ev.physical_key); }
                 return;
             }
-        if self.settings_view.is_none() && self.palette.is_none() && self.blocks_key(ev) {
+        // Let Ask take Select All and Shift+word movement before the
+        // terminal interprets those chords as block selection or folding.
+        if self.settings_view.is_none() && self.palette.is_none() && self.confirm_stack.is_none()
+            && !self.ask_term().is_some_and(|t| t.confirm_close.is_some()) && self.ask_key(ev) {
+            if matches!(ev.logical_key, WKey::Named(NamedKey::Escape | NamedKey::Enter)) {
+                self.prompt_accept_keys.insert(ev.physical_key);
+            }
             return;
         }
-        if self.settings_view.is_none() && self.ask_key(ev) {
+        if self.settings_view.is_none() && self.palette.is_none() && self.blocks_key(ev) {
             return;
         }
         if self.tidy_key(ev) {
@@ -9104,6 +9183,9 @@ impl App {
 
         // Route to the focused pane.
         if self.settings_view.is_some() { return; }
+        // App shortcuts above still work. A focused Ask owns even unhandled
+        // control chords and key releases (e.g. a PTY using kitty keyboard mode).
+        if self.ask_term().is_some_and(|t| t.ask.as_ref().is_some_and(|a| a.focus)) { return; }
         if pressed {
             if self.cursor.hide_while_typing && !self.pointer_hidden && matches!(self.tabs.get_mut(self.active).map(|t| t.focused()), Some(Pane::Term(_))) {
                 self.window.set_cursor_visible(false);
@@ -9126,7 +9208,7 @@ impl App {
             self.dirty = true;
             return;
         }
-        // A hand waiting on the focused page: y/enter allows, n/esc denies, h allows the host; anything else takes over.
+        // Escape declines a waiting hand. Other input takes over and continues to the page.
         if ev.state == ElementState::Pressed && self.hands_key(&ev.logical_key) {
             self.dirty = true;
             return;
@@ -9658,9 +9740,9 @@ impl App {
     /// A page opened from a page nests under it: the tree grows with depth.
     pub(crate) fn place_in_stack(&mut self, source: usize, w: WebPane) {
         let root = source;
+        w.tab.shared.borrow_mut().opener_tab = Some(self.tabs[root].id);
         let mut tab = self.make_tab(Pane::Web(w), None);
         tab.parent = Some(self.tabs[root].id);
-        tab.closes_on_back = true;
         let parent_look = self.tabs[root].look.clone();
         tab.look = self.look_for(&tab.left, Some(&parent_look));
         self.collapsed.remove(&self.tabs[root].id);
@@ -9673,19 +9755,21 @@ impl App {
     /// has made: each becomes a pane where a link from that page would
     /// go, still joined to its opener.
     fn adopt_popups(&mut self) {
-        let mut ready: Vec<(usize, crate::browser::SharedRef, String)> = Vec::new();
-        for (i, tab) in self.tabs.iter().enumerate() {
+        let mut ready = Vec::new();
+        for tab in &self.tabs {
             for p in std::iter::once(&tab.left).chain(tab.right.as_ref()) {
                 if let Pane::Web(w) = p {
                     let container = w.container.clone();
                     let mut s = w.tab.shared.borrow_mut();
                     let (now, later): (Vec<_>, Vec<_>) = std::mem::take(&mut s.opened).into_iter().partition(|c| c.borrow().adopted.is_some());
                     s.opened = later;
-                    ready.extend(now.into_iter().map(|c| (i, c, container.clone())));
+                    ready.extend(now.into_iter().map(|c| (tab.id, c, container.clone())));
                 }
             }
         }
-        for (i, shared, container) in ready {
+        // Adopting an earlier popup may have shifted its siblings' indices.
+        for (source, shared, container) in ready {
+            let Some(i) = self.tabs.iter().position(|t| t.id == source) else { continue };
             let viewer = {
                 let mut c = shared.borrow_mut();
                 c.scale = self.scale;
@@ -9694,22 +9778,43 @@ impl App {
             if let Ok(mut config) = viewer.write() { *config = self.viewer_config(); }
             let Some(tab) = crate::browser::BrowserTab::adopt(shared) else { continue };
             let w = self.pane_for(tab, &container);
-            match self.behavior.links {
-                crate::settings::Links::Split if self.tabs.get(i).is_some_and(|t| t.right.is_none()) => {
-                    self.tabs[i].right = Some(Pane::Web(w));
-                    self.tabs[i].focus_right = true;
-                    self.activate(i);
-                }
-                crate::settings::Links::NewTab => {
-                    let tab = self.make_tab(Pane::Web(w), None);
-                    let at = self.add_tab(tab);
-                    self.activate(at);
-                }
-                _ => self.place_in_stack(i, w),
-            }
-            self.layout();
-            self.dirty = true;
+            self.place_linked_page(i, w, self.behavior.links);
         }
+    }
+
+    /// A link opened by the page or its context menu, possibly after the
+    /// user switched tabs. Resolve the source before placing the new page.
+    pub(crate) fn open_page_link(&mut self, source: u64, url: &str, container: &str, how: crate::settings::Links) {
+        let Some(i) = self.tabs.iter().position(|t| t.id == source) else { return };
+        if crate::widevine::is_chrome_settings(url) {
+            self.open_url_from(url, true, Some(source));
+            return;
+        }
+        if let Some(w) = self.new_web_pane_in(url, container) {
+            self.place_linked_page(i, w, how);
+        }
+    }
+
+    /// "Beside" opens a second pane, never a navigation in the first.
+    /// If both slots are occupied, keep the link in its source's stack.
+    fn place_linked_page(&mut self, i: usize, w: WebPane, how: crate::settings::Links) {
+        use crate::settings::Links;
+        w.tab.shared.borrow_mut().opener_tab = Some(self.tabs[i].id);
+        match how {
+            Links::Split if self.tabs[i].right.is_none() => {
+                self.tabs[i].right = Some(Pane::Web(w));
+                self.tabs[i].focus_right = true;
+                self.activate(i);
+            }
+            Links::NewTab => {
+                let tab = self.make_tab(Pane::Web(w), None);
+                let at = self.add_tab(tab);
+                self.activate(at);
+            }
+            _ => self.place_in_stack(i, w),
+        }
+        self.layout();
+        self.dirty = true;
     }
 
     /// Pages Chromium closed on their own account — a popup that closed
@@ -9755,7 +9860,10 @@ impl App {
             for id in &batch {
                 let Some(i) = self.tabs.iter().position(|t| t.id == *id) else { continue };
                 self.anchor_release(i);
-                if self.tabs.len() <= 1 {
+                if self.tabs.len() <= 1 || (!self.tabs[i].hatch && self.tabs[i].peek.is_none()
+                    && !self.tabs.iter().enumerate().any(|(j,t)| j != i && !t.hatch && t.peek.is_none())) {
+                    self.tabs[i].focus_right = false;
+                    self.tabs[i].solo = false;
                     self.tabs[i].left = Pane::Home(crate::home::HomePane::new());
                     self.tabs[i].right = None;
                     break;
@@ -9802,14 +9910,11 @@ impl App {
                 tab.left = r;
                 tab.focus_right = false;
                 tab.solo = false;
-            } else if self.tabs.len() > 1 {
-                self.selected.clear();
-                self.active = i;
-                self.close_tabs(true);
-                continue;
             } else {
-                // The last tab: the prompt takes its place.
-                self.tabs[i].left = Pane::Home(crate::home::HomePane::new());
+                // A single page agreed to leave. No other tab, even one
+                // stacked beneath this one, was asked to close.
+                self.finish_page_close(i);
+                continue;
             }
             self.layout();
             self.dirty = true;
@@ -9821,43 +9926,31 @@ impl App {
         self.adopt_popups();
         self.take_away_gone_pages();
         let mut opens = Vec::new();
-        for (i, tab) in self.tabs.iter().enumerate() {
-            for p in std::iter::once(&tab.left).chain(tab.right.as_ref()) {
-                if let Pane::Web(w) = p {
-                    if let Some(url) = w.tab.shared.borrow_mut().popup.take() {
-                        opens.push((i, url));
-                    }
-                }
-            }
-        }
-        // Links opened with modifiers: behind the current tab, or a new window.
-        let mut links: Vec<(String, bool)> = Vec::new();
+        let mut links = Vec::new();
         for tab in &self.tabs {
             for p in std::iter::once(&tab.left).chain(tab.right.as_ref()) {
                 if let Pane::Web(w) = p {
-                    links.append(&mut w.tab.shared.borrow_mut().link_open);
+                    let mut state = w.tab.shared.borrow_mut();
+                    if let Some(url) = state.popup.take() {
+                        opens.push((tab.id, w.container.clone(), url));
+                    }
+                    links.extend(state.link_open.drain(..).map(|(url, window)| (tab.id, w.container.clone(), url, window)));
                 }
             }
         }
-        for (url, window) in links {
+        // Modifier-clicks keep the actual source, even if another page
+        // came to the front before Chromium delivered the request.
+        for (source, container, url, window) in links {
             if window {
                 self.new_window_urls.push(url);
                 self.new_window_request = true;
-            } else {
-                self.open_url_behind(&url);
+            } else if let Some(i) = self.tabs.iter().position(|t| t.id == source) {
+                self.open_behind(i, &url, &container);
             }
             self.dirty = true;
         }
-        for (i, url) in opens {
-            match self.behavior.links {
-                crate::settings::Links::Stack => self.open_in_stack(i, &url),
-                crate::settings::Links::Split => {
-                    self.activate(i);
-                    self.open_url(&url, false);
-                }
-                crate::settings::Links::NewTab => self.open_url(&url, true),
-            }
-            self.dirty = true;
+        for (source, container, url) in opens {
+            self.open_page_link(source, &url, &container, self.behavior.links);
         }
     }
 
@@ -9909,6 +10002,16 @@ impl App {
             }
         }
         if prev != i {
+            // A late wheel reply must not fire when the tab next comes back.
+            if let Some(old) = self.tabs.get_mut(prev) {
+                for pane in std::iter::once(&mut old.left).chain(old.right.as_mut()) {
+                    if let Pane::Web(w) = pane {
+                        w.swipe_pending = None;
+                        w.swipe_free = None;
+                        w.swipe = None;
+                    }
+                }
+            }
             self.crumb_anim.replay(0.0, 1.0, self.motion.dur(base::CRUMB));
             self.play_event("tab.switch");
         }
@@ -10030,7 +10133,9 @@ impl App {
             None if mode == PaletteMode::New => Action::NewTerminal(self.behavior.default_profile),
             None => return,
         };
-        if matches!(mode, PaletteMode::Assistant(_) | PaletteMode::KeepKeyword) && action == Action::Noop {
+        let reviewing = matches!(mode, PaletteMode::Assistant(_) | PaletteMode::KeepKeyword)
+            || (mode == PaletteMode::NoteOpen && self.notes_side.history.is_some());
+        if reviewing && action == Action::Noop {
             self.palette = Some((mode, input));
             self.dirty = true;
             return;
@@ -10043,15 +10148,15 @@ impl App {
 
     /// A page in a new tab right after the current one, which stays in front:
     /// the ⌘/Ctrl-click tab. It wakes when you go to it.
-    pub(crate) fn open_url_behind(&mut self, url: &str) {
-        self.open_url_behind_in(url, &self.container.clone());
+    pub(crate) fn open_url_behind_in(&mut self, url: &str, container: &str) {
+        self.open_behind(self.active, url, container);
     }
 
-    pub(crate) fn open_url_behind_in(&mut self, url: &str, container: &str) {
+    fn open_behind(&mut self, source: usize, url: &str, container: &str) {
         if let Some(w) = self.new_web_pane_in(url, container) {
-            let mut tab = self.make_tab(Pane::Web(w), None);
-            tab.closes_on_back = true;
-            let at = (self.active + 1).min(self.tabs.len());
+            w.tab.shared.borrow_mut().opener_tab = self.tabs.get(source).map(|t| t.id);
+            let tab = self.make_tab(Pane::Web(w), None);
+            let at = (source + 1).min(self.tabs.len());
             self.insert_tab_at(at, tab);
             self.notice(nus_render::text::icons::GLOBE, "Opened Behind", crate::app::fit_cmd(url, 60));
             self.layout();
@@ -10059,6 +10164,10 @@ impl App {
     }
 
     pub(crate) fn open_url(&mut self, url: &str, new_tab: bool) {
+        self.open_url_from(url, new_tab, self.tabs.get(self.active).map(|t| t.id));
+    }
+
+    pub(crate) fn open_url_from(&mut self, url: &str, new_tab: bool, opener: Option<u64>) {
         // Chromium's own settings pages do not exist in nus's pages (they
         // load forever); protected content and the rest live in nus's.
         if crate::widevine::is_chrome_settings(url) {
@@ -10066,10 +10175,15 @@ impl App {
             self.notice(nus_render::text::icons::GLOBE, "Browser Settings", "chrome://settings lives here in nus · protected content is under PROTECTED CONTENT");
             return;
         }
-        if new_tab {
+        // An address can reuse a page or fill an empty right pane. A split
+        // with two other panes has no free slot, so leave both intact.
+        let occupied = self.tabs.get(self.active).is_some_and(|t| {
+            !matches!(t.left, Pane::Web(_)) && matches!(&t.right, Some(p) if !matches!(p, Pane::Web(_)))
+        });
+        if new_tab || occupied {
             if let Some(w) = self.new_web_pane(url) {
-                let mut tab = self.make_tab(Pane::Web(w), None);
-                tab.closes_on_back = true;
+                w.tab.shared.borrow_mut().opener_tab = opener;
+                let tab = self.make_tab(Pane::Web(w), None);
                 let at = self.add_tab(tab);
                 self.activate(at);
             }
@@ -10217,6 +10331,10 @@ impl App {
         }
         targets.sort_unstable();
         targets.dedup();
+        // A hoisted child is now a separate window. A stale selection or
+        // closing its former stack must not terminate that session.
+        targets.retain(|&i| self.tabs.get(i).is_some_and(|t| !t.hatch));
+        if targets.is_empty() { return; }
         if !force {
             if let Some(&root) = targets.iter().find(|&&i| !self.children(i).is_empty()) {
                 self.confirm_stack = Some(root);
@@ -10226,7 +10344,8 @@ impl App {
                 return;
             }
         }
-        if targets.len() >= self.tabs.len() {
+        // Only a surviving sidebar tab can take over the main window.
+        if !self.tabs.iter().enumerate().any(|(i,t)| !t.hatch && t.peek.is_none() && targets.binary_search(&i).is_err()) {
             if crate::private::enabled() {
                 let _ = self.proxy.send_event(crate::UserEvent::WindowControl(self.window.id(), 0));
                 return;
@@ -10355,7 +10474,7 @@ impl App {
         match self.closed.pop() {
             Some(Closed::Term(p)) => self.new_tab(p),
             Some(Closed::Held(info)) => self.attach_held(info),
-            Some(Closed::Web(url)) => self.open_url(&url, true),
+            Some(Closed::Web(url)) => self.open_url_from(&url, true, None),
             None => {}
         }
     }
@@ -10374,11 +10493,16 @@ impl App {
     }
 
     pub fn focus_changed(&mut self, focused: bool) {
+        if !focused && self.settings_preview.take().is_some() {
+            if self.settings_drag.take().is_some() { self.save_prefs(); }
+            self.dirty = true;
+        }
         self.caret_deadline.set(None);
         self.caret_dragging = false;
         if focused { self.last_key = crate::clock::now(); }
         if !focused {
             self.hotkey_recording = false;
+            self.ask_release();
             self.prompt_composing = false;
             self.prompt_accept_keys.clear();
             self.dismiss_tip();
@@ -10502,6 +10626,11 @@ impl App {
     }
 
     pub fn mouse_moved(&mut self, x: f32, y: f32) {
+        if self.settings_preview.is_some() {
+            self.mouse = (x, y);
+            if let Some(hit) = self.settings_drag { self.apply_setting(hit, x); }
+            return;
+        }
         let was = self.mouse;
         self.mouse = (x, y);
         self.tooltips.motion((x, y));
@@ -10512,6 +10641,10 @@ impl App {
         if self.pointer_hidden {
             self.window.set_cursor_visible(true);
             self.pointer_hidden = false;
+        }
+        if self.me_card.open {
+            if self.splash.is_none() { self.me_pointer(x, y); }
+            return;
         }
         self.refresh_sidebar_hover(x,y);
         if self.page_menu_motion(x, y) { return; }
@@ -10546,6 +10679,7 @@ impl App {
         self.term_drag(x, y);
         self.editor_motion(x, y);
         self.home_drag(x);
+        self.ask_drag(x);
         if self.settings_view.is_none() { self.address_drag(x); }
         self.dock_moved();
         if let Some((i, off, y0)) = self.drag_armed {
@@ -10690,6 +10824,7 @@ impl App {
     }
 
     pub fn mouse_button(&mut self, button: MouseButton, state: ElementState) {
+        if self.preview_mouse(button, state) { return; }
         self.tend_anchor();
         let (x, y) = self.mouse;
         let pressed = state == ElementState::Pressed;
@@ -10706,9 +10841,14 @@ impl App {
         if button == MouseButton::Left { self.caret_dragging = pressed; self.last_key = crate::clock::now(); }
         if pressed { self.last_key = crate::clock::now(); self.dismiss_tip(); }
         if self.splash.as_ref().is_some_and(|s|s.arrival) {
-            // Only the live Skip action (or existing keyboard shortcut) ends arrival.
+            if pressed && button == MouseButton::Left && self.arrival_skip_rect().contains(x, y) {
+                self.finish_arrival();
+                self.splash = None;
+                self.dirty = true;
+            }
             return;
         }
+        if self.me_mouse(button, state, x, y) { return; }
         if self.orrery_mouse(button, state, x, y) { return; }
         if self.win_menu {
             if let Some(hit) = self.side_hits.iter().rev().find(|(r, h)| r.contains(x, y) && matches!(h, SideHit::Window | SideHit::WinFront(_) | SideHit::Rename | SideHit::NewWindow)).map(|(_, h)| *h) {
@@ -10757,9 +10897,6 @@ impl App {
         if !pressed && button==MouseButton::Left && self.sidebar_resize.take().is_some(){self.save_prefs();self.apply_term_resizes(true);return;}
         if pressed && button==MouseButton::Left {if let Some(kind)=self.sidebar_resize_at(x,y){self.close_menus();self.sidebar_resize=Some(kind);return;}}
 
-        if self.me_mouse(button, state, x, y) {
-            return;
-        }
         if self.start_mouse(button, state, x, y) {
             return;
         }
@@ -11072,6 +11209,7 @@ impl App {
         }
         if !pressed && button == MouseButton::Left {
             self.home_release();
+            self.ask_release();
             self.dock_release();
         }
         if pressed && button == MouseButton::Left && self.palette.is_none() && self.dock_press(x, y) {
@@ -11275,7 +11413,16 @@ impl App {
     }
 
     pub fn wheel(&mut self, delta: MouseScrollDelta) {
+        if self.settings_preview.is_some() { return; }
         self.dismiss_tip();
+        if self.me_card.open {
+            let dy = match delta {
+                MouseScrollDelta::LineDelta(_, y) => y * self.wheel_step(),
+                MouseScrollDelta::PixelDelta(p) => p.y as f32,
+            };
+            self.me_wheel(self.mouse.0, self.mouse.1, dy);
+            return;
+        }
         if self.page_menu_wheel(delta) { return; }
         let (x, y) = self.mouse;
         if let Some(i) = self.tile_at(x, y).filter(|_| self.settings_view.is_none()) {
@@ -11290,7 +11437,6 @@ impl App {
         };
         if self.timeline_wheel(x,y,dy_px){return;}
         if self.page_dialog_blocks(x, y) { return; }
-        if self.me_wheel(x, y, dy_px) { return; }
         if self.palette.is_some() {
             let (at, max) = (self.palette_scroll, self.palette_scroll_max);
             self.palette_scroll = self.glide(crate::scrolling::Glider::Palette, at, -dy_px, max);
@@ -11308,7 +11454,7 @@ impl App {
             return;
         }
         if let Some(s) = self.settings_pane().filter(|s| s.rect.contains(x, y)) {
-            let (at, max) = (s.scroll, (self.settings_reach-s.rect.h+self.scale*48.0).max(0.0));
+            let (at, max) = (s.scroll, self.settings_scroll_max);
             let value = self.glide(crate::scrolling::Glider::Settings(0), at, -dy_px, max);
             if let Some(s) = self.settings_pane_mut() { s.scroll = value; }
             self.dirty = true;
@@ -11340,6 +11486,17 @@ impl App {
         };
         if self.library_wheel(x, y, dx_px, dy_px) { return; }
         if self.sky_wheel(x, y, dy_px) { return; }
+        self.pane_wheel(delta);
+    }
+
+    /// Hatch shares pane scrolling, but has no main window sidebar, tiles
+    /// or floating dialogs to hit-test at the same window-relative position.
+    pub(crate) fn pane_wheel(&mut self, delta: MouseScrollDelta) {
+        let (x, y) = self.mouse;
+        let dy_px = match delta {
+            MouseScrollDelta::LineDelta(_, y) => y * self.wheel_step(),
+            MouseScrollDelta::PixelDelta(p) => p.y as f32,
+        };
         let wheel_lines = self.behavior.wheel_lines as f32;
         let easing = self.behavior.scroll_easing;
         let shift = self.mods.shift_key();
@@ -11347,7 +11504,7 @@ impl App {
         let motion = self.motion.clone();
         let scale = self.scale;
         let cef_flags = cef_mods(self.mods);
-        let (settings_reach, welcome_reach, dl_reach) = (self.settings_reach, self.welcome_reach, self.download_ui.reach);
+        let (settings_scroll_max, welcome_reach, dl_reach) = (self.settings_scroll_max, self.welcome_reach, self.download_ui.reach);
         let Some(tab) = self.tabs.get(self.active) else { return };
         let tab_id = tab.id;
         // Which pane the wheel is over, and what to do there. The glides
@@ -11392,7 +11549,7 @@ impl App {
             }
             Do::Settings => {
                 let Some(s) = self.settings_pane() else { return };
-                let (at, max) = (s.scroll, (settings_reach - s.rect.h + scale * 48.0).max(0.0));
+                let (at, max) = (s.scroll, settings_scroll_max);
                 let v = self.glide(crate::scrolling::Glider::Settings(tab_id), at, -dy_px, max);
                 if let Some(s) = self.settings_pane_mut() {
                     s.scroll = v;
@@ -11494,7 +11651,7 @@ impl App {
                     MouseScrollDelta::LineDelta(x, y) => (x * 60.0, y * 60.0),
                     MouseScrollDelta::PixelDelta(p) => (p.x as f32 / scale, p.y as f32 / scale),
                 };
-                let sideways = sx.abs() > 2.0 * sy.abs() && sx.abs() > 0.5;
+                let sideways = sx.abs() > 2.0 * sy.abs() && sx.abs() > 0.5 && self.accept_swipe_input();
                 let tab = &mut self.tabs[self.active];
                 let pane = if right { tab.right.as_mut() } else { Some(&mut tab.left) };
                 let Some(Pane::Web(w)) = pane else { return };
@@ -11524,10 +11681,7 @@ impl App {
 
     /// The window's outer rect, remembered for "last size & place".
     pub(crate) fn remember_window(&mut self) {
-        // No `is_maximized()` here: on macOS winit answers it by toggling the
-        // window's style mask, which moves the window, which lands back here —
-        // a loop that ate the main thread. It's asked once, when the debounced
-        // save comes due.
+        // Query zoom only once, when the debounced save comes due.
         if self.fullscreen {
             return;
         }
@@ -12097,12 +12251,12 @@ impl App {
     /// Shells that have exited: the pane goes. A split's other pane takes
     /// the tab; a lone shell's tab closes (a new shell if it was the last).
     pub(crate) fn tend_shells(&mut self) {
-        let mut gone: Vec<(usize, bool)> = Vec::new();
+        let mut gone = Vec::new();
         for (i, tab) in self.tabs.iter_mut().enumerate() {
             for (right, p) in std::iter::once((false, &mut tab.left)).chain(tab.right.as_mut().map(|r| (true, r))) {
                 if let Pane::Term(t) = p {
-                    if t.pty.exit_code().is_some() {
-                        gone.push((i, right));
+                    if let Some(code) = t.pty.exit_after_output() {
+                        gone.push((i, right, code));
                     }
                 }
             }
@@ -12110,7 +12264,7 @@ impl App {
         if gone.is_empty() {
             return;
         }
-        for &(i, right) in gone.iter().rev() {
+        for &(i, right, code) in gone.iter().rev() {
             if self.anchor_ended(i, right) {
                 continue;
             }
@@ -12118,18 +12272,31 @@ impl App {
             if right {
                 tab.right = None;
                 tab.focus_right = false;
+                tab.solo = false;
             } else if let Some(r) = tab.right.take() {
                 tab.left = r;
                 tab.focus_right = false;
+                tab.solo = false;
             } else {
                 // A lone shell: the tab closes.
                 let was_active = i == self.active;
                 let tab = self.tabs.remove(i);
                 self.tile_forget(tab.id);
                 self.tab_removed(i);
-                if self.tabs.is_empty() {
-                    let p = self.behavior.default_profile;
-                    self.new_tab(p);
+                if tab.hatch {
+                    self.hatch_state.overview = true;
+                    if let Some(h) = &mut self.hatch {
+                        let message = match code {
+                            0 => "Shell exited".into(),
+                            u32::MAX => "Shell disconnected".into(),
+                            _ => format!("Shell exited with status {code}"),
+                        };
+                        h.notice = Some((message, crate::clock::now()));
+                    }
+                }
+                if self.tabs.iter().all(|t| t.hatch) {
+                    self.new_tab(self.behavior.default_profile);
+                    if self.tabs.iter().all(|t| t.hatch) { self.open_home(); }
                 } else if was_active {
                     let next = self.mru.first().copied().unwrap_or(0).min(self.tabs.len() - 1);
                     self.activate(next);

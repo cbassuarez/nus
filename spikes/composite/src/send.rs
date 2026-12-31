@@ -157,6 +157,10 @@ impl App {
         let px = self.terminal_px();
         let typo = self.behavior.typography.clone();
         for pane in std::iter::once(&mut tab.left).chain(tab.right.as_mut()) {
+            // Tab IDs are local to the originating window.
+            if let Pane::Web(w) = pane {
+                w.tab.shared.borrow_mut().opener_tab = None;
+            }
             if let Pane::Term(t) = pane {
                 // The rows were shaped against the other window's atlas.
                 t.grid.set_font(&self.fonts, self.f.term, px * t.zoom as f32 / 100.0);

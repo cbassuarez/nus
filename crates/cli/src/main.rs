@@ -600,6 +600,9 @@ fn main() -> ExitCode {
             ("block", Value::Object(opts))
         }
         "ask" => {
+            if let Ok(pane) = std::env::var("NUS_PANE") {
+                opts.insert("pane".into(), Value::String(pane));
+            }
             opts.insert("q".into(), Value::String(rest.join(" ")));
             ("ask", Value::Object(opts))
         }
@@ -754,7 +757,7 @@ const USAGE: &str = "usage: nus [<command> [args] [--json]]
   notify <words> [--title T] [--to-you] [--open URL] [--source NAME] · to this shell's row, or the window in front
   ping [--agent NAME] [--timeout SECS] send|run|request|list · see nus ping --help
   layout · layout save <name> · open <file>.nus.luau · ssh <host> [--split]
-  sync [now] · sync key [--paper] · sync join <key|24 words> · sync status · sync folder <path> · sync git <remote>
+  sync [now] · sync key [--paper] · sync join <key|24 words> · sync status · sync notes [on|off] · sync folder <path> · sync git <remote>
   sync pair [<code>] [--to ADDR] [--discover] [--qr] · sync devices · sync rotate · sync forge github [--gh]
   sync conflicts [diff <n> | keep <n> mine|theirs] · sync restore <file> [--at 3h|2d|DATE]
   find <words> [--scope pane|tab|window] [--case] · find --close

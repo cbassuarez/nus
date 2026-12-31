@@ -1,0 +1,44 @@
+# A middle tab may leave without taking its stack along.
+swipelinks stack
+tab {fixture}/child-tab.html?parent
+wait 1500
+pagepoint 90 30
+wait 1300
+pagepoint 90 30
+wait 1400
+assertlayout tabs=4 active=3
+pagepoint 90 162
+key z
+wait 350
+eval location.search+'|'+draft.value
+awaitreply ?grandchild|z
+activatetab 2
+wait 450
+wheel 0.5 0.5 1000 0 start
+wait 960
+wheel 0.5 0.5 0 0 end
+assertlayout tabs=3 active=1
+eval location.search
+awaitreply ?parent
+activatetab 2
+wait 420
+assertnodialog
+eval location.search+'|'+draft.value
+awaitreply ?grandchild|z
+
+# A link opened beside the parent cannot close either half of a split.
+swipelinks split
+activatetab 1
+wait 380
+pagepoint 90 30
+wait 1400
+assertlayout tabs=3 active=1 split=yes focus=right
+wheel 0.5 0.5 1000 0 start
+wait 800
+wheel 0.5 0.5 0 0 end
+assertlayout tabs=3 active=1 split=yes
+focus left
+wait 300
+wheel 0.5 0.5 1000 0 start
+wait 800
+assertlayout tabs=3 active=1 split=yes

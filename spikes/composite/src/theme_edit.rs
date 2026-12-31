@@ -330,7 +330,7 @@ fn parse_ghostty(name: &str, text: &str) -> Option<Imported> {
             _ => {}
         }
     }
-    if !any && out.paper.is_none() {
+    if !any && out.paper.is_none() && out.ink.is_none() {
         return None;
     }
     out.ansi = all16(ansi);
@@ -355,7 +355,7 @@ fn parse_windows_terminal(name: &str, text: &str) -> Option<Imported> {
 fn parse_vscode(name: &str, text: &str) -> Option<Imported> {
     let v: serde_json::Value = serde_json::from_str(text).ok()?;
     let colors = v.get("colors")?;
-    let g = |k: &str| colors.get(k).and_then(|x| x.as_str()).and_then(|s| parse_hex(&s[..s.len().min(7)]));
+    let g = |k: &str| colors.get(k).and_then(|x| x.as_str()).and_then(|s| s.get(..s.len().min(7))).and_then(parse_hex);
     let keys = ["Black", "Red", "Green", "Yellow", "Blue", "Magenta", "Cyan", "White", "BrightBlack", "BrightRed", "BrightGreen", "BrightYellow", "BrightBlue", "BrightMagenta", "BrightCyan", "BrightWhite"];
     let mut ansi = [None; 16];
     for (i, k) in keys.iter().enumerate() {

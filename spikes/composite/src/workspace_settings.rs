@@ -1,5 +1,6 @@
 //! Deep controls for assistants, typography and the shared prompt, in nus's native settings.
 use super::*;
+use crate::connections::{Connection as RouteEntry, Directory, Editor as ConnectionEditor, Kind as ConnectionKind, Part};
 use crate::{
     assistants::{self, Field},
     fonts::{Family, Weight},
@@ -8,6 +9,15 @@ use crate::{
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Hit {
     AssistantTab(usize),
+    AddConnection(ConnectionKind, bool),
+    EditConnection(u64),
+    UseConnection(u64),
+    AutoAsk,
+    SaveConnection(bool),
+    DeleteConnection,
+    CancelConnection,
+    CheckEndpoint(bool),
+    TerminalDefault(u8),
     Tools(u8),
     /// Connect (true) or disconnect an assistant's hooks: the Ledger's feed.
     Hooks(u8, bool),
@@ -18,7 +28,8 @@ pub enum Hit {
     Edit(Field),
     Memory,
     Template(u8),
-    Session(usize),
+    Session(u64),
+    BackToAsk,
     Work,
     PromptPreset(Preset),
     Source(Source, u8),
@@ -51,6 +62,13 @@ pub enum Hit {
     NotesTracking(i8),
     NotesMeasure(i8),
 }
+pub(crate) fn terminal_hit(pane: &str) -> Hit {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut h = DefaultHasher::new();
+    pane.hash(&mut h);
+    Hit::Session(h.finish())
+}
+
 fn hit(h: Hit) -> super::Hit {
     super::Hit::Workspace(h)
 }
@@ -79,8 +97,19 @@ pub fn label(h: Hit) -> String {
             "Assistants · {}",
             ["Connections", "Work", "Context", "Advanced"][i]
         ),
-        Hit::Check => "Check assistant connections".into(),
-        Hit::Default(i) => format!("Use {} by default", assistants::NAMES[i as usize]),
+        Hit::AddConnection(kind, acp) => format!("Add {} connection", if acp { "ACP".to_string() } else { format!("{kind:?}") }),
+        Hit::EditConnection(_) => "Edit connection".into(),
+        Hit::UseConnection(_) => "Select connection".into(),
+        Hit::AutoAsk => "Use automatic Ask selection".into(),
+        Hit::SaveConnection(false) => "Save connection".into(),
+        Hit::SaveConnection(true) => "Confirm removal".into(),
+        Hit::DeleteConnection => "Remove connection".into(),
+        Hit::CancelConnection => "Cancel changes".into(),
+        Hit::CheckEndpoint(true) => "Send small test prompt".into(),
+        Hit::CheckEndpoint(false) => "List models".into(),
+        Hit::TerminalDefault(i) => format!("Use {} for terminal sessions", assistants::NAMES[i as usize]),
+        Hit::Check => "Check built-in assistant connections".into(),
+        Hit::Default(i) => format!("Use {} for Ask", assistants::NAMES[i as usize]),
         Hit::Draft(i) => format!("Start {} session", assistants::NAMES[i as usize]),
         Hit::Setup(i, k) => format!(
             "{} {}",
@@ -97,7 +126,8 @@ pub fn label(h: Hit) -> String {
             "Draft {}",
             ["a task", "a plan", "a code review"][i as usize]
         ),
-        Hit::Session(i) => format!("Resume session {}", i + 1),
+        Hit::Session(_) => "Resume terminal".into(),
+        Hit::BackToAsk => "Back to Ask".into(),
         Hit::Work => "Open work in Hatch".into(),
         Hit::PromptPreset(p) => format!("Prompt preset · {}", p.name()),
         Hit::Source(s, k) => format!(
@@ -142,7 +172,7 @@ pub fn label(h: Hit) -> String {
         Hit::Home => "Open Home prompt".into(),
         Hit::Pairing(i) => format!(
             "Font pairing · {}",
-            ["Classic", "Clear", "Areal", "Expressive"][i as usize]
+            PAIRINGS[i as usize].0
         ),
         Hit::EditorFont(f) => format!("Editor font · {}", f.name()),
         Hit::EditorWeight(w) => format!("Editor weight · {}", w.name()),
@@ -167,6 +197,226 @@ pub fn label(h: Hit) -> String {
         Hit::NotesMeasure(k) => format!("Notes lines {}", if k < 0 { "shorter" } else { "longer" }),
     }
 }
+// Keep the samples and the command that applies a pairing on one source of truth.
+const PAIRINGS: [(&str, Family, Family); 4] = [
+    ("Classic", Family::Plex, Family::Plex),
+    ("Clear", Family::Areal, Family::JetBrains),
+    ("Areal", Family::ArealSemiMono, Family::ArealMono),
+    ("Expressive", Family::Areal, Family::Victor),
+];
+
+pub(crate) fn pairing(index: u8) -> (Family, Family) {
+    let &(_, ui, code) = PAIRINGS.get(index as usize).unwrap_or(&PAIRINGS[0]);
+    (ui, code)
+}
+
+enum Specimen {
+    Pair(u8),
+    Face(u8, Family),
+    Weight(u8, Weight),
+}
+
+fn specimen(hit: super::Hit) -> Option<Specimen> {
+    use super::Hit as H;
+    Some(match hit {
+        H::Workspace(Hit::Pairing(k)) => Specimen::Pair(k),
+        H::UiFont(f) => Specimen::Face(0, f),
+        H::TermFont(f) => Specimen::Face(1, f),
+        H::Workspace(Hit::EditorFont(f)) => Specimen::Face(2, f),
+        H::Workspace(Hit::NotesFont(f)) => Specimen::Face(3, f),
+        H::UiWeight(w) => Specimen::Weight(0, w),
+        H::TermWeight(w) => Specimen::Weight(1, w),
+        H::Workspace(Hit::EditorWeight(w)) => Specimen::Weight(2, w),
+        H::Workspace(Hit::NotesWeight(w)) => Specimen::Weight(3, w),
+        _ => return None,
+    })
+}
+
+pub(super) fn is_studio_font(hit: super::Hit) -> bool {
+    specimen(hit).is_some()
+}
+
+impl App {
+    fn role_font(&self, role: u8) -> (Family, Weight) {
+        let b = &self.behavior;
+        let c = &b.typography;
+        match role {
+            0 => (b.ui_font, b.ui_weight),
+            1 => (b.term_font, b.term_weight),
+            2 => (c.editor_family, c.editor_weight),
+            _ => (c.notes_family, c.notes_weight),
+        }
+    }
+
+    // Four and six face strips break into even rows. The same geometry drives
+    // scrolling, clipping, pointer targets and the specimens themselves.
+    fn font_grid(&self, items: &[(String, super::Hit, bool)], w: f32) -> (usize, f32, f32) {
+        let (min, height) = match items.first().and_then(|item| specimen(item.1)) {
+            Some(Specimen::Pair(_)) => (156.0, 76.0),
+            Some(Specimen::Weight(..)) => (111.0, 38.0),
+            _ => (170.0, 74.0),
+        };
+        let gap = self.px(8.0);
+        let cols = (1..=items.len())
+            .rev()
+            .find(|&n| items.len() % n == 0 && n as f32 * (self.px(min) + gap) <= w + gap)
+            .unwrap_or(1);
+        (cols, self.px(height), gap)
+    }
+
+    pub(super) fn studio_fonts_height(&self, items: &[(String, super::Hit, bool)], w: f32) -> f32 {
+        let (cols, h, gap) = self.font_grid(items, w);
+        items.len().div_ceil(cols) as f32 * (h + gap) + self.px(8.0)
+    }
+
+    pub(super) fn draw_studio_fonts(
+        &mut self,
+        scene: &mut Scene,
+        r: Rect,
+        items: Vec<(String, super::Hit, bool)>,
+    ) {
+        let (cols, h, gap) = self.font_grid(&items, r.w);
+        let pitch = (r.w + gap) / cols as f32;
+        let ink = self.theme.ink;
+        let pad = self.px(12.0);
+        for (i, (name, hit, on)) in items.into_iter().enumerate() {
+            let x = r.x + ((i % cols) as f32 * pitch).round();
+            let y = r.y + (i / cols) as f32 * (h + gap);
+            let right = r.x + ((i % cols + 1) as f32 * pitch).round() - gap;
+            let card = Rect::new(x, y, right - x, h);
+            let visible = scene.clip().map_or(card, |clip| card.intersect(&clip));
+            if visible.h <= 0.0 || visible.w <= 0.0 {
+                continue;
+            }
+            let Some(kind) = specimen(hit) else {
+                continue;
+            };
+            self.settings_hits.push((card, hit));
+            let key = hover_key(&format!("specimen:{hit:?}"), i);
+            let hover = self.studio_hover(scene, card, key);
+            let color = if on { self.on_fill(ink) } else { ink };
+            if on {
+                scene.rect(card, ink);
+            } else {
+                scene.rect(card, fade(ink, 0.025 + 0.06 * hover));
+                scene.outline(card, self.px(1.0), fade(ink, 0.27 + 0.55 * hover));
+                if hover > 0.0 {
+                    scene.hline(
+                        x,
+                        card.bottom() - self.px(2.0),
+                        card.w * hover,
+                        self.px(2.0),
+                        ink,
+                    );
+                }
+            }
+
+            let style = Style {
+                color,
+                tracking: 0.0,
+                ..self.ui()
+            };
+            let width = (card.w - 2.0 * pad).max(1.0);
+            match kind {
+                Specimen::Pair(index) => {
+                    let (ui, code) = pairing(index);
+                    let title = Style {
+                        font: self.font_face(ui, Weight::Regular, ""),
+                        px: self.px(22.0),
+                        ..style
+                    };
+                    let sample = Style {
+                        font: self.font_face(code, Weight::Regular, ""),
+                        px: self.px(15.0),
+                        ..style
+                    };
+                    self.fonts.draw(
+                        scene,
+                        title,
+                        x + pad,
+                        y + self.px(31.0),
+                        &self.fit(title, name, width),
+                    );
+                    self.fonts
+                        .draw(scene, sample, x + pad, y + self.px(59.0), &self.fit(sample, "fn main() {}", width));
+                    if visible.contains(self.mouse.0, self.mouse.1) {
+                        self.offer_tip(
+                            key,
+                            visible,
+                            format!(
+                                "Interface · {}\nTerminal and editor · {}",
+                                ui.name(),
+                                code.name()
+                            ),
+                        );
+                    }
+                }
+                Specimen::Face(role, family) => {
+                    let (_, weight) = self.role_font(role);
+                    let face = Style {
+                        font: self.font_face(family, weight, ""),
+                        px: self.px(23.0),
+                        ..style
+                    };
+                    let sample = if self.fonts.measure(face, "Aa 0O 1lI") <= width - self.px(18.0) {
+                        "Aa 0O 1lI"
+                    } else {
+                        "Aa 0O"
+                    };
+                    self.fonts
+                        .draw(scene, face, x + pad, y + self.px(32.0), &self.fit(face, sample, width - self.px(18.0)));
+                    if on {
+                        let size = self.px(16.0);
+                        self.fonts.draw_icon(
+                            scene,
+                            icons::CHECK,
+                            size,
+                            card.right() - pad - size,
+                            y + self.px(15.0),
+                            color,
+                        );
+                    }
+                    let caption = Style {
+                        px: self.px(12.0) * self.behavior.typography.ui_scale,
+                        ..style
+                    };
+                    let label = self.fit(caption, name.as_str(), width);
+                    self.fonts
+                        .draw(scene, caption, x + pad, y + self.px(59.0), &label);
+                    if label.as_ref() != name.as_str() {
+                        self.offer_tip(key, visible, name);
+                    }
+                }
+                Specimen::Weight(role, weight) => {
+                    let (family, _) = self.role_font(role);
+                    let system = self
+                        .behavior
+                        .typography
+                        .system
+                        .get(role as usize)
+                        .cloned()
+                        .unwrap_or_default();
+                    let font = self.font_face(family, weight, &system);
+                    let mut face = Style {
+                        font,
+                        px: self.px(14.0),
+                        ..style
+                    };
+                    let available = (card.w - self.px(12.0)).max(1.0);
+                    let span = self.fonts.measure(face, &name);
+                    if span > available {
+                        face.px = (face.px * available / span).floor().max(self.px(10.0));
+                    }
+                    let text = self.fit(face, name, available);
+                    let start = x + (card.w - self.fonts.measure(face, &text)) * 0.5;
+                    self.fonts
+                        .draw(scene, face, start, y + self.px(24.0), &text);
+                }
+            }
+        }
+    }
+}
+
 impl App {
     pub(super) fn apply_workspace_setting(&mut self, h: Hit) {
         match h {
@@ -180,7 +430,47 @@ impl App {
                 }
             }
             Hit::Check => self.assistants.refresh(self.behavior.assistants.clone()),
-            Hit::Default(i) => self.behavior.ask_backend = assistants::BINS[i as usize].into(),
+            Hit::Default(i) => self.set_ask_destination(assistants::BINS[i as usize].into()),
+            Hit::TerminalDefault(i) => self.behavior.assistants.terminal = assistants::BINS[i as usize].into(),
+            Hit::AutoAsk => self.set_ask_destination(String::new()),
+            Hit::AddConnection(kind, acp) => {
+                let entry = RouteEntry { kind, acp, ..Default::default() };
+                self.show_connection_editor(Some(ConnectionEditor {entry, ..Default::default()}));
+            }
+            Hit::EditConnection(token) => {
+                match Directory::read().and_then(|dir| dir.find(token).cloned()) {
+                    Ok(c) if !c.legacy => self.show_connection_editor(Some(ConnectionEditor {
+                        original: Some(c.clone()), entry: c, ..Default::default()
+                    })),
+                    Ok(_) => {},
+                    Err(message) => self.notice_problem("Connection unavailable", message),
+                }
+            }
+            Hit::UseConnection(token) => {
+                let result = Directory::read().and_then(|mut dir| {
+                    let c = dir.find(token)?;
+                    if c.kind == ConnectionKind::Work {
+                        dir.select_work(token)?;
+                    } else {
+                        self.set_ask_destination(c.id());
+                    }
+                    Ok(())
+                });
+                if let Err(message) = result { self.notice_problem("Connection unavailable", message); }
+            }
+            Hit::CheckEndpoint(test) => {
+                if let Some(e) = self.assistants.editor.as_mut() { e.probe(test); }
+            }
+            Hit::SaveConnection(remove) => self.finish_connection_editor(remove),
+            Hit::DeleteConnection => {
+                if let Some(e) = self.assistants.editor.as_mut() { e.deleting = true; }
+                if let Some(s) = self.settings_pane_mut() { s.scroll = 0.0; }
+            }
+            Hit::CancelConnection => {
+                if let Some(e) = self.assistants.editor.as_mut().filter(|e|e.deleting) {
+                    e.deleting = false;
+                } else { self.show_connection_editor(None); }
+            }
             Hit::Draft(i) => self.draft_assistant(i, ""),
             Hit::Setup(i, k) => self.assistant_setup(i, k),
             Hit::Edit(Field::Model(i)) => self.choose_model(i),
@@ -197,7 +487,35 @@ impl App {
                     ][k as usize],
                 );
             }
-            Hit::Session(i) => self.activate(i),
+            Hit::Session(_) => {
+                let target = self.tabs.iter().enumerate()
+                    .filter(|(_, tab)| tab.peek.is_none())
+                    .find_map(|(i, tab)| std::iter::once((false, &tab.left))
+                        .chain(tab.right.as_ref().map(|p| (true, p)))
+                        .find_map(|(right, p)| match p {
+                            Pane::Term(t) if terminal_hit(&t.pane_uid) == h => Some((i, right)),
+                            _ => None,
+                        }));
+                if let Some((i, right)) = target {
+                    if self.tabs[i].hatch {
+                        self.close_settings();
+                        self.open_hatch_target(crate::hatch_work::Target {
+                            window: u64::from(self.window.id()), tab: self.tabs[i].id, right,
+                        });
+                    } else {
+                        self.tabs[i].focus_right = right;
+                        self.activate(i);
+                    }
+                } else {
+                    self.notice_problem("Session ended", "The original terminal is no longer available.");
+                }
+            }
+            Hit::BackToAsk => {
+                self.close_settings();
+                if let Some(ask) = self.ask_term().and_then(|t| t.ask.as_mut()) {
+                    ask.focus = true;
+                }
+            }
             Hit::Work => self.run(crate::app::Action::Hatch),
             Hit::PromptPreset(p) => {
                 // Shortcuts and the engine are yours, not the preset's.
@@ -414,15 +732,138 @@ impl App {
         rows.extend(options);
         rows
     }
+    fn show_connection_editor(&mut self, editor: Option<ConnectionEditor>) {
+        self.assistants.editor = editor;
+        self.assistants.tab = 0;
+        self.settings_focus = None;
+        if let Some(s) = self.settings_pane_mut() { s.scroll = 0.0; }
+        self.dirty = true;
+    }
+
+    fn finish_connection_editor(&mut self, remove: bool) {
+        let Some(editor) = &self.assistants.editor else { return };
+        if remove != editor.deleting { return; }
+        let was_ask = editor.original.as_ref().is_some_and(|c| c.id() == self.behavior.ask_backend);
+        if let Err(detail) = Directory::read().and_then(|mut dir| dir.update(editor, remove)) {
+            self.notice_problem("Connection unchanged", detail);
+            return;
+        }
+        if was_ask && !remove { self.behavior.ask_backend = editor.entry.id(); }
+        // Reusing a removed name must not implicitly select a new destination.
+        if was_ask && remove {
+            self.behavior.ask_backend = "unavailable".to_owned();
+            self.notice(nus_render::text::icons::ASSISTANT, "Choose an Ask destination", "Sending is paused until you select one.");
+        }
+        self.show_connection_editor(None);
+    }
+
+    fn connection_form(&self, editor: &ConnectionEditor) -> Vec<(String, Control)> {
+        let c = &editor.entry;
+        let title = if editor.original.is_none() {"Add"} else {"Edit"};
+        if editor.deleting {
+            return vec![
+                info(format!("Remove {} from this device? Running requests keep their original connection.", c.name)),
+                (String::new(),buttons(vec![("Remove", Hit::SaveConnection(true)), ("Keep", Hit::CancelConnection)]))
+            ];
+        }
+        let mut rows = vec![(format!("{} · {}", title, c.label()), Control::Caption)];
+        let field = |part: Part, value: &str, empty: &str| {
+            let shown = if value.is_empty() { empty.to_owned() } else { crate::secrets::scrub(value).text };
+            (part.label().to_owned(), buttons(vec![(&shown, Hit::Edit(Field::Connection(part)))]))
+        };
+        rows.push(field(Part::Name, &c.name, "Choose a name"));
+        match c.kind {
+            ConnectionKind::Endpoint => {
+                rows.push(info("OpenAI-compatible chat completions. Use the base URL including /v1, such as http://127.0.0.1:1234/v1 for a local server."));
+                rows.push(field(Part::Base, &c.url, "Enter URL"));
+                rows.push(field(Part::Variable, &c.key_env, "Optional · e.g. MY_SERVER_API_KEY"));
+                rows.push(field(Part::Model, &c.model, "Enter or choose a model ID"));
+                rows.push((String::new(), buttons(vec![("List models", Hit::CheckEndpoint(false)), ("Send test", Hit::CheckEndpoint(true))])));
+                rows.push(info("List models contacts the server. Send test asks it to reply OK and may incur a charge. Neither sends workspace data."));
+                if !editor.status.is_empty() { rows.push(info(editor.status.clone())); }
+            }
+            ConnectionKind::Command => {
+                rows.push(info("This command runs in your shell. It reads the question from stdin and writes a single answer to stdout."));
+                rows.push(field(Part::Command, &c.command, "Enter command"));
+            }
+            ConnectionKind::Work => {
+                rows.push(info(if c.acp {
+                    "Start an ACP v1 agent over stdio. The agent owns model settings and login. Permission requests are declined."
+                } else {
+                    "Run a trusted command in a separate Git worktree. It receives the task on stdin and can edit files in the copy."
+                }));
+                rows.push(field(Part::Command, &c.command, if c.acp { "Enter ACP server command" } else { "Enter command" }));
+                if c.acp {
+                    rows.push(field(Part::Model, &c.model, "Optional · use agent default"));
+                    rows.push(info("A pinned model requires agent support and confirmation. If unavailable, the task stops before sending your prompt."));
+                }
+                rows.push(field(Part::Check, &c.check, "Enter project check · required to apply"));
+                rows.push(info("The copy starts at HEAD. Your working edits stay here. Commands run with your account’s access. PORT and NUS_TEST_PORT identify a spare test port."));
+            }
+        }
+        rows.push(info("Saved on this device. Keep credentials in your tool’s login or environment."));
+        let mut actions = vec![("Save connection", Hit::SaveConnection(false)), ("Cancel", Hit::CancelConnection)];
+        if editor.original.is_some() { actions.push(("Remove…", Hit::DeleteConnection)); }
+        rows.push((String::new(), buttons(actions)));
+        rows
+    }
+
     pub(super) fn assistants_settings(&self) -> Vec<(String, Control)> {
-        let mut rows=vec![info("Claude, Codex and Ollama, reachable from one workspace. Start a real terminal session, choose where prompts go, and keep ongoing work in Hatch."),
-   (String::new(),strip(["Connections","Work","Context","Advanced"].into_iter().enumerate().map(|(i,n)|(n,Hit::AssistantTab(i),self.assistants.tab==i)).collect()))];
+        if self.assistants.tab == 0 {
+            if let Some(e) = &self.assistants.editor {
+                return self.connection_form(e);
+            }
+        }
+        let mut tabs: Vec<_> = ["Connections","Work","Context","Advanced"].into_iter()
+            .enumerate().map(|(i,n)|(n,Hit::AssistantTab(i),self.assistants.tab==i)).collect();
+        if self.tabs.get(self.active).is_some_and(|t| matches!(t.focused_ref(), Pane::Term(term) if term.ask.is_some())) {
+            tabs.push(("Back to Ask", Hit::BackToAsk, false));
+        }
+        let mut rows = vec![(String::new(), strip(tabs))];
         match self.assistants.tab {
             0 => {
-                rows.push(("INTELLIGENCE".into(), Control::Intelligence));
-                rows.push(info("One level for every launch. Claude on Auto picks its model from it and every level sets its effort; Codex gets the matching reasoning effort. Drag the ring, tap either side of it, or drag around the dial in the preview; click the nucleus for the next Claude model. Launching, ⌥← and ⌥→ turn it."));
+                let dir = Directory::read();
+                let selected = &self.behavior.ask_backend;
+                let label = selected.strip_prefix("declared:").or_else(|| selected.strip_prefix("endpoint:"));
+                let name = match label {
+                    Some(name) if !dir.as_ref().is_ok_and(|d| d.items.iter().any(|c| c.id()==*selected)) => format!("{name} (unavailable)"),
+                    Some(name) => name.to_string(),
+                    None if selected.is_empty() => "Automatic".into(),
+                    None if selected == "unavailable" => "Choose a connection".into(),
+                    None => selected.to_string(),
+                };
+                let work = dir.as_ref().ok().map(|d| d.work.as_str()).filter(|s| !s.is_empty()).unwrap_or("Choose an agent");
+                rows.push(info(format!("Ask · {name}    /    Work · {work}    /    Terminal · {}", assistants::NAMES[self.default_assistant() as usize])));
+                rows.push(("ADD A CONNECTION".into(), buttons(vec![
+                    ("Model endpoint", Hit::AddConnection(ConnectionKind::Endpoint, false)),
+                    ("Ask command", Hit::AddConnection(ConnectionKind::Command, false)),
+                    ("Work command", Hit::AddConnection(ConnectionKind::Work, false)),
+                    ("ACP agent", Hit::AddConnection(ConnectionKind::Work, true)),
+                ])));
+                rows.push(info("Ask returns one answer. Work runs in a separate copy for review in Hatch. Terminal opens an interactive CLI."));
+                match dir {
+                    Err(e) => rows.push(info(e)),
+                    Ok(directory) => {
+                        for c in directory.items {
+                            let is_work = c.kind == ConnectionKind::Work;
+                            let active = if is_work {directory.work==c.name} else {c.id()==*selected};
+                            let title = if c.kind == ConnectionKind::Endpoint {
+                                format!("{} · {} · {}", c.name, c.label(), c.model)
+                            } else { format!("{} · {}", c.name, c.label()) };
+                            let mut actions = vec![(if is_work { "Use for Work" } else { "Use for Ask" },Hit::UseConnection(c.token()),active)];
+                            if !c.legacy { actions.push(("Edit", Hit::EditConnection(c.token()), false)); }
+                            rows.push((title, strip(actions)));
+                        }
+                    }
+                }
+                rows.push((String::new(),strip(vec![("Automatic Ask", Hit::AutoAsk, selected.is_empty())])));
+                let id = self.default_assistant() as usize;
+                let model = &self.behavior.assistants.providers[id].model;
+                if id == 1 || (id == 0 && !model.to_lowercase().contains("haiku")) {
+                    rows.push((format!("{} · TERMINAL EFFORT", assistants::NAMES[id].to_uppercase()), Control::Intelligence));
+                }
                 rows.push((
-                    "CONNECTIONS".into(),
+                    "BUILT-IN TERMINAL TOOLS".into(),
                     buttons(vec![(
                         if self.assistants.pending.is_some() {
                             "Checking…"
@@ -432,7 +873,7 @@ impl App {
                         Hit::Check,
                     )]),
                 ));
-                rows.push(info(if self.assistants.pending.is_some(){"Checking CLI versions and authentication or service availability. No model prompt is sent.".into()}else{self.assistants.checked_at.map(|at|format!("Last checked {} seconds ago. This checks account presence and service access; a model response is verified when you start work.",crate::clock::since(at).as_secs())).unwrap_or("Check connections to verify installed commands, sign-in and Ollama models. Your existing CLI accounts stay with their providers.".into())}));
+                rows.push(info(if self.assistants.pending.is_some(){"Checking installed tools and sign-in…".into()}else{self.assistants.checked_at.map(|at|format!("Checked {} seconds ago. These checks send no prompt.",crate::clock::since(at).as_secs())).unwrap_or("Check connections runs installed tools to verify sign-in and list models. A tool may ask for Keychain access.".into())}));
                 for i in 0..3 {
                     let e = &self.assistants.entries[i];
                     let config = &self.behavior.assistants.providers[i];
@@ -456,10 +897,10 @@ impl App {
                     )));
                     rows.push((
                         format!(
-                            "MODEL · {}",
+                            "Model · {}",
                             if config.model.is_empty() {
                                 match i {
-                                    0 => "auto · follows intelligence",
+                                    0 => "auto · terminal effort",
                                     1 => "provider default",
                                     _ => "choose a model",
                                 }
@@ -481,8 +922,13 @@ impl App {
                         strip(vec![
                             ("Start session", Hit::Draft(i as u8), false),
                             (
-                                "Use by default",
+                                "Use for Ask",
                                 Hit::Default(i as u8),
+                                self.behavior.ask_backend == assistants::BINS[i],
+                            ),
+                            (
+                                "Use for terminal",
+                                Hit::TerminalDefault(i as u8),
                                 self.default_assistant() as usize == i,
                             ),
                             (
@@ -496,8 +942,14 @@ impl App {
                 }
             }
             1 => {
+                let agent = crate::connections::work();
+                rows.push(info(match agent {
+                    Some(c) => format!("{} is ready for Work. Start a task in Ask and review the result in Hatch.", c.name),
+                    None => "To run a task in a copy, add a Work command or ACP agent under Connections and choose Use for Work.".into()
+                }));
+                rows.push((String::new(), buttons(vec![("Connections", Hit::AssistantTab(0)), ("Open Hatch", Hit::Work)])));
                 rows.push((
-                    "START WORK".into(),
+                    "NEW TERMINAL SESSION".into(),
                     buttons(vec![
                         ("New task", Hit::Template(0)),
                         ("Plan a change", Hit::Template(1)),
@@ -505,16 +957,14 @@ impl App {
                     ]),
                 ));
                 rows.push(info(format!("Starting folder: {}. Each launch shows the assistant, command and destination first. Sessions remain real terminals: type, interrupt, resume, or move them to Hatch.",self.assistant_folder())));
-                rows.push((
-                    "ONGOING WORK".into(),
-                    buttons(vec![("Open Hatch", Hit::Work)]),
-                ));
-                for (i, t) in self.tabs.iter().enumerate() {
-                    if matches!(t.left, Pane::Term(_)) {
-                        rows.push((
-                            t.title(),
-                            buttons(vec![("Resume terminal", Hit::Session(i))]),
-                        ));
+                rows.push(("ONGOING SESSIONS".into(), Control::Caption));
+                for tab in self.tabs.iter().filter(|t| t.peek.is_none()) {
+                    for (right, pane) in std::iter::once((false, &tab.left)).chain(tab.right.as_ref().map(|p| (true, p))) {
+                        let Pane::Term(t) = pane else {continue};
+                        let side = if tab.right.is_none() { "" } else if right { " · right" } else { " · left" };
+                        let title = if t.title.is_empty() { tab.title() } else { t.title.clone() };
+                        let label = if tab.hatch { "Open in Hatch" } else { "Resume terminal" };
+                        rows.push((format!("{title}{side}"), buttons(vec![(label, terminal_hit(&t.pane_uid))])));
                     }
                 }
             }
@@ -524,6 +974,7 @@ impl App {
                     Control::Choice(
                         crate::askctx::Ctx::ALL
                             .iter()
+                            .filter(|&&c| !matches!(c, crate::askctx::Ctx::Page | crate::askctx::Ctx::Tabs))
                             .map(|&c| {
                                 (
                                     c.key().to_uppercase(),
@@ -534,7 +985,7 @@ impl App {
                             .collect(),
                     ),
                 ));
-                rows.push(info("These are the default context chips for questions in nus's Ask panel. You can change them before each question. Direct terminal sessions use the CLI's own project context and instructions."));
+                rows.push(info("These are the defaults for Ask. To share page text or the list of tab titles and URLs, opt in on that question. Terminal sessions use their own project context."));
                 rows.push((
                     "BROWSER TOOL PERMISSIONS".into(),
                     Control::Choice(vec![
@@ -629,24 +1080,21 @@ impl App {
     pub(super) fn fonts_settings(&self) -> Vec<(String, Control)> {
         let b = &self.behavior;
         let c = &b.typography;
-        let mut rows=vec![info("Choose a pairing, then tune the interface, terminal and editor independently. Changes are live and saved automatically. Terminal and editor choices keep fixed-width columns."),
-   ("PAIRINGS".into(),buttons(vec![("Classic",Hit::Pairing(0)),("Clear",Hit::Pairing(1)),("Areal",Hit::Pairing(2)),("Expressive",Hit::Pairing(3))])),
-   ("LIVE TYPE SPECIMEN".into(),Control::FontProof)];
+        let mut rows = vec![
+            (
+                "FONT PAIRINGS".into(),
+                buttons(PAIRINGS.iter().enumerate().map(|(i, &(name, _, _))| {
+                    (name, Hit::Pairing(i as u8))
+                }).collect()),
+            ),
+            info("Choosing a pairing replaces your fonts and resets sizes, weights and spacing. To change just one font, choose it below."),
+        ];
         for role in 0..3u8 {
             let name = ["INTERFACE", "TERMINAL", "EDITOR"][role as usize];
-            let family = match role {
-                0 => b.ui_font,
-                1 => b.term_font,
-                _ => c.editor_family,
-            };
-            let weight = match role {
-                0 => b.ui_weight,
-                1 => b.term_weight,
-                _ => c.editor_weight,
-            };
+            let (family, weight) = self.role_font(role);
             rows.push((name.into(), Control::Caption));
             rows.push((
-                "FAMILY".into(),
+                format!("{name} FONT"),
                 Control::Strip(
                     (if role == 0 {
                         Family::ALL.to_vec()
@@ -670,7 +1118,7 @@ impl App {
             ));
             rows.push((
                 format!(
-                    "INSTALLED · {}",
+                    "{name} · {}",
                     if c.system[role as usize].is_empty() {
                         "bundled font"
                     } else {
@@ -678,12 +1126,12 @@ impl App {
                     }
                 ),
                 buttons(vec![(
-                    "Choose installed font or one from profile/fonts",
+                    "Choose installed font…",
                     Hit::Edit(Field::Font(role)),
                 )]),
             ));
             rows.push((
-                "WEIGHT".into(),
+                format!("{name} WEIGHT"),
                 Control::Strip(
                     Weight::ALL
                         .into_iter()
@@ -703,10 +1151,10 @@ impl App {
             ));
             rows.push((
                 if role == 0 {
-                    format!("SIZE · {}%", (c.ui_scale * 100.0).round())
+                    format!("{name} SIZE · {}%", (c.ui_scale * 100.0).round())
                 } else {
                     format!(
-                        "SIZE · {} PT",
+                        "{name} SIZE · {} PT",
                         if role == 1 {
                             c.terminal_size
                         } else {
@@ -722,7 +1170,7 @@ impl App {
             if role > 0 {
                 rows.push((
                     format!(
-                        "LINE SPACING · {:.2}×",
+                        "{name} LINE SPACING · {:.2}×",
                         if role == 1 {
                             c.terminal_line
                         } else {
@@ -737,7 +1185,7 @@ impl App {
             }
             if role == 1 {
                 rows.push((
-                    format!("COLUMN SPACING · {:.2} PX", c.terminal_spacing),
+                    format!("TERMINAL COLUMN SPACING · {:.2} PX", c.terminal_spacing),
                     buttons(vec![("−", Hit::Tracking(-1)), ("+", Hit::Tracking(1))]),
                 ));
             }
@@ -746,51 +1194,34 @@ impl App {
         // editor's.
         rows.push(("NOTES".into(), Control::Caption));
         rows.push((
-            "FAMILY".into(),
-            Control::Strip(Family::MONO.to_vec().into_iter().map(|f| (f.name().into(), hit(Hit::NotesFont(f)), c.notes_family == f)).collect()),
+            "NOTES FONT".into(),
+            Control::Strip(Family::ALL.into_iter().map(|f| (f.name().into(), hit(Hit::NotesFont(f)), c.notes_family == f)).collect()),
         ));
         rows.push((
-            "WEIGHT".into(),
+            "NOTES WEIGHT".into(),
             Control::Strip(Weight::ALL.into_iter().map(|w| (w.name().into(), hit(Hit::NotesWeight(w)), w == c.notes_weight)).collect()),
         ));
-        rows.push((format!("SIZE · {} PT", c.notes_size), buttons(vec![("−", Hit::TypeSize(3, -1)), ("+", Hit::TypeSize(3, 1))])));
-        rows.push((format!("LINE SPACING · {:.2}×", c.notes_line), buttons(vec![("−", Hit::TypeLine(3, -1)), ("+", Hit::TypeLine(3, 1))])));
-        rows.push((format!("COLUMN SPACING · {:.2} PX", c.notes_spacing), buttons(vec![("−", Hit::NotesTracking(-1)), ("+", Hit::NotesTracking(1))])));
+        rows.push((format!("NOTES SIZE · {} PT", c.notes_size), buttons(vec![("−", Hit::TypeSize(3, -1)), ("+", Hit::TypeSize(3, 1))])));
+        rows.push((format!("NOTES LINE SPACING · {:.2}×", c.notes_line), buttons(vec![("−", Hit::TypeLine(3, -1)), ("+", Hit::TypeLine(3, 1))])));
+        rows.push((format!("NOTES COLUMN SPACING · {:.2} PX", c.notes_spacing), buttons(vec![("−", Hit::NotesTracking(-1)), ("+", Hit::NotesTracking(1))])));
         rows.push((
-            if c.notes_measure == 0 { "LINE LENGTH · THE PANE'S WIDTH".into() } else { format!("LINE LENGTH · {} CHARACTERS", c.notes_measure) },
+            if c.notes_measure == 0 { "NOTES LINE LENGTH · THE PANE'S WIDTH".into() } else { format!("NOTES LINE LENGTH · {} CHARACTERS", c.notes_measure) },
             buttons(vec![("−", Hit::NotesMeasure(-1)), ("+", Hit::NotesMeasure(1))]),
         ));
-        rows.push(info("Bundled weights are real font files. Installed fonts use the closest available weight; install additional weights through your operating system. Missing characters use system fallback fonts."));
+        rows.push(info("The installed font picker also includes fonts in profile/fonts. Missing characters use system fallback fonts. The nus wordmark uses Newsreader Italic."));
+        rows.push(("FONT SAMPLES".into(), Control::FontProof));
         rows.push((
             String::new(),
             buttons(vec![("Reset typography", Hit::ResetType)]),
         ));
         rows
     }
-    pub(super) fn draw_type_proof(&mut self, scene: &mut Scene, r: Rect, prompt: bool) {
+    pub(super) fn draw_type_proof(&mut self, scene: &mut Scene, r: Rect) {
         scene.rect(r, self.theme.paper);
         scene.outline(r, self.px(1.0), self.theme.dim);
         let x = r.x + self.px(16.0);
         let width = r.w - self.px(32.0);
         let mut y = r.y + self.px(26.0);
-        if prompt {
-            let st = self.ui();
-            self.fonts.draw(scene, st, x, y, ">  Your prompt");
-            y += self.px(20.0);
-            scene.hline(x, y, width, self.px(1.0), self.theme.dim);
-            y += self.px(24.0);
-            let rows = self.prompt_rows("");
-            if rows.is_empty() {
-                self.fonts
-                    .draw(scene, st, x, y, "Only the input. Type to search.");
-            }
-            for row in rows.into_iter().take(4) {
-                let text = self.fit(st, &row.text, width);
-                self.fonts.draw(scene, st, x, y, &text);
-                y += self.px(28.0);
-            }
-            return;
-        }
         let examples = [
             (
                 self.f.ui,

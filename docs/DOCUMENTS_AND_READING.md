@@ -1,11 +1,11 @@
 # Documents, reading, and PiP
 
-First arrival now uses the [14.6-second hyperdrive sequence](HYPERDRIVE.md):
-independent background stars accelerate and brake, a separate constellation
-forms the n, and an orbiting star inks the transparent workspace into view.
-Click, Enter, Space or Escape continues immediately. Reduced motion and Still
-use a brief stationary mark; None skips the introduction. Completion and skipping
-share the persistent arrival marker. Secondary windows do not replay it.
+The [first arrival](HYPERDRIVE.md) lasts just under five seconds. A constellation
+forms the n, and an orbiting star draws the outline of the profile card.
+Click **Skip** or press Enter, Space or Escape to continue immediately. Reduced
+motion and Still show a brief stationary mark. None skips the introduction.
+Completion and skipping share the persistent arrival marker. Secondary windows
+do not replay it.
 
 ## One reading list
 
@@ -37,11 +37,22 @@ source**. Reload reads the current file from disk.
 
 The address remains the original file URL. Relative Markdown images and links,
 including `../` paths and encoded filenames, resolve against that file. Links to
-other supported documents use their viewer too. Markdown includes tables, task
-lists, code fences, footnotes, heading anchors and an optional contents list.
-HTML written inside Markdown displays as text. JSON has collapsible objects and
-arrays and a complete formatted source view. CSV handles quoting, multiline
-cells and optional headings.
+other supported documents use their viewer too. Returning to the same file from
+Files after following a heading, row or line link keeps your place.
+
+- Markdown has an indented contents list with separate targets for repeated
+  headings. Wide tables scroll within the page. Task lists, code fences and
+  footnotes render inline. HTML written inside Markdown displays as text.
+- JSON shows collapsible objects and arrays in file order, including repeated
+  keys and the exact spelling of numbers. **Source** shows the original JSON
+  with its own indentation. Invalid JSON shows the parse error and marks the
+  reported line when line numbers are available.
+- CSV and TSV keep headings and row numbers visible as you scroll. Click a
+  row number to link to a data record (`#R2` for the second). Quoted multiline
+  cells stay in one record. A mark beside a row number means its field count
+  differs from the first record. Hover over that row for the counts.
+- Text and log files up to 20,000 lines have clickable line numbers (`#L12` for
+  line 12). Longer files use a single text block so the entire log stays readable.
 
 **Settings → File viewers** controls:
 
@@ -52,12 +63,14 @@ cells and optional headings.
 
 Local images are on by default. Remote images are off until enabled; enabling
 them permits requests to the linked servers. Document scripts, frames, forms,
-and embedded active content are blocked. Theme-following updates preserve the
-current scroll position. Rendering preference changes reload open documents.
-Files are bounded to 8 MiB and UTF-8. Tables are bounded to 10,000 rows and
-100,000 cells. Oversized, malformed or unreadable files show an explanation and
-remain available through Edit source. JSON's tree has a 20,000-node display
-budget; its source remains complete.
+and embedded active content are blocked. Reading preferences and colors update
+in place, keeping expanded sections open. Changes to headings, contents or
+image policy reload the affected format.
+Files are bounded to 8 MiB and UTF-8, with or without a byte order mark.
+CSV and TSV are bounded to 10,000 records and 100,000 cells. Oversized or
+unreadable files show an explanation and remain available through Edit source.
+JSON's tree displays up to 20,000 nodes and 32 nesting levels. The full source
+remains available when the tree reaches either limit.
 
 ## PiP
 
