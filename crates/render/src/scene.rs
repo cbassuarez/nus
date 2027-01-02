@@ -606,6 +606,53 @@ impl Scene {
         self.open = Some((self.instances.len(), clip));
     }
 
+    /// Clip a label to its box and fade the ink at the overflowing edges.
+    /// No background quad is needed, even over a translucent or patterned row.
+    pub fn clipped_label(
+        &mut self,
+        bounds: Rect,
+        width: f32,
+        fade_left: bool,
+        fade_right: bool,
+        draw: impl FnOnce(&mut Self),
+    ) {
+        let outer = self.clip();
+        let start = self.instances.len();
+        self.layer(Some(outer.map_or(bounds, |r| r.intersect(&bounds))));
+        draw(self);
+        self.layer(outer);
+
+        if width <= 0.0 || !(fade_left || fade_right) {
+            return;
+        }
+        // Put disabled fades outside the clip. Only glyphs crossing a fade
+        // need the alternate shader path. Rotated icons already use phase.
+        for glyph in &mut self.instances[start..] {
+            if glyph.kind != 1 || glyph.phase != 0.0 {
+                continue;
+            }
+            let x = glyph.pos[0];
+            let end = x + glyph.size[0];
+            let at_left = fade_left && end > bounds.x && x < bounds.x + width;
+            let at_right = fade_right && x < bounds.right() && end > bounds.right() - width;
+            if !at_left && !at_right {
+                continue;
+            }
+            // Kind 24 keeps both edges relative to the glyph so a translated
+            // layer carries the fade along with the text.
+            glyph.kind = 24;
+            glyph.phase = width;
+            let left = if at_left { bounds.x - x } else { -width };
+            let right = if at_right {
+                bounds.right() - x
+            } else {
+                glyph.size[0] + width
+            };
+            glyph.color2 = left.to_bits();
+            glyph.extra = right.to_bits();
+        }
+    }
+
     fn close(&mut self) {
         if let Some((start, clip)) = self.open.take() {
             let end = self.instances.len();
@@ -1079,6 +1126,37 @@ mod reading_field_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn label_fade_is_scoped_to_edge_glyphs_and_restores_the_parent_clip() {
+        let mut scene = Scene::new();
+        let outer = Rect::new(0.0, 4.0, 120.0, 80.0);
+        let label = Rect::new(10.0, 0.0, 100.0, 24.0);
+        let glyph = |x| Instance::glyph(x, 6.0, 12.0, 12.0, [0.2, 0.4, 0.3, 0.6], [0.8; 4]);
+        scene.layer(Some(outer));
+        scene.push(glyph(104.0));
+        scene.clipped_label(label, 8.0, false, true, |scene| {
+            assert_eq!(scene.clip(), Some(outer.intersect(&label)));
+            scene.push(glyph(6.0));
+            scene.push(glyph(52.0));
+            scene.push(glyph(104.0));
+            scene.push(glyph(116.0));
+            let mut icon = glyph(102.0);
+            icon.phase = 1.0;
+            scene.push(icon);
+        });
+        assert_eq!(scene.clip(), Some(outer));
+        scene.push(glyph(104.0));
+        let items = scene.instances();
+        assert_eq!(
+            items.iter().map(|i| i.kind).collect::<Vec<_>>(),
+            [1, 1, 1, 24, 1, 1, 1]
+        );
+        assert_eq!(items[3].uv, items[0].uv);
+        assert_eq!(items[3].color, items[0].color);
+        assert_eq!(items[3].phase, 8.0);
+        assert_eq!(f32::from_bits(items[3].extra), 6.0);
+    }
 
     #[test]
     fn quad_shader_validates() {

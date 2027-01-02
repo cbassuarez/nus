@@ -79,6 +79,15 @@ impl Choice {
     pub fn mercury(self) -> bool {
         self.resolved() == Self::Mercury
     }
+    /// Terminus keeps the packaged red orbit against its white letter. An
+    /// edited accent, Mercury's seam and other themes still use the Space color.
+    pub(crate) fn orbit(self, preset: &str, signal: Color) -> Color {
+        if self != Self::Mercury && preset == crate::themes::TERMINUS && signal == [1.; 4] {
+            nus_render::theme::signal::RED
+        } else {
+            signal
+        }
+    }
     fn render(self, size: u32, signal: Color) -> Vec<u8> {
         if self.mercury() {
             crate::mercury::icon_with_signal(size, signal)
@@ -100,9 +109,6 @@ pub fn mercury() -> bool {
 pub fn face() -> Face {
     selected().face()
 }
-pub fn render(size: u32, signal: Color) -> Vec<u8> {
-    selected().render(size, signal)
-}
 pub struct Preview {
     choice: Choice,
     signal: Color,
@@ -113,15 +119,34 @@ pub struct Preview {
 pub(crate) const KIT_URL: &str = "https://cbassuarez.com/nus.dev/icons/";
 
 impl crate::app::App {
+    pub(crate) fn standard_icon_signal(&self) -> Color {
+        Choice::Newsreader.orbit(&self.preset_name, self.surface.signal)
+    }
+
+    pub(crate) fn selected_icon_signal(&self) -> Color {
+        self.behavior.app_icon.resolved().orbit(&self.preset_name, self.surface.signal)
+    }
+
+    // A secondary window belongs to its opener, which may not be the app
+    // currently driving the process-wide Dock icon.
+    pub(crate) fn window_icon(&self) -> Option<winit::window::Icon> {
+        if cfg!(target_os = "macos") { return None; }
+        let choice = self.behavior.app_icon.resolved();
+        let signal = choice.orbit(&self.preset_name, self.surface.signal);
+        winit::window::Icon::from_rgba(choice.render(64, signal), 64, 64).ok()
+    }
+
     fn icon_texture(&mut self, choice: Choice) -> Arc<wgpu::BindGroup> {
-        let signal = self.surface.signal;
+        let signal = choice.orbit(&self.preset_name, self.surface.signal);
         let earned = crate::mercury::earned();
         let native_size = (self.px(136.0).ceil() as u32)
             .max(128)
             .next_power_of_two()
             .min(1024);
-        self.icon_previews
-            .retain(|p| p.signal == signal && p.earned == earned && p.size == native_size);
+        // Mercury and Standard can have different colors on the same card row.
+        self.icon_previews.retain(|p| {
+            (p.choice != choice || p.signal == signal) && p.earned == earned && p.size == native_size
+        });
         let bind = if let Some(p) = self.icon_previews.iter().find(|p| p.choice == choice) {
             p.bind.clone()
         } else {
@@ -569,6 +594,21 @@ mod tests {
             Choice::Plex.render(32, [1., 0., 0., 1.]),
             Choice::Newsreader.render(32, [1., 0., 0., 1.])
         );
+    }
+    #[test]
+    fn terminus_keeps_the_packaged_orbit_for_every_standard_face() {
+        use crate::themes::TERMINUS;
+        use nus_render::theme::signal::{BLUE, RED};
+
+        let theme = crate::themes::stock().into_iter().find(|t| t.name == TERMINUS).unwrap();
+        let white = theme.surface.signal;
+        assert_eq!(white, [1.; 4]);
+        for face in Choice::STANDARD {
+            assert_eq!(face.orbit(TERMINUS, white), RED);
+            assert_eq!(face.orbit(TERMINUS, BLUE), BLUE);
+            assert_eq!(face.orbit("blueprint", white), white);
+        }
+        assert_eq!(Choice::Mercury.orbit(TERMINUS, white), white);
     }
     #[test]
     fn membership_and_icon_preference_are_separate() {

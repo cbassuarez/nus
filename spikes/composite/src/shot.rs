@@ -695,6 +695,17 @@ impl App {
                     assert_eq!(serde_json::to_value(crate::appearance::VisualStyle::capture(self)).unwrap(),serde_json::to_value(t.visual.as_ref().unwrap()).unwrap());
                     assert_eq!(serde_json::to_value(&self.sound.prefs).unwrap(), sounds);
                 }
+                self.apply_theme(&crate::themes::terminus());
+                assert_eq!(self.surface.signal, [1.; 4]);
+                assert_eq!(self.standard_icon_signal(), nus_render::theme::signal::RED);
+                let ansi = self.theme.ansi;
+                self.follow_system_appearance(false);
+                self.follow_system_appearance(true);
+                assert_eq!(self.preset_name, crate::themes::TERMINUS);
+                assert_eq!(self.theme_edit.family, crate::theme_edit::Family::Solarized);
+                assert_eq!(self.theme_edit.saturation, 1.3);
+                assert_eq!(self.theme.ansi, ansi);
+                assert_eq!(self.standard_icon_signal(), nus_render::theme::signal::RED);
                 self.apply_theme(&crate::themes::find("carbon").unwrap());
                 self.behavior.typography.notes_size=17.0;
                 let caret = nus_render::theme::hex(0xff9699);
@@ -728,7 +739,8 @@ impl App {
                 assert_eq!(self.theme_edit.paper.caret, Some(caret));
                 assert!(self.paper().iter().zip(nus_render::theme::hex(0x1f5fbf)).all(|(a,b)| (a-b).abs()<0.00001));
                 self.apply_theme(&crate::themes::find("blueprint").unwrap());
-                eprintln!("APPEARANCE CHECK PASS: ten looks, system choices, edited snapshot, source polarity, visual curation, behavior and loading preservation");
+                assert_eq!(self.standard_icon_signal(), self.surface.signal);
+                eprintln!("APPEARANCE CHECK PASS: stock looks, system choices, edited snapshot, source polarity, visual curation, behavior and loading preservation");
             }
             "themeeditor" => self.open_file(std::path::Path::new(rest), true),
             "board" => self.open_board(),
