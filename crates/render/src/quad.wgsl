@@ -820,9 +820,14 @@ fn shade(in: VsOut) -> vec4<f32> {
         let cov = 1.0 - smoothstep(-0.75, 0.75, sd);
         return vec4(in.color.rgb, in.color.a * cov);
     }
-    if in.kind == 1u || in.kind == 21u {
-        let s = textureSample(tex, tex_sampler, in.uv);
-        return vec4(in.color.rgb, in.color.a * s.r);
+    if in.kind == 1u || in.kind == 21u || in.kind == 24u {
+        var coverage = textureSample(tex, tex_sampler, in.uv).r;
+        if in.kind == 24u {
+            // Marquee ink. Both edges are in glyph-local pixels.
+            let edge = min(in.local.x - bitcast<f32>(in.raw2), bitcast<f32>(in.extra) - in.local.x);
+            coverage *= smoothstep(0.0, in.phase, edge);
+        }
+        return vec4(in.color.rgb, in.color.a * coverage);
     }
     if in.kind == 2u {
         let s = textureSample(tex, tex_sampler, in.uv);
