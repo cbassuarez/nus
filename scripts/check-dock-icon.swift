@@ -13,7 +13,7 @@ if arguments.count == 3 && arguments[1] == "--quit" {
     exit(0)
 }
 guard arguments.count >= 4 else {
-    fatalError("usage: check-dock-icon.swift bundle.app expected.png quit-default.tiff...")
+    fatalError("usage: check-dock-icon.swift bundle.app expected.png app-icon.tiff...")
 }
 let bundle = URL(fileURLWithPath: arguments[1])
 let size = 256
@@ -56,4 +56,4 @@ let plist = NSDictionary(contentsOf: bundle.appendingPathComponent("Contents/Inf
 let resource = plist["CFBundleIconFile"] as! String
 check("packaged icon", load(bundle.appendingPathComponent("Contents/Resources/\(resource)").path))
 check("system icon after exit", NSWorkspace.shared.icon(forFile: bundle.path))
-for path in arguments.dropFirst(3) { check("quit default \(URL(fileURLWithPath: path).lastPathComponent)", load(path)) }
+for path in arguments.dropFirst(3) { check("AppKit icon \(path)", load(path)) }

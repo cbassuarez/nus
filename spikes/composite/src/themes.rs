@@ -24,6 +24,27 @@ use crate::anim::{BarColor, BarStyle};
 use crate::settings::CursorColor;
 use crate::surface::{Shell, Surface};
 
+pub(crate) const TERMINUS: &str = "terminus";
+
+/// Saved faces contain the final sixteen colors for older clients. A named
+/// family can also be reconstructed from its inputs, keeping the controls
+/// editable when a System slot restores the look.
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+pub struct NamedAnsi {
+    family: crate::theme_edit::Family,
+    saturation: f32,
+}
+
+impl NamedAnsi {
+    pub fn new(family: crate::theme_edit::Family, saturation: f32) -> Option<Self> {
+        use crate::theme_edit::Family;
+        match family {
+            Family::Broadsheet | Family::Imported => None,
+            _ => Some(Self { family, saturation }),
+        }
+    }
+}
+
 /// One face of a theme: the mode's tokens and its sixteen.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Face {
@@ -41,6 +62,8 @@ pub struct Face {
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct StockTheme {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub named_ansi: Option<NamedAnsi>,
     #[serde(default)]
     pub visual: Option<crate::appearance::VisualStyle>,
     /// One authored appearance; paper/ink fields remain the import wire format.
@@ -99,7 +122,7 @@ fn surface(signal: u32, stops: &[u32], shell: Shell, width: f32, radius: f32) ->
 
 fn theme(name: &str, story: &str, paper: Face, ink: Face, surface: Surface, cursor: CursorColor, bar: BarStyle, bar_color: BarColor, sounds: &[(&str, &str)], tab_colours: &str, prefers_ink: bool) -> StockTheme {
     StockTheme {
-        visual: None, authored: false, art: None,
+        named_ansi: None, visual: None, authored: false, art: None,
         name: name.into(),
         story: story.into(),
         port: false,
@@ -294,6 +317,43 @@ pub fn stock() -> Vec<StockTheme> {
     STOCK.get_or_init(curated_stock).clone()
 }
 
+/// The bundled first-run look. Keep exact floating-point ramp stops so the
+/// editor, startup and gallery all render the same Aurora frame.
+pub(crate) fn terminus() -> StockTheme {
+    use crate::surface::{OpacityOn, Reaction};
+    let mut f = face(0x000000, 0xf2f4f8, 0x000000, None);
+    f.caret = Some(hex(0x83d7ff));
+    f.selection = f.caret;
+    let frame = Surface {
+        stops: vec![
+            [1.0, 0.20229268, 0.20229296, 1.0],
+            [0.9999996, 0.82832766, 0.13091522, 1.0],
+            [0.16982102, 0.13091522, 0.9999996, 1.0],
+            [0.7955618, 0.13091522, 0.9999996, 1.0],
+        ],
+        base: Some([0.078, 0.078, 0.078, 1.0]),
+        opacity: 0.5610547,
+        opacity_on: OpacityOn::Chrome,
+        reaction: Reaction::Still,
+        angle: 105.0,
+        breath: 0.15,
+        ..surface(0xffffff, &[], Shell::Aurora, 2.0, 8.0)
+    };
+    let mut t = theme(
+        TERMINUS, "White on black, with a thin Aurora frame and Solarized terminal colors.",
+        f.clone(), f, frame, CursorColor::Theme, BarStyle::Comet, BarColor::Signal, &[], "family", true,
+    );
+    t.named_ansi = NamedAnsi::new(crate::theme_edit::Family::Solarized, 1.3);
+    let fallback = t.palette().build(t.source_mode(), t.surface.signal).ansi.map(crate::theme_edit::from_rgb);
+    t.paper.ansi = Some(fallback);
+    t.ink.ansi = Some(fallback);
+    t.authored = true;
+    t.art = Some([0xff9699, 0x83d7ff, 0xffd18a, 0x9ddcab, 0xc7b3ff, 0x8edbd6].map(hex));
+    t.cursor_motion = Some(crate::settings::CursorMotion::Jump);
+    t.visual = Some(crate::appearance::VisualStyle::curated(TERMINUS));
+    t
+}
+
 fn curated_stock() -> Vec<StockTheme> {
     use crate::surface::{Material, Reaction};
     let specs = [
@@ -335,6 +395,8 @@ fn curated_stock() -> Vec<StockTheme> {
         t.art = Some(if name == "blueprint" { nus_render::theme::signal::ALL } else { [colors[0], colors[3], colors[2], colors[1], colors[4], colors[5]].map(hex) });
         result.push(t);
     }
+    result.push(terminus());
+    result.sort_by(|a, b| a.name.cmp(&b.name));
     result.extend(legacy().into_iter().filter(|t| t.port));
     result
 }
@@ -344,9 +406,18 @@ impl StockTheme {
         if self.prefers_ink { nus_render::Mode::Ink } else { nus_render::Mode::Paper }
     }
     pub fn palette(&self) -> crate::theme_edit::ThemeEdit {
-        let face = |f: &Face| crate::theme_edit::ModeEdit { paper: Some(f.paper), ink: Some(f.ink), page: Some(f.page), ansi: f.ansi, caret: f.caret, selection: f.selection };
+        // Named families generate their own unsaturated sixteen. Never
+        // multiply saturation into a previously rendered (imported) palette.
+        let (family, saturation) = self.named_ansi
+            .and_then(|a| NamedAnsi::new(a.family, a.saturation))
+            .map_or((crate::theme_edit::Family::Imported, 1.0), |a| (a.family, a.saturation.clamp(0.5, 1.5)));
+        let face = |f: &Face, mode| crate::theme_edit::ModeEdit {
+            paper: Some(f.paper), ink: Some(f.ink), page: Some(f.page),
+            ansi: crate::theme_edit::family_ansi(family, mode, self.surface.signal).or(f.ansi),
+            caret: f.caret, selection: f.selection,
+        };
         crate::theme_edit::ThemeEdit { source_ink: Some(self.prefers_ink), art: self.art, uniform: self.authored,
-            paper: face(&self.paper), ink: face(&self.ink), family: crate::theme_edit::Family::Imported, saturation: 1.0 }
+            paper: face(&self.paper, nus_render::Mode::Paper), ink: face(&self.ink, nus_render::Mode::Ink), family, saturation }
     }
     pub fn resolved(&self) -> nus_render::Theme {
         let t = self.palette().build(self.source_mode(), self.surface.signal);
@@ -453,10 +524,10 @@ mod tests {
     }
 
     #[test]
-    fn curated_collection_has_ten_complete_looks_and_balanced_polarity() {
+    fn curated_collection_has_complete_light_and_dark_looks() {
         let originals: Vec<_> = stock().into_iter().filter(|t| !t.port).collect();
-        assert_eq!(originals.len(), 10);
-        assert_eq!(originals.iter().filter(|t| t.resolved().mode == nus_render::Mode::Ink).count(), 5);
+        assert_eq!(originals.len(), 11);
+        assert_eq!(originals.iter().filter(|t| t.resolved().mode == nus_render::Mode::Ink).count(), 6);
         for t in &originals {
             assert!(t.authored);
             assert_eq!(t.paper, t.ink, "{} has one authored appearance", t.name);
@@ -505,8 +576,29 @@ mod tests {
         names.sort();
         names.dedup();
         assert_eq!(names.len(), s.len());
-        assert_eq!(s.len(), 17);
+        assert_eq!(s.len(), 18);
         assert_eq!(s.iter().filter(|t| t.port).count(), 7);
+    }
+
+    #[test]
+    fn terminus_keeps_editable_solarized_colors_and_a_legacy_fallback() {
+        use crate::theme_edit::{to_rgb, Family};
+        let t = stock().into_iter().find(|t| t.name == TERMINUS).unwrap();
+        let expected = t.resolved();
+        assert_eq!(expected.ansi[1], to_rgb(hex(0xff2723)));
+        assert_eq!(expected.ansi[4], to_rgb(hex(0x0d90ec)));
+        let mut data = serde_json::to_value(t).unwrap();
+        data["name"] = serde_json::json!("mine-5");
+        let copy: StockTheme = serde_json::from_value(data.clone()).unwrap();
+        assert_eq!(copy.palette().family, Family::Solarized);
+        assert_eq!(copy.palette().saturation, 1.3);
+        assert_eq!(copy.resolved().ansi, expected.ansi);
+        data.as_object_mut().unwrap().remove("named_ansi");
+        let legacy: StockTheme = serde_json::from_value(data.clone()).unwrap();
+        assert_eq!(legacy.palette().family, Family::Imported);
+        assert_eq!(legacy.palette().saturation, 1.0);
+        assert_eq!(legacy.resolved().ansi, expected.ansi);
+        assert_eq!(serde_json::to_value(legacy).unwrap(), data);
     }
 
     #[test]

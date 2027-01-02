@@ -174,6 +174,19 @@ impl ThemeEdit {
         if self.source_mode(mode) == Mode::Ink { &mut self.ink } else { &mut self.paper }
     }
 
+    /// Custom colors take over from the currently selected palette. Capture both
+    /// faces before switching families, without baking in the contrast correction
+    /// for this particular background or applying saturation a second time.
+    pub fn set_ansi(&mut self, mode: Mode, signal: Color, index: usize, color: Color) {
+        if self.family != Family::Imported || self.saturation != 1.0 || self.edit(mode).ansi.is_none() {
+            self.paper.ansi = Some(self.build_face(Mode::Paper, signal).ansi.map(from_rgb));
+            self.ink.ansi = Some(self.build_face(Mode::Ink, signal).ansi.map(from_rgb));
+            self.family = Family::Imported;
+            self.saturation = 1.0;
+        }
+        self.edit_mut(mode).ansi.as_mut().unwrap()[index.min(15)] = color;
+    }
+
     /// Broadsheet's theme for `mode`, with the edits applied and the
     /// derived tokens (dim, tint, hot, scrim) following.
     pub fn build_face(&self, mode: Mode, signal: Color) -> Theme {
@@ -395,6 +408,25 @@ fn parse_base16(name: &str, text: &str) -> Option<Imported> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn editing_a_terminus_color_keeps_the_active_palette_and_exact_new_value() {
+        let terminus = crate::themes::terminus();
+        let signal = terminus.surface.signal;
+        let mut edit = terminus.palette();
+        edit.family = Family::Nord;
+        let other = edit.build_face(Mode::Paper, signal).ansi;
+        let mut expected = edit.build_face(Mode::Ink, signal).ansi;
+        let custom = hex(0x799acb);
+        expected[4] = to_rgb(custom);
+        // The source is Ink even if the surface changed the displayed polarity.
+        edit.set_ansi(Mode::Paper, signal, 4, custom);
+        let saved: ThemeEdit = serde_json::from_slice(&serde_json::to_vec(&edit).unwrap()).unwrap();
+        assert_eq!(saved.family, Family::Imported);
+        assert_eq!(saved.saturation, 1.0);
+        assert_eq!(saved.build(Mode::Ink, signal).ansi, expected);
+        assert_eq!(saved.build_face(Mode::Paper, signal).ansi, other);
+    }
 
     #[test]
     fn source_palette_survives_surface_crossing_and_edits() {

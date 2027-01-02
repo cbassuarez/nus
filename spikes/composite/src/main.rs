@@ -871,8 +871,8 @@ impl ApplicationHandler<UserEvent> for Host {
         }
         if let Some(a)=self.focused.and_then(|id|self.apps.iter().find(|a|a.window.id()==id)).or_else(||self.apps.first()) {
             crate::app_icon::select(a.behavior.app_icon);
-            self.dock.tick(a.surface.signal,a.motion.reduced(),self.any_window_focused());
-            if let Some(tray)=&mut self.tray {tray.refresh_icon(a.surface.signal);}
+            self.dock.tick(a.selected_icon_signal(), a.motion.reduced(), self.any_window_focused());
+            if let Some(tray) = &mut self.tray { tray.refresh_icon(a.standard_icon_signal()); }
         }
         self.refresh_hatch_work();
         if let Some(a)=self.apps.first_mut().filter(|a|a.hatch_state.badge_live) {a.hatch_badge_frame();}
@@ -970,9 +970,13 @@ impl ApplicationHandler<UserEvent> for Host {
                 }
             }
             let previous=existing.as_ref().map(|(_,r)|*r);
-            let window=if let Some((window,_))=existing {Some(window)} else {
+            let icon = self.apps[owner].window_icon();
+            let window=if let Some((window,_))=existing {
+                if icon.is_some() { window.set_window_icon(icon); }
+                Some(window)
+            } else {
                 let mut attrs=Window::default_attributes().with_title("nus · picture in picture")
-                    .with_window_icon(icon_default()).with_decorations(false)
+                    .with_window_icon(icon).with_decorations(false)
                     .with_window_level(winit::window::WindowLevel::AlwaysOnTop)
                     .with_resizable(crate::hatch_native::wayland()).with_visible(false).with_active(false)
                     .with_inner_size(winit::dpi::LogicalSize::new(480.0,270.0));
@@ -1010,7 +1014,7 @@ impl ApplicationHandler<UserEvent> for Host {
             a.menu_drawer.request=false;
             let (anchor,monitor,scale)=a.menu_geometry();let size=((380.0*scale)as u32,(520.0*scale)as u32);let pos=menu_drawer::place(anchor,monitor,size,(5.0*scale)as i32);
             #[allow(unused_mut)]
-            let mut attrs=Window::default_attributes().with_title("nus · menu drawer").with_window_icon(icon_default()).with_decorations(false).with_resizable(false).with_visible(false).with_active(false).with_window_level(winit::window::WindowLevel::AlwaysOnTop).with_position(winit::dpi::PhysicalPosition::new(pos.0,pos.1)).with_inner_size(winit::dpi::PhysicalSize::new(size.0,size.1));
+            let mut attrs=Window::default_attributes().with_title("nus · menu drawer").with_window_icon(a.window_icon()).with_decorations(false).with_resizable(false).with_visible(false).with_active(false).with_window_level(winit::window::WindowLevel::AlwaysOnTop).with_position(winit::dpi::PhysicalPosition::new(pos.0,pos.1)).with_inner_size(winit::dpi::PhysicalSize::new(size.0,size.1));
             #[cfg(windows)] {use winit::platform::windows::WindowAttributesExtWindows;attrs=attrs.with_skip_taskbar(true);}
             match event_loop.create_window(attrs){Ok(w)=>{let adapter=accesskit_winit::Adapter::with_event_loop_proxy(event_loop,&w,self.proxy.clone());self.access.push((w.id(),adapter,0));a.attach_menu_drawer(Arc::new(w));},Err(e)=>tracing::warn!("Menu drawer: {e}")}
         }
@@ -1021,7 +1025,7 @@ impl ApplicationHandler<UserEvent> for Host {
         if let Some(url) = a.little_request.take() {
             let attrs = see_through(Window::default_attributes())
                 .with_title("nus · little")
-                .with_window_icon(icon_default())
+                .with_window_icon(a.window_icon())
                 .with_decorations(false)
                 .with_visible(false)
                 .with_min_inner_size(winit::dpi::LogicalSize::new(320.0, 160.0))
@@ -1056,7 +1060,7 @@ impl ApplicationHandler<UserEvent> for Host {
             let mut attrs = see_through(Window::default_attributes())
                 .with_title("nus · hatch")
                 .with_active(false)
-                .with_window_icon(icon_default())
+                .with_window_icon(a.window_icon())
                 .with_decorations(false)
                 .with_window_level(winit::window::WindowLevel::AlwaysOnTop)
                 .with_resizable(true)
@@ -1506,7 +1510,11 @@ fn run() -> i32 {
         dock.begin_launch(reduced);
         // GNOME: the same launch on nus's dock icon, through its extension.
         #[cfg(target_os = "linux")]
-        dock_motion::launch(launch_prefs.surface.as_ref().map(|s| s.signal).unwrap_or(nus_render::theme::signal::RED), reduced);
+        {
+            let preset = launch_prefs.preset_name.as_deref().unwrap_or_default();
+            let signal = launch_prefs.surface.as_ref().map_or(nus_render::theme::signal::RED, |s| s.signal);
+            dock_motion::launch(app_icon::Choice::Newsreader.orbit(preset, signal), reduced);
+        }
         prefs::apply_start_switches();
         #[cfg(target_os = "macos")]
         if !background_check::enabled() { prepare_app_environment(); }
@@ -1613,12 +1621,6 @@ fn run() -> i32 {
         let _ = std::env::set_current_dir(std::env::temp_dir());
     }
     code
-}
-
-/// The bundled desktop mark for secondary windows, before theme recolouring.
-fn icon_default() -> Option<winit::window::Icon> {
-    let rgba = nus_render::dock_icon::render(64, nus_render::theme::hex(0xc8102e), nus_render::dock_icon::Face::Newsreader);
-    winit::window::Icon::from_rgba(rgba, 64, 64).ok()
 }
 
 /// A window the desktop can show through. On Windows its swapchain is a

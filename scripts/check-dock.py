@@ -19,7 +19,7 @@ def events(name):
 
 os.environ['NUS_DOCK_TRACE']=str(root/'theme-cycle/dock')
 os.environ['NUS_DOCK_LAUNCH_TEST_MS']='1400'
-profile=run('theme-cycle','wait 900\ntheme nord\nwait 1100\ntheme dracula\nwait 1100\ntheme broadsheet\nwait 1100',{'motion':{'register':0.5,'reduce':False}})
+profile=run('theme-cycle','wait 900\ntheme nord\nwait 1100\ntheme dracula\nwait 1100\ntheme broadsheet\nwait 1100\ntheme blueprint\nwait 1100\ntheme terminus\nwait 1100',{'motion':{'register':0.5,'reduce':False}})
 os.environ.pop('NUS_DOCK_LAUNCH_TEST_MS')
 rows=events('theme-cycle')
 expected=['Plex','Silkscreen','Plex Italic','Bungee','Rubik Mono','Newsreader']
@@ -44,12 +44,20 @@ settled=[row for row in rows if row['face']=='Newsreader']
 colours={tuple(round(v*255) for v in row['signal'][:3]) for row in settled}
 assert {(136,192,208),(189,147,249),(200,16,46)}<=colours,colours
 assert any(row['event']=='bundle' for row in rows),rows
-for colour in ['c8102e','88c0d0','bd93f9']:
+# Switching between two white accents must actually repaint the running
+# icon. Bootstrap and quit use red already, so exclude both from this check.
+frames = [row for row in settled if row['event'] == 'frame']
+assert [tuple(round(v*255) for v in row['signal'][:3]) for row in frames[-2:]] == [
+    (255,255,255), (200,16,46)
+], frames
+terminus_icon = root / 'theme-cycle/dock' / f"{frames[-1]['ms']}-5.tiff"
+for colour in ['c8102e','88c0d0','bd93f9','ffffff']:
     assert (root/'theme-cycle/dock'/f'menu-{colour}.tiff').is_file(),colour
 for path in (root/'theme-cycle/dock').glob('*.tiff'):
     data=path.read_bytes()
     assert data[:4] in (b'II*\0',b'MM\0*') and len(data)>1000,path
 prefs=json.loads((profile/'settings.json').read_text())
+assert prefs['preset_name']=='terminus' and prefs['surface']['signal']==[1,1,1,1]
 # Request attention while our own app is hidden. It must cycle more than once,
 # coalesce a second request, stop promptly on focus, and restore the final face.
 os.environ['NUS_DOCK_TRACE']=str(root/'attention-loop/dock')
@@ -107,6 +115,6 @@ for name in ['theme-cycle','attention-loop','attention-focus','reduced','notice'
     quit_icons.append(str(root/name/'dock'/f"{row['ms']}-5.tiff"))
 subprocess.run(['swift','-module-cache-path',str(root/'swift-cache'),
     str(Path(__file__).with_name('check-dock-icon.swift')),str(bundle),
-    str(Path(__file__).resolve().parents[1]/'assets/icon/nus-512-ink.png'),*quit_icons],check=True)
+    str(Path(__file__).resolve().parents[1]/'assets/icon/nus-512-ink.png'),str(terminus_icon),*quit_icons],check=True)
 print('Dock launch, quit, theme, native image readback, and motion checks passed.',flush=True)
 subprocess.run(['codesign','--verify','--deep','--strict',str(bundle)],check=True)

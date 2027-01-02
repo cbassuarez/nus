@@ -1,15 +1,14 @@
 # Design — complete appearances
 
-Blueprint is the default appearance. The curated collection keeps the
-Broadsheet structure: rules instead of boxes, clear type, and shared tokens
-across chrome, terminals, editing, reading, and home artwork. New profiles
-start in Blueprint; existing profiles keep their saved choices.
+New profiles start in **Terminus**. Existing profiles keep their saved
+choices. The collection shares Broadsheet's rules, typography and color
+tokens across the window, terminal, editor, reader and Home.
 
 ## Theme collection
 
-The ten original themes form one flat list. Five use light text and five
-use dark text. Familiar standards remain available alongside saved themes;
-retired originals remain loadable for existing profiles and imports.
+The gallery includes eleven originals and seven ports. Six originals use
+light text and five use dark text. Saved themes appear alongside them.
+Existing profiles and imports can still load retired originals.
 
 | Theme | Background | Text | Character |
 |---|---|---|---|
@@ -22,6 +21,7 @@ retired originals remain loadable for existing profiles and imports.
 | Iris | `#c6b2e4` | `#392448` | Lavender with aubergine lettering |
 | Lagoon | `#89d7ca` | `#143d48` | Aquamarine with deep blue lettering |
 | Ledger | `#d4dfa9` | `#263c29` | Celery with forest lettering |
+| Terminus | `#000000` | `#f2f4f8` | White accents, translucent toolbars and a four-color Aurora frame |
 | Vermilion | `#a92e34` | `#fff3db` | Red with warm cream lettering |
 
 Carbon, Indigo, Folio, and Ledger emphasize still surfaces and readable
@@ -31,15 +31,16 @@ selection, material, and artwork palette. Automatic terminal colors keep
 these backgrounds intact and use accents instead. External pages and
 programs may still draw their own backgrounds.
 
-`spikes/composite/src/themes.rs` defines the collection. Blueprint captures
-the user's cobalt appearance: 3 px white open-corner structure, no texture,
-and white signal. Loading animation stays independent of theme selection. `blueprint.rs` supplies fresh-profile
-and explicit APPLY BLUEPRINT terminal defaults: ABC Areal Mono Medium,
-14 pt, 1.25 line height, 0.25 logical px tracking, and a 3 px underline
-cursor with Glide and no blink. Theme selection applies a complete visual recipe: UI, terminal, code and prose
-font pairings, size/leading/tracking/measure, cursor shape and movement, home
-presentation and artwork, masthead, and visual motion register. These are a
-whitelist in `appearance::VisualStyle`, not an import of the Behavior object.
+`spikes/composite/src/themes.rs` defines the collection. Terminus uses a
+2 px Aurora frame with 8 px corners and 56% opacity for Panes & Toolbars.
+The terminal uses Solarized colors at 130% saturation and a steady blue
+beam. The standard app icon keeps its red orbit with the white accent.
+Blueprint remains available with white open corners on cobalt and a
+gliding underline cursor.
+
+`appearance::VisualStyle` defines which settings travel with a theme,
+including fonts, spacing, cursor shape and movement, Home artwork,
+masthead and motion speed.
 Loading style, color, thickness and chase, sounds, reduced-motion overrides,
 startup, privacy, routing and shortcuts remain independent. Saved looks and
 system appearance snapshots retain the full visual recipe. Legacy imports
@@ -47,10 +48,10 @@ without that recipe retain the user's existing visual choices.
 
 ## Appearance behavior
 
-An original is one complete look; Paper/Ink is no longer a competing
-appearance switch. Follow OS chooses two remembered complete appearances,
-configured as LIGHT SYSTEM THEME and DARK SYSTEM THEME. Direct theme
-selection pins that look. The fallback pair is Folio and Blueprint.
+Each original is one complete look. The Look header offers Light, Dark
+and System. System switches between two remembered themes with the OS.
+Light initially uses Folio and Dark uses Terminus. Choosing a fixed look
+leaves explicit system assignments intact.
 
 The legacy serialized Paper/Ink palettes remain for saved-theme compatibility
 and light/dark variants of standards. The palette source is stored separately
@@ -69,8 +70,8 @@ background and contrast resolution. Custom colors survive a system round trip.
 ## Legacy renderer base tokens
 
 These are the Broadsheet fallback values underneath saved theme overrides,
-retained for older/partial profiles. Fresh-profile colors are the Blueprint
-values above, not this fallback palette.
+retained for older or partial profiles. Fresh profiles use the Terminus
+colors above.
 
 | token      | paper (light)          | ink (dark)                 |
 |------------|------------------------|----------------------------|
@@ -96,14 +97,10 @@ ANSI 0–15, ink theme:
 `#141414 #e0574c #7ac77f #e5b94a #6ea3ef #d086d0 #6fd0da #bdb8ab`
 `#5a564e #ff6f63 #93e39a #ffd06a #8fbcff #e9a0e9 #8be6ef #ece7da`
 
-Terminal default fg/bg = ink/paper of the theme. Cursor: block, the
-theme's caret on paper, no blink by default. Caret and selection are
-tokens a theme may set per face (LOOK · TOKENS); the shell's selection,
-the editor's selection and every caret draw from them — the shell's, the
-editor's, the home line's and the palette's — and the cursor rule's other
-choices (signal, the tab's own) sit over the caret. The home line and the
-palette follow CURSOR's shape, blink and weight too: at SHELL they show
-the bar a shell prompt shows.
+The terminal uses the theme's ink and paper for foreground and background.
+Terminus starts with a steady 2 px beam. Look → Colors sets the caret
+and selection colors. Look → Cursor lets the terminal use the theme's
+caret, the accent or the tab color. Native text fields use a vertical bar.
 
 A program's own colours — truecolour and the 256 — are graded before
 they reach the screen: any text under 4.5:1 against its background is
@@ -115,9 +112,9 @@ a colour it hardcodes.
 
 ## Type
 
-- UI and legacy terminal fallback: IBM Plex Mono (bundled, OFL). Blueprint's
-  terminal default is ABC Areal Mono Medium as specified above. Regular 400, medium 500,
-  semibold 600. Both are config keys: `font.terminal` and `font.ui`.
+- Terminus uses ABC Areal Semi Mono for the interface, ABC Areal Mono
+  Regular at 13 pt for terminals and code, and ABC Areal Mono Medium at
+  14 pt for Notes. IBM Plex Mono remains the legacy fallback.
 - Wordmark only: Newsreader Italic 500 (bundled, OFL) — `nus`, `go`,
   `quick`, `paper`, `ink`.
 - Ramp: ui 13/1.5; ui strong 600; label 11 caps tracking 0.08em; palette
@@ -126,7 +123,7 @@ a colour it hardcodes.
 ## Rules, spacing, shadow
 
 - Rule weights: 1 hairline (rows), 1.5 structure (sidebar edge, headers),
-  2 floating (palette, quick terminal, PiP). 6 signal band.
+  2 floating (palette, quick terminal, PiP). Terminus uses a 2 px frame.
 - Shadow: hard offset only — 8×8 for palette/quick terminal, 6×6 for PiP,
   4×4 for the localhost chip. No blur radius, ever.
 - Radii: 0 everywhere.

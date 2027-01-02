@@ -3536,6 +3536,7 @@ impl App {
         let ink = self.theme_edit.build_face(nus_render::Mode::Ink, self.surface.signal);
         let face = |t: &Theme, e: &crate::theme_edit::ModeEdit| crate::themes::Face { paper: t.paper, ink: t.ink, page: t.page, ansi: Some(t.ansi.map(crate::theme_edit::from_rgb)), caret: e.caret, selection: e.selection };
         crate::themes::StockTheme {
+            named_ansi: crate::themes::NamedAnsi::new(self.theme_edit.family, self.theme_edit.saturation),
             visual: Some(crate::appearance::VisualStyle::capture(self)),
             authored: self.theme_edit.uniform,
             art: self.theme_edit.art,
@@ -3669,9 +3670,7 @@ impl App {
     /// Desktop mark: a white n above the theme's orbit, with contrast shadow.
     /// macOS uses the process-wide Dock controller; winit covers other desktops.
     pub(crate) fn refresh_icon(&self) {
-        if cfg!(target_os="macos") {return;}
-        let rgba = crate::app_icon::render(64,self.surface.signal);
-        if let Ok(icon) = winit::window::Icon::from_rgba(rgba, 64, 64) {
+        if let Some(icon) = self.window_icon() {
             self.window.set_window_icon(Some(icon.clone()));
             if let Some(l) = &self.little {
                 l.window.set_window_icon(Some(icon.clone()));

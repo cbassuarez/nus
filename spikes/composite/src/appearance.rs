@@ -37,8 +37,11 @@ impl SystemThemes {
     }
     pub fn choice(&self, dark: bool) -> StockTheme {
         let saved = if dark { &self.dark } else { &self.light };
-        saved.clone().unwrap_or_else(|| crate::themes::stock().into_iter()
-            .find(|t| t.name == if dark { "blueprint" } else { "folio" }).unwrap())
+        saved.clone().unwrap_or_else(|| if dark {
+            crate::themes::terminus()
+        } else {
+            crate::themes::stock().into_iter().find(|t| t.name == "folio").unwrap()
+        })
     }
 }
 
@@ -100,6 +103,7 @@ mod tests {
     #[test]
     fn system_choices_preserve_custom_looks_and_have_opposite_polarities() {
         let mut s = SystemThemes::default();
+        assert_eq!(s.choice(true).name, crate::themes::TERMINUS);
         assert_eq!(s.choice(false).resolved().mode, Mode::Paper);
         assert_eq!(s.choice(true).resolved().mode, Mode::Ink);
         let mut custom = crate::themes::legacy().into_iter().find(|t| t.name == "blueprint").unwrap();
@@ -141,6 +145,22 @@ impl VisualStyle {
     pub fn curated(name: &str) -> Self {
         use crate::fonts::{Family as F, Weight as W, Typography};
         use crate::settings::{HomeLook as H, CursorShapePref as C, CursorMotion as M, Blink};
+        if name == crate::themes::TERMINUS {
+            return Self {
+                ui: F::ArealSemiMono, ui_weight: W::Regular,
+                terminal: F::ArealMono, terminal_weight: W::Regular,
+                typography: Typography {
+                    terminal_size: 13.0, terminal_line: 1.0, terminal_spacing: 0.0,
+                    editor_family: F::ArealMono, editor_size: 13.0, editor_line: 1.25,
+                    notes_family: F::ArealMono, notes_weight: W::Medium,
+                    notes_size: 14.0, notes_line: 1.25, notes_spacing: 0.25, notes_measure: 72,
+                    ..Default::default()
+                },
+                home: H::Line, artwork: "memphis".into(), masthead: false, motion: 0.0,
+                cursor_shape: C::Beam, cursor_weight: 2.0, cursor_motion: M::Jump,
+                cursor_blink: Blink::Never, cursor_period: 1200, cursor_glow: 0.0, cursor_smear: 0.0,
+            };
+        }
         // UI, terminal, code and prose are authored separately; mono stays mono
         // where columns carry meaning. Working looks favor still, spacious type.
         let (ui, weight, terminal, editor, notes, size, line, measure, home, art, shape, motion) = match name {

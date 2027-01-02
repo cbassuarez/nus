@@ -97,14 +97,15 @@ impl App {
 
     /// Shared desktop/notice mark, made once per look.
     pub(crate) fn desktop_icon(&mut self) -> Option<Arc<wgpu::BindGroup>> {
-        let key = (self.theme.mode, self.surface.signal);
+        let signal = self.standard_icon_signal();
+        let key = (self.theme.mode, signal);
         if let Some((k, b)) = &self.welcome_icon_tex {
             if *k == key {
                 return Some(b.clone());
             }
         }
         let size = 96;
-        let rgba = nus_render::dock_icon::render(size, self.surface.signal, nus_render::dock_icon::Face::Newsreader);
+        let rgba = nus_render::dock_icon::render(size, signal, nus_render::dock_icon::Face::Newsreader);
         let bgra: Vec<u8> = rgba.chunks(4).flat_map(|p| [p[2], p[1], p[0], p[3]]).collect();
         let tex = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("desktop icon"),

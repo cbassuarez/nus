@@ -654,9 +654,10 @@ impl App {
         let mac=cfg!(target_os="macos");
         let badge=crate::hatch_tray::badge(state,cfg.signal,mac);
         let title=if mac{match cfg.signal{super::SignalStyle::Dot=>None,super::SignalStyle::Count=>Some(state.count().to_string()),super::SignalStyle::Text=>Some(state.short())}}else{None};
-        let key=format!("{:?}{:?}",badge,self.surface.signal);
+        let signal = self.standard_icon_signal();
+        let key=format!("{:?}{:?}",badge,signal);
         if let Some((k,b))=&self.menu_drawer.preview.tray{if *k==key{return (b.clone(),title);}}
-        let size=36u32;let rgba=nus_render::dock_icon::tray(size,self.surface.signal,badge.as_deref());
+        let size=36u32;let rgba=nus_render::dock_icon::tray(size,signal,badge.as_deref());
         let bgra:Vec<u8>=rgba.as_chunks::<4>().0.iter().flat_map(|p|[p[2],p[1],p[0],p[3]]).collect();
         let tex=self.device.create_texture(&wgpu::TextureDescriptor{label:Some("tray preview"),size:wgpu::Extent3d{width:size,height:size,depth_or_array_layers:1},mip_level_count:1,sample_count:1,dimension:wgpu::TextureDimension::D2,format:wgpu::TextureFormat::Bgra8Unorm,usage:wgpu::TextureUsages::TEXTURE_BINDING|wgpu::TextureUsages::COPY_DST,view_formats:&[]});
         self.gpu.queue.write_texture(wgpu::TexelCopyTextureInfo{texture:&tex,mip_level:0,origin:wgpu::Origin3d::ZERO,aspect:wgpu::TextureAspect::All},&bgra,wgpu::TexelCopyBufferLayout{offset:0,bytes_per_row:Some(size*4),rows_per_image:Some(size)},wgpu::Extent3d{width:size,height:size,depth_or_array_layers:1});
