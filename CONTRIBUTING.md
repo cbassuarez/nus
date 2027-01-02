@@ -43,8 +43,18 @@ back to `cbassuarez/nus` on `main`. Keep all four headings in the
 one. Editing the description reruns the template check.
 
 Before merging, bring the branch up to date with `main`, resolve review
-threads and pass the macOS, Windows and Linux checks. These rules apply
-to maintainers too. Release tags identify immutable packages.
+threads and pass the PR template, Dependency review and platform checks
+for macOS, Windows and Linux.
+These rules apply to maintainers too. Release tags identify immutable packages.
+
+**Dependency review** blocks newly introduced versions that GitHub matches
+to a published security advisory, at any severity. This includes runtime,
+development and unclassified dependencies. Update or remove the affected
+version and commit the lockfile changes. If the job reports a service error,
+rerun it before merging.
+
+**NUS review** updates one comment after each dependency check. It links to
+the results and flags changes worth a closer look. Its notes are advisory.
 
 - `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`
   and `cargo test --workspace` must pass; CI runs them on three OSes.
