@@ -10,7 +10,7 @@ mod fields;
 pub(crate) mod prompt;
 #[path = "settings_terminal_trial.rs"]
 mod trial;
-use trial::TrialColors;
+use self::trial::TrialColors;
 #[path = "settings_terminal_examples.rs"]
 mod examples;
 
