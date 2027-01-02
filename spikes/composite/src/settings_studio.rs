@@ -12,6 +12,7 @@ pub(crate) struct Studio {
     pub(crate) icon_menu: Option<crate::app_icon::Choice>,
     pub(crate) reveal_icon_menu: bool,
     pub(super) resizing_frame: Option<Slider>,
+    pub(super) frame_pixels: bool,
     underline: Option<Indicator>,
 }
 
@@ -51,6 +52,13 @@ fn grid(width: f32, column: f32, gap: f32) -> (usize, f32) {
             .floor()
             .max(1.0),
     )
+}
+
+// Share the spare width between the rows. Seven finishes fit as 7,
+// 4 + 3 or 3 + 2 + 2 without making the last material a full-width tile.
+fn material_rows(count: usize, capacity: usize) -> impl ExactSizeIterator<Item = usize> {
+    let rows = count.div_ceil(capacity);
+    (0..rows).map(move |row| count / rows + usize::from(row < count % rows))
 }
 
 impl App {
@@ -224,74 +232,53 @@ impl App {
         grid(w, self.px(if w < self.px(440.0) { 184.0 } else { 220.0 }), self.px(16.0))
     }
 
-    /// Use the same material shader and frame stops as the active window.
-    /// These controls are samples of individual choices. The hold action
-    /// still shows the complete live workspace.
-    fn studio_grid(&self, items: &[(String, Hit, bool)], w: f32) -> (usize, f32, f32) {
-        let gap = self.px(10.0);
-        let min = items
+    // A single strip on desktop. Wrap into balanced lines before clipping
+    // names when the settings pane is narrow or the UI font is large.
+    fn material_layout(&self, items: &[(String, Hit, bool)], w: f32) -> (usize, f32) {
+        let widest = items
             .iter()
-            .map(|(text, _, _)| self.fonts.measure(self.label(), text))
-            .fold(self.px(95.0), f32::max)
-            + self.px(30.0);
-        // Keep the five frames on one row, or use a balanced 3 + 2 grid.
-        let frames = matches!(items.first(), Some((_, Hit::Material(_), _)));
-        let n = if frames && w >= 5.0 * min + gap * 4.0 {
-            5
-        } else if frames && w >= 3.0 * min + gap * 2.0 {
-            3
-        } else if w >= 4.0 * min + gap * 3.0 {
-            4
-        } else if w >= min * 2.0 + gap {
-            2
-        } else {
-            1
-        };
-        (
-            n,
-            ((w - gap * (n - 1) as f32) / n as f32).floor(),
-            self.px(85.0),
-        )
+            .map(|(name, _, _)| self.fonts.measure(self.label_strong(), name))
+            .fold(0.0, f32::max);
+        (grid(w, widest.ceil() + self.px(14.0), 0.0).0, self.px(44.0))
     }
-    pub(super) fn studio_options_height(&self, items: &[(String, Hit, bool)], w: f32) -> f32 {
-        let (n, _, row) = self.studio_grid(items, w);
-        row * items.len().div_ceil(n) as f32 + self.px(6.0)
+
+    pub(super) fn material_strip_height(&self, items: &[(String, Hit, bool)], w: f32) -> f32 {
+        let (capacity, height) = self.material_layout(items, w);
+        height * material_rows(items.len(), capacity).len() as f32
     }
-    pub(super) fn studio_options(
+
+    pub(super) fn material_strip(
         &mut self,
         scene: &mut Scene,
         r: Rect,
-        items: Vec<(String, Hit, bool)>,
+        items: &[(String, Hit, bool)],
     ) {
-        let (cols, width, row) = self.studio_grid(&items, r.w);
-        let count = items.len();
-        let gap = self.px(10.0);
-        for (i, (name, hit, selected)) in items.into_iter().enumerate() {
-            // Let the last row of materials share the full available width.
-            let remaining = count - i / cols * cols;
-            let width = if matches!(hit, Hit::Material(_)) && remaining < cols {
-                ((r.w + gap) / remaining as f32).floor() - gap
-            } else { width };
-            let tile = Rect::new(
-                r.x + (i % cols) as f32 * (width + gap),
-                r.y + (i / cols) as f32 * row,
-                width,
-                row - gap,
-            );
-            if scene
-                .clip()
-                .is_some_and(|clip| clip.intersect(&tile).h <= 0.0)
-            {
-                continue;
-            }
-            let hot = self.studio_hover(
-                scene,
-                tile,
-                hover_key("studio-option", i + 16 * self.look_tab),
-            );
-            if let Hit::Material(material) = hit {
-                self.frame_card(scene, tile, material, &name, selected, hot);
-                self.settings_hits.push((tile, hit));
+        let (capacity, height) = self.material_layout(items, r.w);
+        let mut items = items.iter().enumerate();
+        for (row, cols) in material_rows(items.len(), capacity).enumerate() {
+            let edge = |i: usize| r.x + (r.w * i as f32 / cols as f32).round();
+            let y = r.y + row as f32 * height;
+            scene.hline(r.x, y + height - self.px(1.0), r.w, self.px(1.0), self.theme.tint);
+            for (col, (i, (name, hit, selected))) in items.by_ref().take(cols).enumerate() {
+                let tile = Rect::new(edge(col), y, edge(col + 1) - edge(col), height);
+                if scene.clip().is_some_and(|clip| clip.intersect(&tile).h <= 0.0) {
+                    continue;
+                }
+                let hot = self.studio_hover(scene, tile, hover_key("studio-material", i));
+                let style = if *selected {
+                    let accent = self.studio_accent();
+                    scene.hline(tile.x, tile.bottom() - self.px(2.0), tile.w, self.px(2.0), accent);
+                    Style { color: accent, ..self.label_strong() }
+                } else {
+                    self.label()
+                };
+                if hot > 0.0 {
+                    scene.rect(tile, fade(style.color, hot * 0.08));
+                }
+                let text = self.fit(style, name, (tile.w - self.px(6.0)).max(1.0));
+                let left = tile.x + ((tile.w - self.fonts.measure(style, &text)) * 0.5).round();
+                self.fonts.draw(scene, style, left, y + height * 0.5 + style.px * 0.32, &text);
+                self.settings_hits.push((tile, *hit));
             }
         }
     }
@@ -383,9 +370,9 @@ impl App {
             0.0,
         ));
         if frame {
-            let text = text.split(" · ").next().unwrap_or(text);
-            let pos = r.right() - self.fonts.measure(label, text);
-            self.fonts.draw(scene, label, pos, r.y - self.px(18.0), text);
+            let text = self.fit(label, text.split(" · ").next().unwrap_or(text), r.w);
+            let pos = r.right() - self.fonts.measure(label, &text);
+            self.fonts.draw(scene, label, pos, r.y - self.px(13.0), &text);
         } else if !full_track {
             let pos = x + w + self.px(19.0);
             let cap = self.fit(label, text, (r.right() - pos).max(1.0));
@@ -447,6 +434,19 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn material_grid_balances_the_last_row_without_losing_any_controls() {
+        let count = Material::ALL.len();
+        for capacity in 1..=count + 2 {
+            let rows: Vec<_> = material_rows(count, capacity).collect();
+            assert_eq!(rows.iter().sum::<usize>(), count);
+            assert!(rows.iter().all(|&n| (1..=capacity).contains(&n)));
+            assert!(rows[0] - rows.last().unwrap() <= 1);
+        }
+        assert_eq!(material_rows(7, 3).collect::<Vec<_>>(), [3, 2, 2]);
+        assert_eq!(material_rows(7, 6).collect::<Vec<_>>(), [4, 3]);
+    }
+
     #[test]
     fn gallery_uses_full_rows_without_clipping() {
         for width in 100..=1600 {

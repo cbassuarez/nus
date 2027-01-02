@@ -2762,6 +2762,7 @@ impl App {
             self.dirty = true;
         }
         let frame_material = self.display_material();
+        self.frame_flow_tick(frame_material);
         if self.registered_tabs != usize::MAX && self.registered_tabs != self.tabs.len() {
             self.register_window();
         }
@@ -3829,8 +3830,8 @@ impl App {
                     let win_w = self.target.size.0 as f32;
                     let fill = [1.0, 1.0, 1.0, 0.55 * alpha];
                     let material = self.carapace.workspace_material.unwrap_or(self.surface.material);
-                    if material == crate::surface::Material::Dither {
-                        // Highlight only the lit cells, leaving the gaps clear during a load.
+                    if matches!(material, crate::surface::Material::Dither | crate::surface::Material::Clasp) {
+                        // Highlight only the painted portions, preserving transparent gaps.
                         let width = self.px(self.surface.shell_width);
                         let spread = self.dither_fade_px(material);
                         let mut look = self.material_look(material, width, self.px(self.surface.shell_radius), spread);

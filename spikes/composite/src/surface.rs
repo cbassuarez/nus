@@ -54,25 +54,30 @@ pub enum Material {
     OpenCorners,
     #[serde(alias = "EdgeLight", alias = "Fluted")]
     Glass,
+    Mercury,
+    Clasp,
 }
 
 impl Material {
-    pub const ALL: [Self; 5] = [
-        Self::Plain, Self::OpenCorners, Self::Enamel, Self::Dither, Self::Glass,
+    pub const ALL: [Self; 7] = [
+        Self::Plain, Self::OpenCorners, Self::Enamel, Self::Glass, Self::Dither, Self::Mercury, Self::Clasp,
     ];
     pub fn name(self) -> &'static str {
         match self {
             Self::Plain => "plain", Self::OpenCorners => "open corners",
             Self::Enamel => "enamel", Self::Dither => "dither", Self::Glass => "glass",
+            Self::Mercury => "mercury", Self::Clasp => "clasp",
         }
     }
     pub fn description(self) -> &'static str {
         match self {
             Self::Plain => "Choose a solid color, a gradient or a drifting aurora.",
             Self::OpenCorners => "Short corner marks leave the edges open.",
-            Self::Enamel => "A glossy highlight follows the curve of a deep, colored glaze.",
-            Self::Dither => "Accent pixels thin out from the window toward the desktop.",
-            Self::Glass => "Start with smooth glass or add fluting for a ribbed reflection.",
+            Self::Enamel => "A colored glaze covers engraved silver. Choose silver or gold trim.",
+            Self::Dither => "One accent color over clear space. Fade either edge, both or neither.",
+            Self::Glass => "Choose a finish, then cut the front or back of the glass.",
+            Self::Mercury => "Liquid silver flows around the frame. Set the direction and speed or pause it.",
+            Self::Clasp => "Four open metal corners with adjustable arms.",
         }
     }
     /// Glass shares the first two stops with Gradient and Aurora.
@@ -81,13 +86,13 @@ impl Material {
     }
     /// Leave the ground behind these frames clear for desktop compositing.
     pub fn has_transmission(self) -> bool {
-        matches!(self, Self::Dither | Self::Glass)
+        matches!(self, Self::Dither | Self::Glass | Self::Clasp)
     }
     /// Stable ids shared with the renderer; saved profiles use the enum names.
     pub fn render_id(self) -> u32 {
         match self {
             Self::Plain => 0, Self::Dither => 1, Self::Enamel => 2,
-            Self::OpenCorners => 5, Self::Glass => 7,
+            Self::OpenCorners => 5, Self::Glass => 7, Self::Mercury => 8, Self::Clasp => 9,
         }
     }
 }
@@ -101,16 +106,56 @@ pub enum DitherPattern {
 }
 
 impl DitherPattern {
-    pub const ALL: [Self; 3] = [Self::Ordered, Self::Dots, Self::Scatter];
+    // Keep the saved identifiers and renderer IDs even though the screen names have changed.
+    pub const ALL: [Self; 3] = [Self::Scatter, Self::Ordered, Self::Dots];
     pub fn name(self) -> &'static str {
         match self {
-            Self::Ordered => "ordered", Self::Dots => "dots", Self::Scatter => "scatter",
+            Self::Ordered => "ordered", Self::Dots => "halftone", Self::Scatter => "mist",
         }
     }
     pub fn render_id(self) -> u32 {
         match self {
             Self::Ordered => 0, Self::Dots => 1, Self::Scatter => 2,
         }
+    }
+}
+
+// The renderer reads the explicit IDs. Profiles use enum names, and the
+// inspector uses this same ordering and vocabulary for every choice.
+macro_rules! frame_options {
+    ($kind:ident, $default:ident, $($option:ident = $id:literal => $label:literal),+ $(,)?) => {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+        #[repr(u8)]
+        pub enum $kind { $($option = $id),+ }
+        impl Default for $kind {
+            fn default() -> Self { Self::$default }
+        }
+        impl $kind {
+            pub const ALL: &'static [Self] = &[$(Self::$option),+];
+            pub fn name(self) -> &'static str { match self { $(Self::$option => $label),+ } }
+            pub fn render_id(self) -> u32 { self as u32 }
+        }
+    };
+}
+
+frame_options!(GlassFinish, Clear, Clear = 0 => "clear", Frosted = 1 => "frosted", Prismatic = 2 => "prismatic");
+frame_options!(GlassCut, Twist, Reed = 0 => "reed", Channel = 1 => "channel", Twist = 2 => "twist", Prism = 3 => "prism");
+frame_options!(GlassFace, Front, Front = 0 => "front", Reverse = 1 => "reverse");
+// Profiles saved before the edge selector always faded out to the desktop.
+frame_options!(DitherFade, Desktop, Both = 0 => "both", Desktop = 1 => "desktop", Inside = 2 => "inside", Even = 3 => "even");
+
+/// Direction lives in the animation clock. Only the resulting phase travels to the GPU.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
+pub enum MercuryFlow {
+    Paused,
+    #[default]
+    Clockwise,
+    Reverse,
+}
+impl MercuryFlow {
+    pub const ALL: &'static [Self] = &[Self::Paused, Self::Clockwise, Self::Reverse];
+    pub fn name(self) -> &'static str {
+        match self { Self::Paused => "paused", Self::Clockwise => "clockwise", Self::Reverse => "reverse" }
     }
 }
 
@@ -273,15 +318,42 @@ pub struct Surface {
     /// Dither cell size in logical pixels.
     #[serde(default = "default_dither_size", deserialize_with = "load_dither_size")]
     pub dither_size: f32,
-    /// Fraction of cells filled in the core next to the window content.
+    /// Fraction of cells filled in the core.
     #[serde(default = "default_dither_density", deserialize_with = "load_dither_density")]
     pub dither_density: f32,
-    /// Logical pixels from the core to the transparent outside edge.
+    /// Extra logical width shared by the fading edges, unused in Even.
     #[serde(default = "default_dither_spread", deserialize_with = "load_dither_spread")]
     pub dither_spread: f32,
+    #[serde(default)]
+    pub dither_fade: DitherFade,
     /// Smooth at zero, fully fluted at one.
-    #[serde(default, deserialize_with = "load_glass_fluting")]
+    #[serde(default, deserialize_with = "load_fraction")]
     pub glass_fluting: f32,
+    #[serde(default)]
+    pub glass_finish: GlassFinish,
+    #[serde(default)]
+    pub glass_cut: GlassCut,
+    #[serde(default)]
+    pub glass_face: GlassFace,
+    /// Distance between successive cuts along the rim, in logical pixels.
+    #[serde(default = "default_glass_spacing", deserialize_with = "load_glass_spacing")]
+    pub glass_spacing: f32,
+    /// Channel cuts run along the rim instead. Count them across the width.
+    #[serde(default = "default_glass_grooves", deserialize_with = "load_glass_grooves")]
+    pub glass_grooves: f32,
+    #[serde(default = "one", deserialize_with = "load_fraction")]
+    pub gold_trim: f32,
+    #[serde(default = "default_clasp_length", deserialize_with = "load_clasp_length")]
+    pub clasp_length: f32,
+    #[serde(default)]
+    pub mercury_flow: MercuryFlow,
+    #[serde(default = "default_mercury_ripple", deserialize_with = "load_fraction")]
+    pub mercury_ripple: f32,
+    #[serde(default = "one", deserialize_with = "load_mercury_speed")]
+    pub mercury_speed: f32,
+    /// Shared light position from left (-1) to right (+1).
+    #[serde(default, deserialize_with = "load_frame_light")]
+    pub frame_light: f32,
     #[serde(default)]
     pub reaction: Reaction,
     #[serde(default)]
@@ -312,14 +384,34 @@ fn load_dither_size<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f32, D::Er
     Ok(<f32 as serde::Deserialize>::deserialize(d)?.clamp(0.5, 6.0))
 }
 fn load_dither_density<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f32, D::Error> {
-    Ok(<f32 as serde::Deserialize>::deserialize(d)?.clamp(0.05, 0.95))
+    Ok(<f32 as serde::Deserialize>::deserialize(d)?.clamp(0.05, 1.0))
 }
 fn load_dither_spread<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f32, D::Error> {
     let spread = <f32 as serde::Deserialize>::deserialize(d)?.clamp(0.0, 24.0);
     Ok((spread * 2.0).round() / 2.0)
 }
-fn load_glass_fluting<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f32, D::Error> {
+fn load_fraction<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f32, D::Error> {
     Ok(<f32 as serde::Deserialize>::deserialize(d)?.clamp(0.0, 1.0))
+}
+fn default_glass_spacing() -> f32 { 6.0 }
+fn default_glass_grooves() -> f32 { 2.0 }
+fn default_clasp_length() -> f32 { 25.0 }
+fn default_mercury_ripple() -> f32 { 0.88 }
+fn one() -> f32 { 1.0 }
+fn load_glass_spacing<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f32, D::Error> {
+    Ok(<f32 as serde::Deserialize>::deserialize(d)?.clamp(2.0, 18.0))
+}
+fn load_glass_grooves<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f32, D::Error> {
+    Ok(<f32 as serde::Deserialize>::deserialize(d)?.round().clamp(1.0, 5.0))
+}
+fn load_clasp_length<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f32, D::Error> {
+    Ok(<f32 as serde::Deserialize>::deserialize(d)?.clamp(10.0, 50.0))
+}
+fn load_mercury_speed<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f32, D::Error> {
+    Ok(<f32 as serde::Deserialize>::deserialize(d)?.clamp(0.25, 2.0))
+}
+fn load_frame_light<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f32, D::Error> {
+    Ok(<f32 as serde::Deserialize>::deserialize(d)?.clamp(-1.0, 1.0))
 }
 fn default_opacity_on() -> OpacityOn {
     OpacityOn::Panes
@@ -343,11 +435,23 @@ impl Default for Surface {
             opacity_on: OpacityOn::Panes,
             shell: Shell::Band,
             material: Material::default(),
-            dither_pattern: DitherPattern::default(),
+            dither_pattern: DitherPattern::Scatter,
             dither_size: default_dither_size(),
-            dither_density: default_dither_density(),
-            dither_spread: default_dither_spread(),
-            glass_fluting: 0.0,
+            dither_density: 0.72,
+            dither_spread: 14.0,
+            dither_fade: DitherFade::Both,
+            glass_fluting: 0.8,
+            glass_finish: GlassFinish::default(),
+            glass_cut: GlassCut::default(),
+            glass_face: GlassFace::default(),
+            glass_spacing: default_glass_spacing(),
+            glass_grooves: default_glass_grooves(),
+            gold_trim: 1.0,
+            clasp_length: default_clasp_length(),
+            mercury_flow: MercuryFlow::default(),
+            mercury_ripple: default_mercury_ripple(),
+            mercury_speed: 1.0,
+            frame_light: 0.0,
             reaction: Reaction::default(),
             react_to: ReactTo::default(),
             shell_width: nus_render::theme::metric::BAND,
@@ -1335,13 +1439,24 @@ pub(crate) fn first_line(s: &str) -> String {
 mod tests {
     use super::*;
 
+    // Legacy snapshots predate the new inspector defaults. Test their actual
+    // saved appearance independently of the defaults for new themes.
+    fn legacy_frame() -> Surface {
+        Surface {
+            dither_pattern: DitherPattern::Ordered, dither_density: 0.5, dither_spread: 6.0,
+            dither_fade: DitherFade::Desktop, glass_fluting: 0.0, ..Surface::default()
+        }
+    }
+
     #[test]
     fn old_profiles_drop_texture_settings_and_keep_the_saved_frame() {
-        let expected = serde_json::to_value(Surface { shell: Shell::Aurora, ..Surface::default() }).unwrap();
+        let expected = serde_json::to_value(Surface { shell: Shell::Aurora, ..legacy_frame() }).unwrap();
         for kind in ["None", "Grain", "Stipple", "Stitch", "Linen", "Halftone"] {
             let mut legacy = expected.clone();
             for key in ["material", "reaction", "react_to", "dither_pattern", "dither_size",
-                        "dither_density", "dither_spread", "glass_fluting"] {
+                        "dither_density", "dither_spread", "glass_fluting", "dither_fade",
+                        "glass_finish", "glass_face", "glass_cut", "glass_spacing", "glass_grooves",
+                        "gold_trim", "clasp_length", "mercury_flow", "mercury_ripple", "mercury_speed", "frame_light"] {
                 legacy.as_object_mut().unwrap().remove(key);
             }
             legacy["texture_kind"] = kind.into();
@@ -1370,7 +1485,7 @@ mod tests {
             let expected = Surface {
                 material: replacement, shell: Shell::Aurora, shell_width: 2.5,
                 stops: nus_render::theme::signal::ALL[..4].to_vec(),
-                reaction: Reaction::Still, ..Surface::default()
+                reaction: Reaction::Still, ..legacy_frame()
             };
             let mut saved = serde_json::to_value(&expected).unwrap();
             saved["material"] = legacy.into();
@@ -1386,7 +1501,7 @@ mod tests {
     fn imported_material_values_stay_within_the_slider_ranges() {
         for (size, density, spread, fluting, expected) in [
             (0.0, -0.1, -2.0, -0.5, (0.5, 0.05, 0.0, 0.0)),
-            (9.0, 2.0, 50.0, 1.5, (6.0, 0.95, 24.0, 1.0)),
+            (9.0, 2.0, 50.0, 1.5, (6.0, 1.0, 24.0, 1.0)),
             (1.5, 0.27, 12.7, 0.7, (1.5, 0.27, 12.5, 0.7)),
         ] {
             let surface = Surface {
@@ -1396,6 +1511,25 @@ mod tests {
             let restored: Surface = serde_json::from_value(serde_json::to_value(surface).unwrap()).unwrap();
             assert_eq!((restored.dither_size, restored.dither_density, restored.dither_spread, restored.glass_fluting), expected);
         }
+    }
+
+    #[test]
+    fn frame_optics_import_bounds_and_initial_fade() {
+        let original = Surface::default();
+        assert_eq!(original.dither_fade, DitherFade::Both);
+        let mut saved = serde_json::to_value(Surface {
+            material: Material::Dither, dither_pattern: DitherPattern::Dots,
+            dither_spread: 8.5, dither_density: 0.51,
+            glass_spacing: 90.0, glass_grooves: 2.6, clasp_length: 1.0,
+            mercury_ripple: -1.0, mercury_speed: 0.0, frame_light: -3.0, gold_trim: 2.0,
+            ..original
+        }).unwrap();
+        saved.as_object_mut().unwrap().remove("dither_fade");
+        let s: Surface = serde_json::from_value(saved).unwrap();
+        assert_eq!(s.dither_fade, DitherFade::Desktop);
+        assert_eq!((s.dither_pattern, s.dither_spread, s.dither_density), (DitherPattern::Dots, 8.5, 0.51));
+        assert_eq!((s.glass_spacing, s.glass_grooves, s.clasp_length), (18.0, 3.0, 10.0));
+        assert_eq!((s.mercury_ripple, s.mercury_speed, s.frame_light, s.gold_trim), (0.0, 0.25, -1.0, 1.0));
     }
 
     #[test]

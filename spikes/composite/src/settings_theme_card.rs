@@ -37,11 +37,7 @@ fn window_frame(scene: &mut Scene, r: Rect, s: &Surface, theme: &Theme, scale: f
         s.shell_width.clamp(2.0, 4.0)
     };
     let width = (width * scale).round().max(1.0);
-    let spread = if s.material == Material::Dither {
-        (s.dither_spread.min(8.0) * scale).round()
-    } else {
-        0.0
-    };
+    let spread = s.spread_px(s.material, scale).min((8.0 * scale).round());
     let extent = width + spread;
     let pane = if band {
         Rect::new(r.x, r.y + extent, r.w, r.h - extent)
@@ -58,27 +54,13 @@ fn window_frame(scene: &mut Scene, r: Rect, s: &Surface, theme: &Theme, scale: f
         scene.push(Instance::rounded(r, radius, theme.paper));
     }
     if s.material != Material::Plain {
-        let (signal, secondary) = if s.material.uses_pair() {
-            let ramp = s.ramp(theme.ink);
-            (ramp[0], ramp[1])
-        } else {
-            (s.signal, s.signal)
-        };
         scene.push(Instance::carapace(
             r,
             CarapaceLook {
-                material: s.material.render_id(),
                 radius,
                 width,
-                band,
-                signal,
-                secondary,
-                dither_pattern: s.dither_pattern.render_id(),
-                dither_size: (s.dither_size * scale).round().max(1.0),
-                dither_density: s.dither_density,
                 dither_spread: spread,
-                glass_fluting: s.glass_fluting,
-                ..Default::default()
+                ..s.frame_look(s.material, theme.ink, scale)
             },
         ));
     } else if band {
@@ -462,6 +444,39 @@ mod tests {
         window_frame(&mut scene, r, &surface, &theme, 1.0);
         assert_eq!(scene.instances().last().unwrap().color, theme.ink);
         assert_eq!(scene.clip(), Some(clip));
+    }
+
+    #[test]
+    fn miniature_keeps_the_saved_cut_and_only_reserves_active_fades() {
+        let mut scene = Scene::new();
+        let rect = Rect::new(8.0, 20.0, 168.0, 120.0);
+        let theme = Theme::paper();
+        let mut s = Surface {
+            shell: Shell::Stroke,
+            shell_width: 4.0,
+            material: Material::Glass,
+            glass_cut: GlassCut::Channel,
+            glass_face: GlassFace::Reverse,
+            glass_finish: GlassFinish::Prismatic,
+            glass_grooves: 4.0,
+            frame_light: -0.75,
+            ..Default::default()
+        };
+        window_frame(&mut scene, rect, &s, &theme, 1.0);
+        let expected = Instance::carapace(
+            rect,
+            CarapaceLook {
+                radius: 0.0,
+                width: 4.0,
+                ..s.frame_look(Material::Glass, theme.ink, 1.0)
+            },
+        );
+        assert_eq!(scene.instances().last().unwrap().extra, expected.extra);
+        s.material = Material::Dither;
+        s.dither_fade = DitherFade::Even;
+        assert_eq!(window_frame(&mut scene, rect, &s, &theme, 1.0), rect.inset(4.0));
+        s.dither_fade = DitherFade::Inside;
+        assert_eq!(window_frame(&mut scene, rect, &s, &theme, 1.0), rect.inset(12.0));
     }
 
     #[test]

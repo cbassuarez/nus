@@ -35,10 +35,14 @@ fn aliases(title:&str)->String {
         ("location","place latitude longitude timezone privacy gps city"),
         ("font","typeface typography lettering family"),("weight","font bold regular medium thickness"),
         ("radius","rounded rounding corners carapace window"),("pinned themes","footer theme switcher picker slots grid favorites favourites pins shortcuts"),
-        ("material","carapace frame surface dither ordered dots scatter pixel size density coverage spread fade enamel open corners glass fluted fluting"),
+        ("material","carapace frame surface dither ordered dots scatter mist halftone pixel size density coverage spread fade enamel gold trim open corners glass fluted fluting frosted clear prismatic reed twist channel prism cut grooves spacing mercury ripple speed clasp arm length"),
+        ("fade edges","dither both inside desktop even transparent"),("fade span","dither spread distance falloff fade to desktop"),
+        ("cell size","dither pixel size"),("density","dither core edge coverage"),
+        ("cut depth","glass fluted fluting"),("cut face","glass front reverse underside"),
+        ("mercury flow","animation direction clockwise reverse pause"),("frame light","reflection angle"),
         ("reaction","carapace activity animation movement intensity still subtle expressive"),
         ("respond to","carapace activity response sources work loading completion attention typing media"),
-        ("fade to desktop","dither spread distance falloff"),("core width","frame dither thickness"),("core coverage","dither edge density"),
+        ("core width","frame dither thickness"),
         ("frame","carapace band stroke perimeter border"),
         ("start page","new tab cmd t ctrl t launch default homepage"),("home address","homepage url website"),
         ("terminal or browser","empty prompt return recent items browser first shells"),
@@ -192,7 +196,7 @@ impl App {
         assert!(rank("on","Location","Latitude longitude","Startup").is_none());
     }
     #[test] fn carapace_controls_match_material_and_activity_language() {
-        for (query,title) in [("dither","Material"),("glass","Material"),("dither spread","Fade to Desktop"),("edge coverage","Core Coverage"),("activity intensity","Reaction"),("typing response","Respond to"),("perimeter","Frame")] {
+        for (query,title) in [("dither","Material"),("glass","Material"),("dither spread","Fade Span"),("edge coverage","Density"),("glass fluting","Cut Depth"),("prismatic","Frame Material"),("mercury","Frame Material"),("clasp","Frame Material"),("activity intensity","Reaction"),("typing response","Respond to"),("perimeter","Frame")] {
             assert!(rank(query,title,"", "Look · Surface").is_some(), "{query} → {title}");
         }
     }

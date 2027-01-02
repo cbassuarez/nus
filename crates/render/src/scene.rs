@@ -45,7 +45,7 @@ impl Rect {
 pub type Color = [f32; 4];
 
 /// Pigment and light confined to a carapace's border. Material identifiers are
-/// 1 dither, 2 enamel, 5 open corners and 7 glass. Other IDs are reserved.
+/// 1 dither, 2 enamel, 5 open corners, 7 glass, 8 mercury and 9 clasp.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CarapaceLook {
     pub material: u32,
@@ -55,17 +55,32 @@ pub struct CarapaceLook {
     /// Second pigment for glass. The primary
     /// pigment's alpha applies to the entire frame.
     pub secondary: Color,
-    /// Dither screen: 0 ordered, 1 clustered dots, 2 scatter.
+    /// Dither screen: 0 ordered, 1 halftone, 2 balanced mist.
     pub dither_pattern: u32,
     /// Screen cell size in physical pixels.
     pub dither_size: f32,
-    /// Coverage of the primary pigment, from 0.05 to 0.95.
+    /// Coverage of the primary pigment, from 0.05 to 1.0.
     pub dither_density: f32,
-    /// Physical pixels between the full-density core and the desktop.
-    /// Coverage falls to zero at the outer edge. Zero disables the fade.
+    /// Both edges (0), desktop (1), inside (2), uniform (3).
+    pub dither_fade: u32,
+    /// Additional physical pixels shared between the selected edges.
     pub dither_spread: f32,
     /// Zero for a smooth pane, one for deeply fluted glass.
     pub glass_fluting: f32,
+    /// Clear, frosted or prismatic, independent of the relief.
+    pub glass_finish: u32,
+    /// Reed, channel, twist or prism.
+    pub glass_cut: u32,
+    pub glass_reverse: bool,
+    pub glass_spacing: f32,
+    pub glass_grooves: u32,
+    pub scale: f32,
+    pub light: f32,
+    pub gold_trim: f32,
+    /// Physical flow is independent of temporary activity on the tab.
+    pub mercury_phase: f32,
+    pub mercury_ripple: f32,
+    pub clasp_length: f32,
     /// Activity phase in turns. It has no effect when `energy` is zero.
     pub phase: f32,
     pub energy: f32,
@@ -89,6 +104,18 @@ impl Default for CarapaceLook {
             dither_density: 0.5,
             dither_spread: 0.0,
             glass_fluting: 0.0,
+            dither_fade: 1,
+            glass_finish: 0,
+            glass_cut: 2,
+            glass_reverse: false,
+            glass_spacing: 6.0,
+            glass_grooves: 2,
+            scale: 1.0,
+            light: 0.0,
+            gold_trim: 1.0,
+            mercury_phase: 0.0,
+            mercury_ripple: 0.88,
+            clasp_length: 25.0,
             phase: 0.0,
             energy: 0.0,
             progress: None,
@@ -135,13 +162,21 @@ impl Instance {
         i.kind = 22;
         // Dither uses one pigment, so its spare RGB bytes carry the whole
         // screen definition. For glass the spare alpha stores the fluting.
+        let unorm = |v: f32| (finite(v, 0.0).clamp(0.0, 1.0) * 255.0).round() as u32;
         i.color2 = match look.material {
             1 => {
                 let cell = finite(look.dither_size, 1.0).round().clamp(1.0, 255.0) as u32;
-                let density = finite(look.dither_density, 0.5).clamp(0.05, 0.95);
+                let density = finite(look.dither_density, 0.5).clamp(0.05, 1.0);
                 cell | (look.dither_pattern.min(2) << 8)
+                    | (look.dither_fade.min(3) << 10)
                     | (((density * 255.0).round() as u32) << 24)
             }
+            2 => unorm(look.gold_trim) << 24,
+            8 => {
+                let flow = finite(look.mercury_phase, 0.0).rem_euclid(1.0);
+                (unorm(look.mercury_ripple) << 24) | (flow * 65535.0).round() as u32
+            }
+            9 => unorm((look.clasp_length - 10.0) / 40.0) << 24,
             7 => {
                 let mut secondary = color(look.secondary);
                 secondary[3] = finite(look.glass_fluting, 0.0).clamp(0.0, 1.0);
@@ -162,14 +197,49 @@ impl Instance {
         } else {
             0.0
         };
-        i.extra = look.material.clamp(1, 7)
+        i.extra = look.material.clamp(1, 9)
             | (u32::from(look.attention) << 4)
             | (u32::from(look.band) << 5);
         if look.material == 1 {
             // Confine opposing fades to their own half, including on cards.
             let limit = (short * 0.5 - i.uv[1]).min(65535.0);
-            let spread = finite(look.dither_spread, 0.0).clamp(0.0, limit);
+            let spread = if look.dither_fade >= 3 {
+                0.0
+            } else {
+                finite(look.dither_spread, 0.0).clamp(0.0, limit)
+            };
             i.extra |= ((spread * 64.0).round() as u32) << 8;
+        } else if matches!(look.material, 2 | 7 | 8 | 9) {
+            // Frame-only bit fields match frame.wgsl. No cost for ordinary quads.
+            let light = (finite(look.light, 0.0).clamp(-1.0, 1.0) * 100.0 + 100.0).round() as u32;
+            let scale = (finite(look.scale, 1.0) * 8.0).round().clamp(1.0, 63.0) as u32;
+            i.extra |= (light << 6) | (scale << 14);
+            if look.material == 7 {
+                let pitch = if look.glass_cut == 1 {
+                    look.glass_grooves.clamp(1, 5)
+                } else {
+                    (finite(look.glass_spacing, 6.0).clamp(2.0, 18.0) * 2.0).round() as u32
+                };
+                i.extra |= (look.glass_finish.min(2) << 20)
+                    | (look.glass_cut.min(3) << 22)
+                    | (u32::from(look.glass_reverse) << 24)
+                    | (pitch << 25);
+            }
+        }
+        i
+    }
+
+    /// A lens on the same window-space material. Pixel inspection snaps the
+    /// sample point to the physical pixel grid, including the edge filter.
+    pub fn frame_inspector(r: Rect, look: CarapaceLook, pixels: bool, paper: bool) -> Instance {
+        let mut i = Self::carapace(r, look);
+        // Keep the frame kind in the low byte. The preview flags belong
+        // only to frames and must not consume other quad kinds.
+        i.kind |= (1 << 8) | (u32::from(pixels) << 9) | (u32::from(paper) << 10);
+        if look.material == 1 {
+            // The Dither overview is measured in logical points. Bits 12..18
+            // are unused between its fade selector and density.
+            i.color2 |= ((look.scale * 8.0).round().clamp(1.0, 63.0) as u32) << 12;
         }
         i
     }
@@ -463,6 +533,7 @@ pub fn pack(c: Color) -> u32 {
 #[derive(Clone)]
 pub enum Bind {
     Atlas,
+    Frame,
     External(Arc<wgpu::BindGroup>),
 }
 
@@ -874,6 +945,22 @@ impl Scene {
     }
 
     pub fn push(&mut self, i: Instance) {
+        // Keep the optical shader and textures off the glyph / pane hot path.
+        // Preserve the current clip, including inside scrolling settings cards.
+        if i.kind & 0xff == 22 {
+            let clip = self.clip();
+            self.close();
+            let start = self.instances.len();
+            self.instances.push(i);
+            self.layers.push(Layer {
+                range: start..start + 1,
+                clip,
+                bind: Bind::Frame,
+                ground: false,
+            });
+            self.open = Some((start + 1, clip));
+            return;
+        }
         if self.open.is_none() {
             self.open = Some((self.instances.len(), None));
         }
@@ -1160,7 +1247,7 @@ mod tests {
 
     #[test]
     fn quad_shader_validates() {
-        let source = include_str!("quad.wgsl");
+        let source = crate::frame::SOURCE;
         let module = naga::front::wgsl::parse_str(source)
             .unwrap_or_else(|e| panic!("{}", e.emit_to_string(source)));
         naga::valid::Validator::new(
@@ -1169,6 +1256,33 @@ mod tests {
         )
         .validate(&module)
         .unwrap_or_else(|e| panic!("{}", e.emit_to_string(source)));
+    }
+
+    #[test]
+    fn inspector_modes_share_the_frame_kind_and_preserve_ordinary_layers() {
+        let rect = Rect::new(0.0, 0.0, 640.0, 360.0);
+        let mut scene = Scene::new();
+        let look = CarapaceLook::default();
+        let frame = Instance::carapace(rect, look);
+        for pixels in [false, true] {
+            for paper in [false, true] {
+                let preview = Instance::frame_inspector(rect, look, pixels, paper);
+                assert_eq!(preview.kind & 0xff, frame.kind);
+                assert_eq!(
+                    preview.kind >> 8,
+                    1 + 2 * u32::from(pixels) + 4 * u32::from(paper)
+                );
+                scene.push(preview);
+            }
+        }
+        let mut ordinary = Instance::rect(rect, [1.0; 4]);
+        ordinary.kind = 24;
+        scene.push(ordinary);
+        scene.finish();
+        assert!(scene.layers()[..4]
+            .iter()
+            .all(|layer| matches!(layer.bind, Bind::Frame)));
+        assert!(!matches!(scene.layers()[4].bind, Bind::Frame));
     }
 
     #[test]

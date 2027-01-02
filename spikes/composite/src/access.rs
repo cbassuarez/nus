@@ -519,7 +519,8 @@ impl App {
                         let cid = fresh(&mut map, Target::Setting(hit, r.x + r.w / 2.0));
                         let mut c = match hit {
                             Hit::Section(_) | Hit::Tile(_) | Hit::Terminal(crate::settings::terminal::Action::Group(_)) => Node::new(Role::Tab),
-                            Hit::Slider(kind, _, _) => {
+                            hit if hit.frame_slider(&self.surface).is_some() => {
+                                let kind = hit.frame_slider(&self.surface).unwrap();
                                 let mut c = Node::new(Role::Slider);
                                 c.set_numeric_value(self.slider_value(kind) as f64 * 100.0);
                                 c.set_min_numeric_value(0.0);
@@ -527,7 +528,7 @@ impl App {
                                 c.set_numeric_value_step(match kind {
                                     crate::settings::Slider::SplashHold => 100.0 / 22.0,
                                     crate::settings::Slider::Font(metric) => metric.step() as f64 * 100.0,
-                                    _ => kind.cursor_step().unwrap_or(0.05) as f64 * 100.0,
+                                    _ => kind.frame_step().or_else(|| kind.cursor_step()).unwrap_or(0.05) as f64 * 100.0,
                                 });
                                 c.add_action(Action::SetValue);
                                 c.add_action(Action::Increment);
@@ -816,11 +817,12 @@ impl App {
                     self.welcome_act(hit.act.clone());
                 }
             }
-            (action @ (Action::SetValue | Action::Increment | Action::Decrement), Target::Setting(Hit::Slider(kind, _, _), _)) => {
+            (action @ (Action::SetValue | Action::Increment | Action::Decrement), Target::Setting(hit, _)) => {
+                let Some(kind) = hit.frame_slider(&self.surface) else {return;};
                 let step = match kind {
                     crate::settings::Slider::SplashHold => 1.0 / 22.0,
                     crate::settings::Slider::Font(metric) => metric.step(),
-                    _ => kind.cursor_step().unwrap_or(0.05),
+                    _ => kind.frame_step().or_else(|| kind.cursor_step()).unwrap_or(0.05),
                 };
                 let value = match action {
                     Action::Increment => self.slider_value(kind) + step,

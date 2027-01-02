@@ -29,7 +29,7 @@ if root == bundle or bundle in root.parents:
     sys.exit('Choose an evidence directory outside the input bundle')
 root.mkdir(parents=True, exist_ok=True)
 print(f'Evidence: {root}', flush=True)
-materials = ['Plain', 'OpenCorners', 'Enamel', 'Dither', 'Glass']
+materials = ['Plain', 'OpenCorners', 'Enamel', 'Mercury', 'Clasp', 'Dither', 'Glass']
 sources = ['Work', 'Loading', 'Completion', 'Attention', 'Typing', 'Media']
 runs = {}
 
@@ -201,14 +201,18 @@ with tempfile.TemporaryDirectory(prefix='nus-background-') as tmp:
     assert base['surface']['react_to'] == {
         'work': True, 'loading': True, 'completion': True, 'attention': True, 'typing': False, 'media': False,
     }, 'Typing and media must remain opt-in on a new profile'
-    assert base['surface']['dither_spread'] == 6.0
+    assert base['surface']['dither_spread'] == 14.0 and base['surface']['dither_fade'] == 'Both'
     base['surface'].update(shell='Stroke', shell_width=12.0, shell_radius=14.0)
     base['motion']['reduce'] = False
     base['behavior'].update(splash='None', update_checks=False, then='Prompt')
 
     steps = click('Shell(Band)') + 'shot band\n' + click('Shell(Stroke)')
     steps += ''.join(click(f'Material({material})') for material in materials)
+    steps += click('GlassFinish(Frosted)') + click('GlassCut(Channel)') + drag('GlassGrooves', 0.75)
+    steps += click('GlassFace(Reverse)') + click('GlassCut(Twist)') + drag('GlassSpacing', 0.5)
+    steps += click('GlassFinish(Prismatic)') + drag('FrameLight', 0.75)
     steps += drag('GlassFluting', 0) + 'shot smooth\n' + drag('GlassFluting', 1) + 'shot fluted\n'
+    steps += click('FramePixels(true)') + 'shot pixels\n' + click('FramePixels(false)') + 'shot surface\n'
     steps += ''.join(click(f'Reaction({reaction})') for reaction in ['Still', 'Subtle', 'Expressive'])
     for source in sources:
         if source not in ['Typing', 'Media']:
@@ -216,16 +220,28 @@ with tempfile.TemporaryDirectory(prefix='nus-background-') as tmp:
         steps += source_click(source, True)
         if source in ['Typing', 'Media']:
             steps += source_click(source, False) + source_click(source, True)
-    steps += click('Material(Dither)')
+    steps += click('Material(Enamel)') + drag('GoldTrim', 0.5)
+    steps += click('Material(Clasp)') + drag('ClaspLength', 0.5)
+    steps += click('Material(Mercury)') + click('MercuryFlow(Reverse)') + drag('MercurySpeed', 0.6)
+    steps += drag('MercuryRipple', 0.7) + 'shot moving-a\nwait 700\nshot moving-b\n'
+    steps += click('MercuryFlow(Paused)') + 'shot paused-a\nwait 500\nshot paused-b\n'
+    steps += click('Material(Dither)') + click('DitherFade(Inside)') + click('DitherFade(Even)')
+    steps += click('DitherFade(Desktop)') + drag('DitherSpread', 0.25)
     for pattern in ['Ordered', 'Dots', 'Scatter']:
         steps += click(f'DitherPattern({pattern})') + f'settingsbounds\nshot {pattern.lower()}\n'
-    steps += drag('DitherDensity', 1 / 6) + 'shot sparse\n' + drag('DitherDensity', 5 / 6) + 'shot dense\n'
+    steps += drag('DitherDensity', 15 / 95) + 'shot sparse\n' + drag('DitherDensity', 75 / 95) + 'shot dense\n'
     steps += drag('DitherSpread', 0) + 'shot no-fade\n'
     steps += drag('DitherSpread', 0.75) + 'shot fade\nhome\nwait 250\nshot fade-home\n'
     steps += drag('DitherSize', 6 / 11)
     steps += drag('ShellWidth', 1 / 11) + 'shot thin\n' + drag('ShellWidth', 1)
     steps += 'looktab 1\nwait 150\nshot selected'
     saved = run('native-clicks', steps, base)
+    assert not same_edge('native-clicks', 'moving-a', 'moving-b'), 'Mercury did not move'
+    assert same_edge('native-clicks', 'paused-a', 'paused-b'), 'Pausing Mercury did not freeze the rim'
+    for key, expected in dict(mercury_flow='Paused', glass_cut='Twist', glass_finish='Prismatic',
+                              glass_face='Reverse', glass_grooves=4, glass_spacing=10,
+                              gold_trim=0.5, clasp_length=30, dither_fade='Desktop').items():
+        assert saved['surface'][key] == expected, (key, saved['surface'][key])
     assert saved['surface']['material'] == 'Dither'
     assert saved['surface']['dither_pattern'] == 'Scatter'
     assert saved['surface']['glass_fluting'] > 0.99 and saved['surface']['dither_size'] == 3.5
@@ -243,6 +259,8 @@ with tempfile.TemporaryDirectory(prefix='nus-background-') as tmp:
     checks += ['shot persisted', 'home', 'carapacefixture idle', 'wait 100', 'carapacestate quiet']
     relaunched = run('native-clicks', '\n'.join(checks), reuse=True)
     for field in ['material', 'dither_pattern', 'dither_size', 'dither_density', 'dither_spread', 'glass_fluting',
+                  'dither_fade', 'glass_cut', 'glass_face', 'glass_finish', 'glass_spacing', 'glass_grooves',
+                  'mercury_speed', 'mercury_ripple', 'mercury_flow', 'gold_trim', 'clasp_length', 'frame_light',
                   'reaction', 'react_to']:
         assert relaunched['surface'][field] == saved['surface'][field], f'Relaunch lost {field}'
 
@@ -293,7 +311,7 @@ with tempfile.TemporaryDirectory(prefix='nus-background-') as tmp:
         'shell sleep 5\nwait 3100\n'
         'carapacestate active\nshot shell-working\nwait 6500\ncarapacestate quiet\nshot shell-settled', real)
 
-    # The same five materials render at both sizes and faces.
+    # The same seven materials render at both sizes and faces.
     for width in [1200, 480]:
         for face in ['paper', 'ink']:
             # A saved palette overrides NUS_MODE. Switch the actual Broadsheet

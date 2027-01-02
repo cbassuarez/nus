@@ -30,7 +30,34 @@ fn alpha(pixels: &[u8], x: u32, y: u32) -> u8 {
 }
 
 fn verify(gpu: &mut Gpu) {
-    for material in [1, 2, 5, 7] {
+    // The preview uses a different fragment path but shares the live optical
+    // inputs. Check both lenses, including movement, and their scissor.
+    for material in [1, 2, 5, 7, 8, 9] {
+        let mut inspect = |grid, paper, mercury_phase| {
+            let look = CarapaceLook {
+                material,
+                width: 4.0,
+                radius: 10.0,
+                mercury_phase,
+                mercury_ripple: 0.8,
+                glass_fluting: 0.8,
+                ..Default::default()
+            };
+            let mut scene = Scene::new();
+            scene.layer(Some(Rect::new(8.0, 8.0, 220.0, 150.0)));
+            scene.push(Instance::frame_inspector(FRAME, look, grid, paper));
+            scene.finish();
+            let rgba = gpu.snapshot_alpha(SIZE, &scene, [0.0; 4]);
+            assert_eq!(alpha(&rgba, 160, 90), 255);
+            assert_eq!(alpha(&rgba, 230, 90), 0);
+            rgba
+        };
+        let surface = inspect(false, false, 0.0);
+        assert!(surface != inspect(true, false, 0.0));
+        assert!(surface != inspect(false, true, 0.0));
+        assert_eq!(surface != inspect(false, false, 0.25), material == 8);
+    }
+    for material in [1, 2, 5, 7, 8, 9] {
         for width in [1.0, 2.0, 6.0, 12.0] {
             for radius in [0.0, 1.0, 16.0] {
                 let look = CarapaceLook {
@@ -147,7 +174,7 @@ fn verify(gpu: &mut Gpu) {
             (0..SIZE.1).all(|y| (160..SIZE.0).all(|x| alpha(&clipped, x, y) == 0)),
             "material {material} escaped its layer clip"
         );
-        if material == 5 {
+        if matches!(material, 5 | 9) {
             let corners = pixels(gpu, look, None);
             assert_eq!(alpha(&corners, 160, 13), 0, "open corner span was filled");
             assert_eq!(
@@ -200,6 +227,41 @@ fn verify(gpu: &mut Gpu) {
             "glass obscured its background"
         );
     }
+    // Every face, finish and cut uses the actual hardware pipeline.
+    let mut variants = Vec::new();
+    for glass_finish in 0..3 {
+        for glass_cut in 0..4 {
+            for glass_reverse in [false, true] {
+                let sample = pixels(
+                    gpu,
+                    CarapaceLook {
+                        glass_finish,
+                        glass_cut,
+                        glass_reverse,
+                        glass_fluting: 0.8,
+                        ..glass
+                    },
+                    None,
+                );
+                assert!(!variants.contains(&sample), "duplicate cut, face or finish");
+                variants.push(sample);
+            }
+        }
+    }
+    let mercury = |mercury_phase| CarapaceLook {
+        material: 8,
+        mercury_phase,
+        ..glass
+    };
+    let start = pixels(gpu, mercury(0.0), None);
+    let moving = pixels(gpu, mercury(0.25), None);
+    assert_ne!(start, moving);
+    assert!(start
+        .iter()
+        .skip(3)
+        .step_by(4)
+        .eq(moving.iter().skip(3).step_by(4)));
+    assert_eq!(start, pixels(gpu, mercury(1.0), None));
     let mut screens = Vec::new();
     for dither_pattern in 0..3 {
         let look = CarapaceLook {
@@ -236,6 +298,23 @@ fn verify(gpu: &mut Gpu) {
             );
         }
         screens.push(screen);
+        for dither_fade in 0..4 {
+            let look = CarapaceLook {
+                dither_fade,
+                dither_spread: 14.0,
+                width: 4.0,
+                dither_density: 0.76,
+                ..look
+            };
+            let img = pixels(gpu, look, None);
+            let line = |d: u32| (24..296).filter(|&x| alpha(&img, x, 8 + d) > 127).count();
+            match dither_fade {
+                0 => assert!(line(8) > line(1) + 60 && line(8) > line(16) + 60),
+                1 => assert!(line(16) > line(1) + 60),
+                2 => assert!(line(1) > line(16) + 60),
+                _ => assert!(line(0).abs_diff(line(3)) < 50 && line(4) == 0),
+            }
+        }
         for dither_size in [1.0, 2.0] {
             for width in [1, 2] {
                 verify_outward_fade(
@@ -274,7 +353,7 @@ fn verify(gpu: &mut Gpu) {
         }
     }
     println!(
-        "GPU checks passed: four materials plus Plain in gallery; widths 1/2/6/12; radii 0/1/16; still/activity; determinate progress independent of clock; content bounds; top bands; open spans; pigment routing; dither screens, holes, cell size, density, outward taper and thin edges; glass transmission and fluting; layer clips."
+        "GPU checks passed: six materials plus Plain in gallery; widths 1/2/6/12; radii 0/1/16; still/activity; determinate progress independent of clock; content bounds; top bands; open spans; pigment routing; dither screens, holes, cell size, density, outward taper and thin edges; glass transmission and fluting; layer clips."
     );
 }
 
@@ -389,8 +468,10 @@ fn gallery(gpu: &mut Gpu, dir: &std::path::Path) {
         ("Dither", 1, 0),
         ("Glass", 7, 0),
         ("Glass · Fluted", 7, 1),
-        ("Dither · Dots", 1, 1),
-        ("Dither · Scatter", 1, 2),
+        ("Halftone", 1, 1),
+        ("Dither · Mist", 1, 2),
+        ("Mercury", 8, 0),
+        ("Clasp", 9, 0),
     ];
     let size = (1452, 100 + rows.len() as u32 * 106);
     let split = 834.0;
@@ -480,7 +561,7 @@ fn gallery(gpu: &mut Gpu, dir: &std::path::Path) {
             110.0,
             &format!("{pitch} px cells"),
         );
-        for (row, name) in ["Ordered", "Dots", "Scatter"].iter().enumerate() {
+        for (row, name) in ["Ordered", "Halftone", "Mist"].iter().enumerate() {
             let top = 140.0 + row as f32 * 194.0;
             if column == 0 {
                 fonts.draw(&mut detail, label, 30.0, top + 90.0, name);

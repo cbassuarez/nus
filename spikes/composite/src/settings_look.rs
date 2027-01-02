@@ -47,6 +47,7 @@ impl Hit {
                 | Self::Play(_)
                 | Self::CursorSample
                 | Self::CursorFocus(_)
+                | Self::FramePixels(_)
         )
     }
 }

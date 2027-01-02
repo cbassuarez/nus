@@ -11,7 +11,10 @@ use crate::me::sync_panel::Tool as SyncTool;
 use crate::app::{Caps, fade, hover_key, Hover};
 use crate::app::{App, Pane, SettingsPane};
 use crate::anim::{BarColor, BarStyle};
-use crate::surface::{self, ActivitySource, DitherPattern, Fullscreen, HoverFrom, Material, OpacityOn, Reaction, Shell, Side, SWATCHES};
+use crate::surface::{
+    self, ActivitySource, DitherFade, DitherPattern, Fullscreen, GlassCut, GlassFace, GlassFinish,
+    HoverFrom, Material, MercuryFlow, OpacityOn, Reaction, Shell, Side, SWATCHES,
+};
 use nus_render::text::icons;
 use nus_render::Style;
 use nus_render::theme::metric as m;
@@ -1157,6 +1160,13 @@ pub enum Slider {
     DitherDensity,
     DitherSpread,
     GlassFluting,
+    GlassSpacing,
+    GlassGrooves,
+    GoldTrim,
+    ClaspLength,
+    MercuryRipple,
+    MercurySpeed,
+    FrameLight,
     Radius,
     Grace,
     SidebarWidth,
@@ -1224,7 +1234,14 @@ pub enum Hit {
     Base(Option<Color>),
     Shell(Shell),
     Material(Material),
+    FramePixels(bool),
+    FrameInspect(f32, f32),
     DitherPattern(DitherPattern),
+    DitherFade(DitherFade),
+    GlassFinish(GlassFinish),
+    GlassCut(GlassCut),
+    GlassFace(GlassFace),
+    MercuryFlow(MercuryFlow),
     Reaction(Reaction),
     ReactTo(ActivitySource, bool),
     /// A slider bar: kind, bar x, bar width.
@@ -1498,6 +1515,8 @@ mod trial;
 mod theme_header;
 #[path = "settings_frame.rs"]
 mod frame;
+#[path = "settings_frame_preview.rs"]
+mod frame_preview;
 #[path = "settings_fonts.rs"]
 pub(crate) mod type_studio;
 #[path = "settings_cursor.rs"]
@@ -1706,8 +1725,15 @@ impl App {
             Slider::Tint => self.surface.tint,
             Slider::Opacity => (self.surface.opacity - 0.5) / 0.5,
             Slider::GlassFluting => self.surface.glass_fluting,
+            Slider::GlassSpacing => (self.surface.glass_spacing - 2.0) / 16.0,
+            Slider::GlassGrooves => (self.surface.glass_grooves - 1.0) / 4.0,
+            Slider::GoldTrim => self.surface.gold_trim,
+            Slider::ClaspLength => (self.surface.clasp_length - 10.0) / 40.0,
+            Slider::MercuryRipple => self.surface.mercury_ripple,
+            Slider::MercurySpeed => (self.surface.mercury_speed - 0.25) / 1.75,
+            Slider::FrameLight => (self.surface.frame_light + 1.0) * 0.5,
             Slider::DitherSize => (self.surface.dither_size - 0.5) / 5.5,
-            Slider::DitherDensity => (self.surface.dither_density - 0.05) / 0.90,
+            Slider::DitherDensity => (self.surface.dither_density - 0.05) / 0.95,
             Slider::DitherSpread => self.surface.dither_spread / 24.0,
             Slider::ShellWidth => (self.surface.shell_width - 1.0) / 11.0,
             Slider::Radius => self.surface.shell_radius / 24.0,
@@ -1747,9 +1773,16 @@ impl App {
             Slider::Font(metric) => return self.set_font_metric(metric, v),
             Slider::Tint => self.surface.tint = v,
             Slider::Opacity => self.surface.opacity = 0.5 + v * 0.5,
-            Slider::GlassFluting => self.surface.glass_fluting = v,
+            Slider::GlassFluting => self.surface.glass_fluting = (100.0 * v).round() / 100.0,
+            Slider::GlassSpacing => self.surface.glass_spacing = 2.0 + (v * 32.0).round() / 2.0,
+            Slider::GlassGrooves => self.surface.glass_grooves = 1.0 + (v * 4.0).round(),
+            Slider::GoldTrim => self.surface.gold_trim = (100.0 * v).round() / 100.0,
+            Slider::ClaspLength => self.surface.clasp_length = 10.0 + (v * 40.0).round(),
+            Slider::MercuryRipple => self.surface.mercury_ripple = (100.0 * v).round() / 100.0,
+            Slider::MercurySpeed => self.surface.mercury_speed = 0.25 + (v * 35.0).round() / 20.0,
+            Slider::FrameLight => self.surface.frame_light = (v * 200.0 - 100.0).round() / 100.0,
             Slider::DitherSize => self.surface.dither_size = (1.0 + v * 11.0).round() / 2.0,
-            Slider::DitherDensity => self.surface.dither_density = (5.0 + v * 90.0).round() / 100.0,
+            Slider::DitherDensity => self.surface.dither_density = (5.0 + v * 95.0).round() / 100.0,
             Slider::DitherSpread => self.surface.dither_spread = (v * 48.0).round() / 2.0,
             Slider::ShellWidth => self.surface.shell_width = (1.0 + v * 11.0).round(),
             Slider::Radius => self.surface.shell_radius = (v * 24.0).round(),
@@ -1847,19 +1880,20 @@ impl App {
                     }
                     return true;
                 }
-                let Hit::Slider(kind,_,_)=hit else{return false;};
+                if matches!(hit, Hit::FramePixels(_)) {
+                    let target = Hit::FramePixels(ev.logical_key == Key::Named(NamedKey::ArrowRight));
+                    self.apply_setting(target, 0.0);
+                    self.settings_focus = self.settings_hits.iter().position(|(_, h)| *h == target);
+                    return true;
+                }
+                let Some(kind) = hit.frame_slider(&self.surface) else {return false;};
                 // Each key press must cross one detent even on coarse tracks.
                 let step = match kind {
                     Slider::Font(metric) => metric.step(),
                     Slider::SplashHold => 1.0 / 22.0,
                     Slider::PipSkip => 1.0 / 119.0,
-                    Slider::ShellWidth | Slider::DitherSize => 1.0 / 11.0,
-                    Slider::DitherDensity => 1.0 / 90.0,
-                    Slider::Radius | Slider::Angle => 1.0 / 24.0,
-                    Slider::DitherSpread => 1.0 / 48.0,
-                    Slider::Drift => 1.0 / 50.0,
-                    Slider::Breath | Slider::Volume => 1.0 / 20.0,
-                    _ => kind.cursor_step().unwrap_or(0.01),
+                    Slider::Volume => 1.0 / 20.0,
+                    _ => kind.frame_step().or_else(|| kind.cursor_step()).unwrap_or(0.01),
                 };
                 let delta=if ev.logical_key==Key::Named(NamedKey::ArrowLeft){-step}else{step};
                 self.set_slider(kind,self.slider_value(kind)+delta);self.save_prefs();
@@ -1910,13 +1944,13 @@ impl App {
         }
         match hit {
             // A bundle's GET plays its own press.
-            Hit::Play(_) | Hit::SoundEvent(..) | Hit::SoundOn(_) | Hit::Slider(..) | Hit::LspTool(_) => {}
+            Hit::Play(_) | Hit::SoundEvent(..) | Hit::SoundOn(_) | Hit::Slider(..) | Hit::FrameInspect(..) | Hit::LspTool(_) => {}
             Hit::ReloadRules | Hit::OpenRules | Hit::ResetRules | Hit::MakeDefault | Hit::Unregister | Hit::Widevine | Hit::ReloadAvatar | Hit::PickAvatar | Hit::OpenProfileDir | Hit::ApplyBlueprint | Hit::SavePreset | Hit::OpenPresets | Hit::StopAdd | Hit::StopRemove | Hit::ShellOpen(_) | Hit::ShellRemove(_) | Hit::ShellGet(_) | Hit::ShellAdd | Hit::ShellEdit | Hit::ShellRescan => {
                 self.play_event("control.press")
             }
             _ => self.play_event("toggle"),
         }
-        if matches!(hit, Hit::Slider(..)) {
+        if matches!(hit, Hit::Slider(..) | Hit::FrameInspect(..)) {
             self.studio.fonts.recorded_drag = false;
             self.settings_drag = Some(hit);
         }
@@ -1947,6 +1981,9 @@ impl App {
         if section == SEC_TERMINAL { self.terminal_workspace.states(&mut states); }
         if section==SEC_LOOK { self.appearance_states(&mut states); }
         if section==SEC_LOOK && self.look_tab==LOOK_FONTS {states.extend(self.font_states());}
+        if section==SEC_LOOK && self.look_tab==LOOK_SURFACE {
+            states.extend([false, true].map(|pixels| (Hit::FramePixels(pixels), pixels == self.studio.frame_pixels)));
+        }
         if section==SEC_LOOK && self.look_tab==LOOK_CURSOR {
             states.extend([true, false].map(|on| (Hit::CursorFocus(on), on != self.studio.cursor.inactive)));
         }
@@ -2044,7 +2081,17 @@ impl App {
                 _ => s.name(),
             }),
             Hit::Material(m) => format!("frame material {}", m.name()),
+            Hit::FramePixels(false) => "Frame preview, surface".into(),
+            Hit::FramePixels(true) => "Frame preview, pixels".into(),
+            Hit::FrameInspect(x, w) => hit.frame_slider(&self.surface)
+                .map(|k| format!("Frame preview, {}", self.setting_label(Hit::Slider(k, x, w))))
+                .unwrap_or_else(|| "Frame preview".into()),
             Hit::DitherPattern(p) => format!("dither pattern {}", p.name()),
+            Hit::DitherFade(f) => format!("dither fade {}", f.name()),
+            Hit::GlassFinish(f) => format!("glass finish {}", f.name()),
+            Hit::GlassCut(c) => format!("glass cut {}", c.name()),
+            Hit::GlassFace(f) => format!("glass face {}", f.name()),
+            Hit::MercuryFlow(f) => format!("mercury flow {}", f.name()),
             Hit::Font(action) => self.font_action_label(action),
             Hit::Slider(Slider::Volume, ..) => "Resonance volume".into(),
             Hit::Slider(Slider::Font(metric), ..) => metric.description(&self.behavior),
@@ -2053,13 +2100,20 @@ impl App {
             Hit::Slider(Slider::CurGlow, ..) => format!("Cursor glow, {:.0} percent",self.cursor.glow*100.),
             Hit::Slider(Slider::BlinkPeriod, ..) => format!("Blink cycle, {} milliseconds",self.cursor.period),
             Hit::Slider(Slider::Smear, ..) => format!("Smear trail length, {:.0} percent",self.cursor.smear*100.),
-            Hit::Slider(Slider::GlassFluting, ..) => "glass fluting".into(),
+            Hit::Slider(Slider::GlassFluting, ..) => format!("glass cut depth {:.0} percent", self.surface.glass_fluting * 100.0),
+            Hit::Slider(Slider::GlassSpacing, ..) => format!("glass spacing {} pixels", self.surface.glass_spacing),
+            Hit::Slider(Slider::GlassGrooves, ..) => format!("{} glass grooves", self.surface.glass_grooves),
+            Hit::Slider(Slider::GoldTrim, ..) => format!("gold trim {:.0} percent", self.surface.gold_trim * 100.0),
+            Hit::Slider(Slider::ClaspLength, ..) => format!("clasp arm length {} pixels", self.surface.clasp_length),
+            Hit::Slider(Slider::MercuryRipple, ..) => format!("mercury ripple {:.0} percent", self.surface.mercury_ripple * 100.0),
+            Hit::Slider(Slider::MercurySpeed, ..) => format!("mercury speed {:.2} times", self.surface.mercury_speed),
+            Hit::Slider(Slider::FrameLight, ..) => format!("frame light {}", frame::light_label(self.surface.frame_light)),
             Hit::Slider(Slider::DitherSize, ..) => "dither pixel size".into(),
-            Hit::Slider(Slider::DitherDensity, ..) => "dither core coverage".into(),
-            Hit::Slider(Slider::ShellWidth, ..) if self.surface.material == Material::Dither => "dither core width".into(),
+            Hit::Slider(Slider::DitherDensity, ..) => format!("dither density {:.0} percent",self.surface.dither_density * 100.0),
+            Hit::Slider(Slider::ShellWidth, ..) if self.surface.material == Material::Dither && self.surface.dither_fade != DitherFade::Even => "dither core width".into(),
             Hit::Slider(Slider::ShellWidth, ..) => "frame width".into(),
             Hit::Slider(Slider::Radius, ..) => "corner radius".into(),
-            Hit::Slider(Slider::DitherSpread, ..) => "dither fade to desktop".into(),
+            Hit::Slider(Slider::DitherSpread, ..) => format!("dither fade span {} pixels", self.surface.dither_spread),
             Hit::Reaction(r) => format!("carapace reaction: {}", r.name()),
             Hit::ReactTo(source, on) => format!("{} carapace response to {}", if on { "enable" } else { "disable" }, source.name()),
             Hit::Slider(k, _, _) => format!("{:?}", k).to_lowercase(),
@@ -2368,8 +2422,39 @@ impl App {
                 self.surface.shell = sh;
                 self.layout();
             }
-            Hit::Material(material) => self.surface.material = material,
+            Hit::Material(material) => {
+                if self.surface.material != material {
+                    self.surface.material = material;
+                    if let Some(p) = self.settings_pane_mut() { p.scroll = 0.0; }
+                }
+            }
+            Hit::FramePixels(pixels) => {
+                self.studio.frame_pixels = pixels;
+                self.dirty = true;
+                return;
+            }
+            Hit::FrameInspect(x0, width) => {
+                if let Some(kind) = hit.frame_slider(&self.surface) {
+                    self.set_slider(kind, (x - x0) / width.max(1.0));
+                }
+            }
             Hit::DitherPattern(pattern) => self.surface.dither_pattern = pattern,
+            Hit::DitherFade(fade) => self.surface.dither_fade = fade,
+            Hit::GlassFinish(finish) => self.surface.glass_finish = finish,
+            Hit::GlassCut(cut) => {
+                self.surface.glass_cut = cut;
+                if self.surface.glass_fluting == 0.0 { self.surface.glass_fluting = 0.8; }
+            }
+            Hit::GlassFace(face) => {
+                self.surface.glass_face = face;
+                if self.surface.glass_fluting == 0.0 { self.surface.glass_fluting = 0.8; }
+            }
+            Hit::MercuryFlow(flow) => {
+                self.surface.mercury_flow = flow;
+                if flow != MercuryFlow::Paused && self.surface.mercury_ripple == 0.0 {
+                    self.surface.mercury_ripple = surface::Surface::default().mercury_ripple;
+                }
+            }
             Hit::Reaction(reaction) => self.surface.reaction = reaction,
             Hit::ReactTo(source, on) => self.surface.react_to.set(source, on),
             Hit::Slider(kind, x0, w) => self.set_slider(kind, (x - x0) / w),
@@ -4855,12 +4940,23 @@ impl App {
                 self.theme_shortcuts(scene, Rect::new(cx, content.bottom(), maxw, h), cards);
             }
         }
+        let frame_rows = (frame && self.studio.gallery.slot.is_none()).then(|| self.rows_for(SEC_LOOK));
+        let inspector = frame_rows.as_ref().and_then(|rows| {
+            self.frame_workspace(scene, Rect::new(cx, top, maxw, content.h), rows)
+        });
+        let (cx, maxw) = if let Some(panel) = inspector {
+            // Give search highlights and the scroll thumb room outside the tracks.
+            let margin = self.px(10.0);
+            content = Rect::new(panel.x - margin, panel.y, panel.w + 2.0 * margin, panel.h);
+            top = panel.y;
+            (panel.x, panel.w)
+        } else { (cx, maxw) };
         self.studio.viewport=content.h;
         let resizing_frame = self.studio.resizing_frame.take();
         let scroll = p.scroll.max(0.0);
         let content_hit_start = self.settings_hits.len();
         scene.layer(Some(content));
-        let mut y = top + self.px(if studio && self.look_tab == LOOK_PRESETS { 2.0 } else if studio {18.0} else {28.0}) - scroll;
+        let mut y = top + self.px(if inspector.is_some() || (studio && self.look_tab == LOOK_PRESETS) { 2.0 } else if studio {18.0} else {28.0}) - scroll;
         let wm = Style { font: self.f.wordmark, px: self.px(34.0), color: ink, tracking: 0.0 };
         if p.section != 14 && !studio && !startup && !terminal {
             self.fonts.draw(scene, wm, cx, y + self.px(30.0), &SECTIONS[p.section].0.to_lowercase());
@@ -4873,7 +4969,7 @@ impl App {
         } else if terminal {
             y = self.draw_terminal_fields(scene, content, scroll);
             Vec::new()
-        } else if let Some(rows) = gallery {
+        } else if let Some(rows) = frame_rows.or(gallery) {
             rows
         } else if let Some(dark) = self.studio.gallery.slot.filter(|_| studio) {
             y = self.theme_slot_picker(scene, Rect::new(cx, y, maxw, content.h), dark);
@@ -4908,6 +5004,14 @@ impl App {
             };
             let frame_slider = frame && matches!(control, Control::Slider(..));
             let specimens=studio && matches!(&control,Control::Choice(items) if matches!(items.first(),Some((_,Hit::Material(_),_))));
+            if inspector.is_some() && specimens {
+                if self.settings_target == Some((p.section, self.look_tab, row_index)) {
+                    self.settings_target = None;
+                    p.scroll = 0.0;
+                    self.dirty = true;
+                }
+                continue;
+            }
             if studio && look::header_control(&control).is_some() { continue; }
             if let Control::Disclosure(_,on)=&control {collapsed=!*on;}
             else if collapsed {continue;}
@@ -4915,11 +5019,16 @@ impl App {
             if after_grid && matches!(control, Control::Help(_)) { y -= self.px(14.0); }
             after_grid = matches!(control, Control::Pics(_) | Control::Cards(_) | Control::Art(_) | Control::Actions(_) | Control::Tokens(..));
             // Full-width controls: caption above, the control across the column.
-            let stacked = specimens || frame_slider || matches!(control, Control::Choice(_) | Control::Buttons(_) | Control::Slider(..) | Control::Keys(..) | Control::Stepper(..))
-                && (tiles || p.section==14 || (studio && (k.is_empty() || maxw<self.px(580.0))) || self.fonts.measure(label, &k) > label_w - self.px(14.0));
+            let label_w = if frame { self.px(118.0).max(self.fonts.measure(control_label, &k).ceil() + self.px(14.0)) } else { label_w };
+            let stacked = match &control {
+                Control::Choice(items) if frame => specimens || self.frame_choices_width(items, false) + label_w > maxw,
+                _ => frame_slider || matches!(control, Control::Choice(_) | Control::Buttons(_) | Control::Slider(..) | Control::Keys(..) | Control::Stepper(..))
+                    && (tiles || p.section==14 || (studio && (k.is_empty() || maxw<self.px(580.0))) || self.fonts.measure(label, &k) > label_w - self.px(14.0)),
+            };
             let full = stacked || matches!(control, Control::AppIcons | Control::Intelligence | Control::DrawerPreview | Control::ProfileOrbit | Control::ShellList | Control::Strip(_) | Control::Cards(_) | Control::Tokens(..) | Control::Art(_) | Control::Pics(_) | Control::Actions(_) | Control::Sources(_))
                 || matches!(control, Control::Info(_) | Control::Help(_) | Control::SavedCommand(_) | Control::UpdateStatus(_) | Control::Disclosure(..));
-            let cap_h = if full && !k.is_empty() && !matches!(control,Control::Disclosure(..)) { self.px(26.0) } else { 0.0 };
+            let k = if frame && matches!(control, Control::Tokens(_, false)) { String::new() } else { k };
+            let cap_h = if full && !k.is_empty() && !matches!(control,Control::Disclosure(..)) { self.px(if frame { 21.0 } else { 26.0 }) } else { 0.0 };
             let report_actions = matches!(&control, Control::Actions(items) if items.iter().any(|(_,_,_,h)| matches!(h, Hit::Report(_))));
             let mut card_w = self.px(if report_actions {220.0} else {168.0}).min((maxw - self.px(6.0)).max(self.px(60.0)));
             let samples=matches!(control,Control::Cards(_));
@@ -4947,11 +5056,9 @@ impl App {
                 Control::Intelligence => cap_h + self.px(124.0),
                 Control::Pics(cards) => cap_h + cards.len().div_ceil(per_row) as f32 * (card_h + self.px(50.0) + gap) + self.px(10.0),
                 Control::Actions(items) => cap_h + items.len().div_ceil(per_row) as f32 * (self.px(94.0) + gap) + self.px(10.0),
-                Control::Choice(items) if specimens => self.studio_options_height(items,maxw),
-                Control::Choice(items) if frame => {
-                    let widths: Vec<_> = items.iter().map(|(name, hit, _)| self.frame_choice_width(name, *hit)).collect();
-                    self.px(42.0) * wrap_count(&widths, self.px(8.0), text_w) as f32
-                }
+                Control::Choice(items) if specimens =>
+                    self.material_strip_height(items,maxw) + self.stacked_frame_height(maxw) + self.px(28.0),
+                Control::Choice(items) if frame => self.frame_choices_height(items, text_w),
                 Control::Slider(..) if frame => self.px(38.0),
                 Control::Slider(kind,..) if studio => self.px(if *kind==Slider::Motion {86.0}else{43.0}),
                 Control::Strip(items) => cap_h + self.px(10.0) + wrap_count(&items.iter().map(|(text,_,_)|(self.fonts.measure(strong,text)+self.px(28.0)+1.0).ceil().min(maxw)).collect::<Vec<_>>(),self.px(10.0),maxw) as f32*self.px(44.0),
@@ -4966,6 +5073,10 @@ impl App {
                 Control::Tokens(items, true) if frame => {
                     let (cols, _, stride) = self.frame_token_grid(maxw, items.len());
                     cap_h + items.len().div_ceil(cols) as f32 * stride + self.px(6.0)
+                }
+                Control::Tokens(items, false) if frame => {
+                    let (per, _, h, gap) = self.frame_swatches_grid(maxw, items.len());
+                    items.len().div_ceil(per) as f32 * (h + gap) + self.px(10.0)
                 }
                 Control::Tokens(items, big) => {
                     let (tw, th) = if *big { (self.px(84.0), self.px(64.0) + self.px(34.0)) } else { (self.px(34.0), self.px(34.0)) };
@@ -5049,7 +5160,14 @@ impl App {
             }
             if full {
                 if !k.is_empty() && !matches!(control,Control::Disclosure(..)) {
-                    let heading = self.fit(control_label, &k, maxw);
+                    let space = match &control {
+                        Control::Slider(_, _, text) if frame => {
+                            let value = text.split(" · ").next().unwrap_or(text);
+                            (maxw - self.fonts.measure(label, value) - self.px(8.0)).max(1.0)
+                        }
+                        _ => maxw,
+                    };
+                    let heading = self.fit(control_label, &k, space);
                     self.fonts.draw(scene, control_label, cx, y + self.px(12.0), &heading);
                     if frame {
                         let note = match &control {
@@ -5210,7 +5328,13 @@ impl App {
                     self.fonts.draw(scene, strong, r1.right() + (vw - w) * 0.5, base, &value);
                 }
                 Control::Choice(items) if specimens => {
-                    self.studio_options(scene,Rect::new(cx,y+cap_h,maxw,rh-cap_h),items);
+                    let strip = Rect::new(cx, y + cap_h, maxw, self.material_strip_height(&items,maxw));
+                    self.material_strip(scene, strip, &items);
+                    let preview = Rect::new(cx, strip.bottom() + self.px(10.0), maxw, self.stacked_frame_height(maxw));
+                    if content.intersect(&preview).h > 0.0 {
+                        self.draw_frame_preview(scene, preview);
+                        scene.layer(Some(content));
+                    }
                 }
                 Control::Choice(items) if frame => {
                     self.draw_frame_choices(scene, Rect::new(vx, y + cap_h, text_w, rh - cap_h), items);
@@ -5275,6 +5399,9 @@ impl App {
                 }
                 Control::Tokens(items, true) if frame => {
                     self.draw_frame_tokens(scene, Rect::new(cx, y + cap_h, maxw, rh - cap_h), items);
+                }
+                Control::Tokens(items, false) if frame => {
+                    self.draw_frame_swatches(scene, Rect::new(cx, y, maxw, rh), items);
                 }
                 Control::Tokens(items, big) => {
                     let (tw, th) = if big { (self.px(84.0), self.px(64.0)) } else { (self.px(34.0), self.px(34.0)) };
@@ -5495,6 +5622,7 @@ impl App {
         if studio || ((startup || terminal) && !still_focused) {
             self.settings_focus = prior_focus.and_then(|hit| self.settings_hits.iter().position(|(_, h)| {
                 match (hit, *h) {
+                    (Hit::FrameInspect(..), Hit::FrameInspect(..)) => true,
                     (Hit::Slider(a, ..), Hit::Slider(b, ..)) if startup || frame || matches!(self.look_tab, LOOK_FONTS | LOOK_CURSOR) => a == b,
                     _ => *h == hit,
                 }
