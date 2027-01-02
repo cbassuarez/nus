@@ -53,7 +53,7 @@ fn path() -> std::path::PathBuf {
 fn read_preferences(path: &std::path::Path) -> crate::store::Read<Prefs> {
     if std::fs::symlink_metadata(path).is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound) {
         return crate::store::Read {
-            value: crate::blueprint::fresh_preferences(),
+            value: Prefs::fresh(),
             dropped: Vec::new(),
         };
     }
@@ -71,6 +71,34 @@ fn read_preferences(path: &std::path::Path) -> crate::store::Read<Prefs> {
 }
 
 impl Prefs {
+    /// Seed the same complete look the gallery applies. Deserialization keeps
+    /// its historical defaults for all existing or partially recovered files.
+    fn fresh() -> Self {
+        let theme = crate::themes::terminus();
+        let visual = theme.visual.as_ref().expect("Terminus has an authored style");
+        let mut behavior = Behavior {
+            follow_os_theme: false,
+            shell_tint: crate::shell_colors::ShellTint::None,
+            ..Default::default()
+        };
+        visual.apply_behavior_visuals(&mut behavior);
+        let mut cursor = crate::settings::CursorPrefs { color: theme.cursor, ..Default::default() };
+        visual.apply_cursor(&mut cursor);
+        Self {
+            schema: SCHEMA,
+            behavior: Some(behavior),
+            cursor: Some(cursor),
+            motion: Some(Motion { register: visual.motion, ..Default::default() }),
+            header: Some(crate::settings::HeaderPrefs { masthead: visual.masthead, ..Default::default() }),
+            theme: Some(theme.palette()),
+            surface: Some(theme.surface),
+            load_bar: Some(LoadBar { style: theme.bar, color: theme.bar_color, ..Default::default() }),
+            tab_colours: Some(theme.tab_colours),
+            preset_name: Some(theme.name),
+            ..Default::default()
+        }
+    }
+
     /// The file, whole or salvaged (store.rs), brought up to this schema.
     pub fn load() -> Prefs {
         let read = read_preferences(&path());
@@ -387,7 +415,7 @@ mod tests {
     }
 
     #[test]
-    fn absent_settings_start_in_blueprint_without_writing_a_profile() {
+    fn absent_settings_start_in_terminus_without_writing_a_profile() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("profile/settings.json");
         let read = read_preferences(&path);
@@ -395,22 +423,56 @@ mod tests {
         assert!(!path.exists());
         assert!(!path.parent().unwrap().exists());
         let p = read.value;
-        assert_eq!(p.preset_name.as_deref(), Some("blueprint"));
-        assert_eq!(p.tab_colours.as_deref(), Some("wheel"));
-        assert_eq!(p.load_bar.as_ref().unwrap().style, crate::anim::BarStyle::Radiance);
+        assert_eq!(p.preset_name.as_deref(), Some("terminus"));
+        assert_eq!(p.tab_colours.as_deref(), Some("family"));
+        assert_eq!(p.load_bar.as_ref().unwrap().style, crate::anim::BarStyle::Comet);
+        assert_eq!(p.motion.unwrap().register, 0.0);
         assert!(p.theme_mode.is_none());
         let b = p.behavior.unwrap();
         assert!(!b.follow_os_theme);
+        assert_eq!(b.ui_font, crate::fonts::Family::ArealSemiMono);
+        assert_eq!(b.shell_tint, crate::shell_colors::ShellTint::None);
+        assert!(b.highlight && b.blocks);
         assert_eq!(b.term_font, crate::fonts::Family::ArealMono);
-        assert_eq!(b.term_weight, crate::fonts::Weight::Medium);
-        assert_eq!(b.typography.terminal_size, 14.0);
+        assert_eq!(b.term_weight, crate::fonts::Weight::Regular);
+        assert_eq!(b.typography.terminal_size, 13.0);
+        assert_eq!(b.typography.editor_family, crate::fonts::Family::ArealMono);
+        assert_eq!(b.typography.notes_weight, crate::fonts::Weight::Medium);
         let cursor = p.cursor.unwrap();
-        assert_eq!(cursor.shape, crate::settings::CursorShapePref::Underline);
+        assert_eq!(cursor.shape, crate::settings::CursorShapePref::Beam);
+        assert_eq!(cursor.motion, crate::settings::CursorMotion::Jump);
         assert_eq!(cursor.blink, crate::settings::Blink::Never);
         let surface = p.surface.unwrap();
+        assert_eq!(surface.signal, nus_render::theme::hex(0xffffff));
+        assert_eq!(surface.shell, crate::surface::Shell::Aurora);
+        assert_eq!(surface.opacity_on, crate::surface::OpacityOn::Chrome);
+        assert_eq!(surface.opacity, 0.5610547);
+        assert_eq!(surface.stops.len(), 4);
         let palette = p.theme.unwrap();
-        assert_eq!(palette.build(nus_render::Mode::Paper, surface.signal).paper, nus_render::theme::hex(0x1f5fbf));
-        assert_eq!(palette.build(nus_render::Mode::Ink, surface.signal).paper, nus_render::theme::hex(0x1f5fbf));
+        assert_eq!(palette.family, crate::theme_edit::Family::Solarized);
+        assert_eq!(palette.saturation, 1.3);
+        for mode in [nus_render::Mode::Paper, nus_render::Mode::Ink] {
+            let rendered = palette.build(mode, surface.signal);
+            assert_eq!(rendered.mode, nus_render::Mode::Ink);
+            assert_eq!(rendered.paper, nus_render::theme::hex(0));
+            assert_eq!(rendered.ink, nus_render::theme::hex(0xf2f4f8));
+            assert_eq!(rendered.caret, nus_render::theme::hex(0x83d7ff));
+        }
+    }
+
+    #[test]
+    fn saved_blueprint_and_custom_profiles_do_not_switch_to_terminus() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        for name in ["blueprint", "mine-1"] {
+            let saved = json!({"preset_name":name, "behavior":{"follow_os_theme":true}});
+            std::fs::write(&path, saved.to_string()).unwrap();
+            let loaded = read_preferences(&path).value;
+            assert_eq!(loaded.preset_name.as_deref(), Some(name));
+            assert!(loaded.behavior.unwrap().follow_os_theme);
+            assert!(loaded.surface.is_none());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), saved.to_string());
+        }
     }
 
     #[test]

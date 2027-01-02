@@ -115,7 +115,7 @@ impl App {
     /// The icon at `size` pixels with the band drawn `progress` of the way,
     /// from the field sampled once at that size.
     pub(crate) fn plate_texture(&mut self, size: u32, progress: f32) -> Arc<wgpu::BindGroup> {
-        let (n_color, band) = (self.theme.ink, self.surface.signal);
+        let (n_color, band) = (self.theme.ink, self.standard_icon_signal());
         if self.plate.as_ref().map(|a| a.field.size() != size).unwrap_or(true) {
             self.plate = Some(PlateArt { field: IconField::new(size), tex: None, stops: band_stops(size as f32, STOPS) });
         }
@@ -152,7 +152,7 @@ impl App {
     /// picture card in settings: cached by size, progress (in hundredths)
     /// and colours, apart from the plate's single texture.
     pub(crate) fn pic_icon(&mut self, size: u32, progress: f32) -> Arc<wgpu::BindGroup> {
-        let (n_color, band) = (self.theme.ink, self.surface.signal);
+        let (n_color, band) = (self.theme.ink, self.standard_icon_signal());
         let q = |c: nus_render::Color| [(c[0] * 255.0) as u8, (c[1] * 255.0) as u8, (c[2] * 255.0) as u8, (c[3] * 255.0) as u8];
         let k = (size, (progress.clamp(0.0, 1.0) * 100.0).round() as u16, q(n_color), q(band));
         if let Some(b) = self.pic_icons.get(&k) {

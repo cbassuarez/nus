@@ -3537,6 +3537,7 @@ impl App {
         let ink = self.theme_edit.build_face(nus_render::Mode::Ink, self.surface.signal);
         let face = |t: &Theme, e: &crate::theme_edit::ModeEdit| crate::themes::Face { paper: t.paper, ink: t.ink, page: t.page, ansi: Some(t.ansi.map(crate::theme_edit::from_rgb)), caret: e.caret, selection: e.selection };
         crate::themes::StockTheme {
+            named_ansi: crate::themes::NamedAnsi::new(self.theme_edit.family, self.theme_edit.saturation),
             visual: Some(crate::appearance::VisualStyle::capture(self)),
             authored: self.theme_edit.uniform,
             art: self.theme_edit.art,
@@ -3670,9 +3671,7 @@ impl App {
     /// Desktop mark: a white n above the theme's orbit, with contrast shadow.
     /// macOS uses the process-wide Dock controller; winit covers other desktops.
     pub(crate) fn refresh_icon(&self) {
-        if cfg!(target_os="macos") {return;}
-        let rgba = crate::app_icon::render(64,self.surface.signal);
-        if let Ok(icon) = winit::window::Icon::from_rgba(rgba, 64, 64) {
+        if let Some(icon) = self.window_icon() {
             self.window.set_window_icon(Some(icon.clone()));
             if let Some(l) = &self.little {
                 l.window.set_window_icon(Some(icon.clone()));
@@ -5832,7 +5831,7 @@ impl App {
                 }
             }
             let tab_id = tab.id;
-            self.marquee(scene, st, x, base, right - x, &title, active || hovered, row_bg, hover_key("row", tab_id as usize));
+            self.marquee(scene, st, x, base, right - x, &title, active || hovered, hover_key("row", tab_id as usize));
             if !bits.is_empty() {
                 self.draw_where(scene, &bits, x, center + self.px(12.0), right, active);
             }
@@ -6230,12 +6229,10 @@ impl App {
             }
             if masthead {
                 let wm = Style { font: self.f.wordmark, px: self.px(26.0), color: ink, tracking: 0.0 };
-                let bg = if hot || self.win_menu { crate::surface::mix(self.paper(), ink, t.tint[3] * 0.6) } else { self.paper() };
-                self.marquee(scene, wm, sb.x + self.px(12.0), y + self.px(31.0), sb.w - self.px(52.0), &name, hot, bg, hover_key("mast", 0));
+                self.marquee(scene, wm, sb.x + self.px(12.0), y + self.px(31.0), sb.w - self.px(52.0), &name, hot, hover_key("mast", 0));
             } else {
                 scene.rect(Rect::new(sb.x + self.px(12.0), y + self.px(10.0), self.px(10.0), self.px(10.0)), self.container_colour());
-                let bg = if hot || self.win_menu { crate::surface::mix(self.paper(), ink, t.tint[3] * 0.6) } else { self.paper() };
-                self.marquee(scene, strong, sb.x + self.px(30.0), y + self.px(19.0), sb.w - self.px(60.0), &name.caps(), hot, bg, hover_key("mast", 1));
+                self.marquee(scene, strong, sb.x + self.px(30.0), y + self.px(19.0), sb.w - self.px(60.0), &name.caps(), hot, hover_key("mast", 1));
             }
             let csz = self.px(12.0);
             let ca = if hot || self.win_menu { 1.0 } else { 0.0 };
@@ -6261,8 +6258,7 @@ impl App {
             let text = self.dateline().caps();
             let dy = if !bar || masthead { y - self.px(6.0) } else { y };
             let dl_hot = Rect::new(sb.x, dy, sb.w, self.px(16.0)).contains(mx, my) && vis;
-            let bg = self.paper();
-            self.marquee(scene, dl, sb.x + self.px(12.0), dy + self.px(11.0), sb.w - self.px(24.0), &text, dl_hot, bg, hover_key("dateline", 0));
+            self.marquee(scene, dl, sb.x + self.px(12.0), dy + self.px(11.0), sb.w - self.px(24.0), &text, dl_hot, hover_key("dateline", 0));
             if !bar || masthead {
                 y = dy + dh;
                 scene.hline(sb.x, y, sb.w, if self.header.header_button && bar { self.px(m::HAIRLINE) } else { self.px(m::STRUCTURE) }, ink);
@@ -6283,8 +6279,7 @@ impl App {
                 }
                 scene.rect(Rect::new(x + self.px(12.0), y + self.px(10.0), self.px(10.0), self.px(10.0)), self.surface.signal);
                 if self.header.show_name {
-                    let bg = if hot || self.win_menu { crate::surface::mix(self.paper(), ink, t.tint[3] * 0.6) } else { self.paper() };
-                    self.marquee(scene, label, x + self.px(30.0), y + self.px(19.0), cw - self.px(48.0), &name.caps(), hot, bg, hover_key("mast", 2));
+                    self.marquee(scene, label, x + self.px(30.0), y + self.px(19.0), cw - self.px(48.0), &name.caps(), hot, hover_key("mast", 2));
                     let csz = self.px(11.0);
                     self.fonts.draw_icon(scene, nus_render::text::icons::CARET_DOWN, csz, x + cw - self.px(10.0) - csz, y + ((rh - csz) / 2.0).round(), t.dim);
                 }
@@ -7448,12 +7443,10 @@ impl App {
         }
     }
 
-    /// Text that fits draws as is; text that doesn't marquees when `live`
-    /// (the row is active or hovered) and otherwise clips under a fade to
-    /// the background — never an ellipsis in the sidebar. `key` keeps the
-    /// marquee's phase across frames.
+    /// Overflow fades at the clipped edges, scrolling while active or
+    /// hovered. Only the glyphs fade so translucent rows stay transparent.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn marquee(&mut self, scene: &mut Scene, style: Style, x: f32, base: f32, max_w: f32, text: &str, live: bool, bg: nus_render::Color, key: u64) {
+    pub(crate) fn marquee(&mut self, scene: &mut Scene, style: Style, x: f32, base: f32, max_w: f32, text: &str, live: bool, key: u64) {
         if max_w <= 0.0 { return; }
         let w = self.fonts.measure(style, text);
         if w <= max_w {
@@ -7462,8 +7455,6 @@ impl App {
         }
         let over = w - max_w;
         let clip = Rect::new(x, base - style.px * 1.4, max_w, style.px * 2.0);
-        let outer = scene.clip();
-        scene.layer(Some(outer.map_or(clip, |r| r.intersect(&clip))));
         let off = if live && !self.motion.reduced() {
             // Crawl: pause, slide left over the overflow, pause, slide back.
             let speed = 28.0 * self.motion.register.max(0.2); // px/s, slower when cinematic
@@ -7475,17 +7466,10 @@ impl App {
         } else {
             0.0
         };
-        self.fonts.draw(scene, style, x - off, base, text);
-        // The fade: background over the tail (and the head while scrolled).
-        let fw = self.px(18.0).min(max_w / 3.0);
-        let clear = [bg[0], bg[1], bg[2], 0.0];
-        if off < over - 0.5 {
-            scene.push(nus_render::Instance::rounded_stops(Rect::new(x + max_w - fw, clip.y, fw, clip.h), 0.0, &[clear, bg], 0.0, 0.0, false));
-        }
-        if off > 0.5 {
-            scene.push(nus_render::Instance::rounded_stops(Rect::new(x, clip.y, fw, clip.h), 0.0, &[bg, clear], 0.0, 0.0, false));
-        }
-        scene.layer(outer);
+        let width = self.px(18.0).min(max_w / 3.0);
+        scene.clipped_label(clip, width, off > 0.5, off < over - 0.5, |scene| {
+            self.fonts.draw(scene, style, x - off, base, text);
+        });
     }
 
     pub(crate) fn fit<'a>(&self, style: Style, text: impl Into<std::borrow::Cow<'a, str>>, max_w: f32) -> std::borrow::Cow<'a, str> {

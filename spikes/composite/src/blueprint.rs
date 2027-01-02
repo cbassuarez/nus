@@ -1,8 +1,5 @@
-//! Blueprint is the appearance of a fresh profile, and an explicit preset
-//! for an existing profile, through the same editable settings.
-//!
-//! This is not a migration: saved profiles keep their choices until they
-//! select it. Each value remains editable afterwards.
+//! The explicit Blueprint terminal preset. Selecting it changes the same
+//! editable settings as the controls in Look and Terminal.
 
 use crate::app::App;
 use crate::fonts::{Family as FontFamily, Weight};
@@ -53,35 +50,6 @@ fn configure(
     surface.signal = blueprint.surface.signal;
     surface.base = None;
     surface.tint = 0.0;
-}
-
-/// Data-only startup defaults. Keep deserialization defaults unchanged so
-/// older, partial and salvaged settings retain their existing meaning.
-pub(crate) fn fresh_preferences() -> crate::prefs::Prefs {
-    let mut behavior = Behavior::default();
-    let mut cursor = CursorPrefs::default();
-    let mut surface = Surface::default();
-    let mut palette = ThemeEdit::default();
-    configure(&mut behavior, &mut cursor, &mut surface, &mut palette);
-    let theme = crate::themes::stock().into_iter().find(|t| t.name == "blueprint").unwrap();
-    surface = theme.surface.clone();
-    let visual=theme.visual.as_ref().unwrap();
-    visual.apply_behavior_visuals(&mut behavior);
-    visual.apply_cursor(&mut cursor);
-    behavior.follow_os_theme = false;
-    crate::prefs::Prefs {
-        schema: crate::prefs::SCHEMA,
-        behavior: Some(behavior),
-        cursor: Some(cursor),
-        motion: Some(crate::anim::Motion { register:visual.motion, ..Default::default() }),
-        header: Some(crate::settings::HeaderPrefs { masthead:visual.masthead, ..Default::default() }),
-        surface: Some(surface),
-        theme: Some(palette),
-        load_bar: Some(crate::anim::LoadBar { style: theme.bar, color: theme.bar_color, ..Default::default() }),
-        tab_colours: Some(theme.tab_colours.clone()),
-        preset_name: Some("blueprint".into()),
-        ..Default::default()
-    }
 }
 
 impl App {

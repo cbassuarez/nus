@@ -2573,6 +2573,7 @@ impl App {
                 if let Ok(name) = crate::themes::save_copy(self.current_theme(&self.preset_name)) {
                     self.preset_name = name;
                     self.behavior.follow_os_theme = false;
+                    self.refresh_icon();
                 } else {
                     self.notice(icons::WARNING, "Couldn’t save theme", "Check write access to profile/themes and available space.");
                 }
@@ -2656,13 +2657,7 @@ impl App {
             }
             Hit::AnsiSel(i) => self.ansi_sel = i.min(15),
             Hit::AnsiSet(c) => {
-                let mode = self.theme.mode;
-                let current: [Color; 16] = std::array::from_fn(|i| crate::theme_edit::from_rgb(self.theme.ansi[i]));
-                let e = self.theme_edit.edit_mut(mode);
-                let mut a = e.ansi.unwrap_or(current);
-                a[self.ansi_sel.min(15)] = c;
-                e.ansi = Some(a);
-                self.theme_edit.family = crate::theme_edit::Family::Imported;
+                self.theme_edit.set_ansi(self.theme.mode, self.surface.signal, self.ansi_sel, c);
                 self.rebuild_theme();
             }
             Hit::Family(f) => {

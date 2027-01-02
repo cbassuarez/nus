@@ -117,10 +117,13 @@ the [code for the print](docs/media/terminus/editor.webp).
 
 ## Themes
 
-Open **Settings → Look → Themes** and use **Hold to Preview** to see
-a theme around your own tabs. Here’s the same run in **Terminus**, the
-theme used throughout this README, and five more themes. Select a view
-to see it full size.
+New profiles start in **Terminus**, with a black background, translucent
+toolbars and a four-color frame. The accent is white and the app icon
+keeps its red swish. Your existing theme stays as you set it.
+
+Open **Settings → Look → Themes** and use **Hold to Preview** to try a
+theme around your own tabs. Here’s the same run in six themes. Select
+a view to see it full size.
 
 <table>
   <tr>

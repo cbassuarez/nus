@@ -15,7 +15,7 @@ the v1 crates implement; change the doc when a decision changes.
 - Window choices open above the content with a readable width, including when
   the sidebar is a small icon rail. Its rows remain clickable outside the rail.
   Theme swatches are centred in their footer cell, including the fanned hover state.
-- Chromeless by default: 6px signal band + 30px top strip. Sidebar on ⌘⇧S.
+- Terminus places a 2 px Aurora frame around the window. Sidebar on ⌘⇧S.
 
 ## Quick terminal
 - ⌥⌘T. Global hotkey by default (summons over any app); `quick.global =
@@ -34,8 +34,9 @@ the v1 crates implement; change the doc when a decision changes.
   snapshot** as read-only history above the fresh prompt.
 
 ## Theme
-- Follows the OS (paper when light, ink when dark), switches live.
-  `theme = "paper" | "ink"` pins one.
+- New profiles start in Terminus. Choose System in Settings → Look to
+  follow the OS. Light and Dark remember separate themes, initially
+  Folio and Terminus.
 
 ## Browser
 - New tab opens ⌘K; there is no new-tab page. URL or search from the palette.
@@ -136,10 +137,9 @@ the tab's row menu.
 ## Arc parity targets (settled 2026-09-16, fourth pass)
 
 **Shell (carapace).** The Space color as a physical shell around the window.
-Styles: `band` (today's 6px top band), `stroke` (all four edges), `gradient`
-(signal → ink along the stroke), `aurora` (slowly animated gradient). A global
-`radius` rounds the window corners and the stroke together (0 by default —
-Broadsheet — but yours to turn). Config: `nus.shell = { style, width, radius }`.
+The four styles are `band` (a top band), `stroke` (all four edges),
+`gradient` and `aurora` (a moving gradient). The radius rounds the window
+corners and the stroke together. Terminus starts at 8 px.
 
 **PiP.** Ours, in the compositor. Trigger: automatically when a playing video's
 tab leaves view (tab/Space switch, window blur); returning to the tab pulls it
@@ -299,8 +299,9 @@ permission bands, print to PDF, snap layouts, `<select>` popups.
 
 **Icon.** A Newsreader Italic *n* with an open, tapered band in orbit
 (NASA-meatball stroke: start and end, heavier at the belly, tilted −24°).
-Ink *n*, signal band; the live icon follows the current theme and signal,
-the bundled one ships Broadsheet. The splash is the same drawing, nothing
+The standard icon uses a white *n* and a red orbit. Its orbit follows
+the active accent, with red retained for Terminus's white accent.
+The splash is the same drawing, nothing
 else, and fades once the first tab has painted (debounced, min hold from
 settings). Restore / recent live in the **atlas** modal (header planet
 icon), never on the splash.
@@ -437,13 +438,13 @@ as rows scroll. With a tool focused, use the left and right arrows to
 switch tools. The underline moves at the chosen animation speed and
 snaps directly into place when Reduce Motion is enabled.
 
-**Themes.** Choose Apply Now to apply a fixed look. Choose System Light
-or System Dark to assign a theme for that system mode, then enable Follow
-System to switch automatically. Explicit assignments survive changes to
-the fixed look. Footer changes which themes appear in the quick switcher.
-Each of these choices uses the same gallery. A checkmark identifies a
-selection. Save Current as a Copy creates a new file beside the existing
-themes without replacing imports.
+**Themes.** Select a card to preview a look. Choose Use theme to keep it
+or Back to dismiss it. After applying a theme, Undo restores the previous
+one. Choose Light, Dark or System in the
+Look header. Explicit assignments for Light and Dark survive changes to
+the fixed look. Pin a theme to put it in the sidebar's Look menu.
+Save Current as a Copy creates a new file beside the existing themes
+without replacing imports.
 
 **Colors.** Select a color tile to see hue, saturation and lightness
 controls and suggested colors. This page also holds the background tint,
@@ -509,15 +510,16 @@ soft wraps; other terminal input stays with the shell. Shift+Enter pastes
 a newline when supported, or sends a distinct shifted key through the
 negotiated keyboard protocol; it never falls back to a plain Enter.
 
-**Blueprint is the default appearance.** A fresh profile starts in Blueprint.
-Settings → Terminal → Apply Blueprint gives an existing profile the same
-appearance. It uses Areal Mono Medium at 14 pt, 1.25 line height and 0.25
-tracking, a 3 px underline cursor with Glide and no blinking, shell colour
-None, syntax colour and command lamps on. The Open Corners frame adds white
-marks against a cobalt background. Each setting remains individually
-adjustable. Existing profiles change only when the preset is applied.
-Loading partial, empty or damaged saved settings
-does not treat them as a fresh profile or overwrite their appearance.
+**Terminus is the default appearance.** A fresh profile opens on black
+with white accents, a four-colour Aurora frame and a steady blue beam.
+Terminals and code use Areal Mono Regular at 13 pt. Terminal colours
+use Solarized at 130% saturation. Shell tint starts off, with syntax
+colour and command lamps on. Choose Terminus in Settings → Look → Themes
+to use it on an existing profile. Blueprint remains available with its
+cobalt background, open corners and gliding underline.
+
+Only a missing settings file triggers the new defaults. Existing profiles
+keep their choices. Partial or damaged files use the existing recovery path.
 
 **Browser table stakes.** Find in page, downloads (to ~/Downloads, a
 list in the footer, click reveals), permission asks as a band, `<select>`
@@ -570,10 +572,9 @@ Sixel is not decoded; command output folding; hints with custom regex.
 
 The ten from the research report, in the order asked, all built.
 
-**Stock themes.** Thirteen originals and seven ports, each a theme
-across paper, ink, page, sixteen ANSI colours, the surface, cursor,
-loading bar and a tab-colour wish for the rules; a contrast
-audit is a test.
+**Stock themes.** Eleven originals and seven ports set paper, ink, page,
+sixteen ANSI colours, frame, cursor and tab colours. A theme change
+preserves the chosen loading animation.
 
 **The tab tree.** Stacks nest as deep as they go; a caret folds, Ctrl+
 Shift+- folds all; a row drags onto another to nest under it, or
@@ -1514,7 +1515,7 @@ regressions as well when changing initial pane creation.
 
 The footer theme picker has three columns and three visible rows. Its viewport
 clips previews and click targets; additional chosen themes scroll below those
-nine slots. Look → Themes → Footer lets users add or remove stock, ported
+nine slots. Look → Themes → Pinned lets users add or remove stock, ported
 and saved themes, or restore the default shortcuts.
 
 Every settings page exposes Search settings (Cmd+F on macOS, Ctrl+F elsewhere).
@@ -1592,8 +1593,9 @@ integration.
 
 Desktop identity uses the existing orbit geometry with a pure-white n, a dark
 contrast edge and shadow, and the lower letter clipped beneath the orbit.
-The macOS Dock and menu bar follow the last-focused window's signal colour;
-completion notices use the same mark. The Dock loops the promo's Plex,
+The macOS Dock and menu bar follow the last-focused window's signal colour.
+With Terminus's white accent, the standard icon keeps its red orbit.
+Completion notices use the same mark. The Dock loops the promo's Plex,
 Silkscreen, Plex Italic, Bungee, Rubik Mono and Newsreader sequence while
 launch is pending. Embedded clipped frames install before shell discovery,
 CEF and window creation; native launch completion or the first rendered
@@ -1997,7 +1999,7 @@ windows ignore it.
 ## Notes, second pass: one note, found again (2026-09-26)
 
 Built from the notes implementation package (storage, sessions, capture,
-search, recall, reuse). Blueprint is the default look.
+search, recall, reuse).
 
 **One note, one session.** However many places show a note (a split,
 another window, the hatch), they are views of one session, which holds
@@ -2101,11 +2103,10 @@ note sends its selected passage (else the whole note) under its title.
 `export this note` writes lossless Markdown (header and markers) or clean
 Markdown (captions instead of markers) where you choose.
 
-**Blueprint.** Notes have their own face in SETTINGS · FONTS · NOTES:
+**Notes typography.** In Terminus, Settings → Look → Fonts → Notes uses
 Areal Mono Medium, 14 pt, 1.25 line, 0.25 px column spacing, set in a
 72-character column with margins (both adjustable). There are no line
-numbers, and code keeps the editor's face. Apply Blueprint sets these
-too.
+numbers, and code keeps the editor's face.
 
 **History and sync.** Choose History in a personal note to preview a
 saved version and restore it as a new edit. Enable Personal Notes & History

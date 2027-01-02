@@ -34,8 +34,8 @@ wait 200
 # Resizing persists the window dimensions. Capture a fresh file baseline.
 assertlookrestored
 marklook
-settingseek Preset(10)
-settingclick Preset(10)
+settingseek Preset(11)
+settingclick Preset(11)
 wait 200
 asserttheme folio solarized
 settingclick ThemeVariant(false)
