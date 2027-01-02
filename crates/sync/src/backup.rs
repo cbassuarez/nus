@@ -491,14 +491,14 @@ pub fn restore(file: &Path, destination: &Path, key: &Key) -> Result<Preview> {
     let mut input = open_file(file)?;
     let index = read_index(&mut input, key)?;
     visit(&mut input, key, &index, None)?;
-    let mut dir = fs::DirBuilder::new();
     #[cfg(unix)]
-    {
+    let created = {
         use std::os::unix::fs::DirBuilderExt;
-        dir.mode(0o700);
-    }
-    dir.create(destination)
-        .context("Choose a new, unused profile directory")?;
+        fs::DirBuilder::new().mode(0o700).create(destination)
+    };
+    #[cfg(not(unix))]
+    let created = fs::create_dir(destination);
+    created.context("Choose a new, unused profile directory")?;
     let marker = destination.join(".restore-incomplete");
     File::create_new(&marker)?.sync_all()?;
     if index.records.iter().any(|r| protected(&r.path)) {

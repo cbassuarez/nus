@@ -113,7 +113,15 @@ impl App {
             }
             // Depth nudges the icon right a touch, so stacks read.
             let depth = crate::app::depth_of(&tabs, i).min(3) as f32;
-            let ix = cx + depth * self.px(3.0);
+            // Keep the wide thumbnail inside the active tab's curved end,
+            // even at the maximum radius and on the mirrored rail.
+            let ix = if active && self.sidebar_rules.small_tabs == crate::sidebar::SmallTabs::Preview
+                && matches!(tab.panes().0, crate::app::Pane::Web(_))
+            {
+                cx + self.px(if self.sidebar_right() { -4.0 } else { 4.0 })
+            } else {
+                cx + depth * self.px(3.0)
+            };
             let color = if active { ink } else { t.dim };
             let iy = y + ((h - isz) / 2.0).round();
             scene.layer(Some(cell));
