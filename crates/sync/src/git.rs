@@ -48,6 +48,16 @@ pub fn validate_git_remote(remote: &str) -> Result<()> {
     Ok(())
 }
 
+// Git for Windows writes forward slashes on clone, but a later set-url
+// can preserve native separators. Only local paths use this equivalence.
+fn git_path(remote: String) -> String {
+    #[cfg(windows)]
+    if Path::new(&remote).is_absolute() {
+        return remote.replace('\\', "/");
+    }
+    remote
+}
+
 impl Git {
     pub fn new(remote: &str, work: &Path) -> Git {
         Self::with_auth(remote, work, None)
@@ -66,10 +76,8 @@ impl Git {
         } else {
             remote.to_owned()
         };
-        #[cfg(windows)]
-        let remote = remote.replace('\\', "/");
         let mut g = Git {
-            remote,
+            remote: git_path(remote),
             work: work.to_path_buf(),
             folder: Folder {
                 root: work.to_path_buf(),
@@ -231,7 +239,8 @@ impl Git {
             args.push("--push");
         }
         args.push("origin");
-        Ok(self.git(&args)?.trim_end_matches(['\r', '\n']).to_owned())
+        let origin = self.git(&args)?;
+        Ok(git_path(origin.trim_end_matches(['\r', '\n']).to_owned()))
     }
 
     fn verify(&self, push: bool) -> Result<String> {
@@ -384,6 +393,24 @@ impl Carrier for Git {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_windows_paths_equate_directory_separators() {
+        let local = r"C:\users\test\sync.git";
+        let expected = if cfg!(windows) {
+            "C:/users/test/sync.git"
+        } else {
+            local
+        };
+        assert_eq!(git_path(local.into()), expected);
+        for other in [
+            r"https://example.org/a\b",
+            r"git@example.org:a\b",
+            r"relative\path",
+        ] {
+            assert_eq!(git_path(other.into()), other);
+        }
+    }
 
     #[test]
     fn only_https_transfers_receive_the_repository_authorization() {

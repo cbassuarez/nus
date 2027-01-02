@@ -18,6 +18,15 @@ impl App {
         crate::syncui::write_key(&nus_sync::encode_key(&key)).unwrap();
         let root = std::env::current_dir().unwrap().join("test-carrier");
         let store = nus_sync::notes::Store::new(&root, &key);
+        // The remote branch shares the earlier revisions, but not our tip.
+        // A Notes-only destination must be readable without the local archive.
+        let history = crate::notes_history::history(&home, &id).unwrap();
+        for version in &history.versions {
+            if version.hash != history.current {
+                let bytes = home.archived(&id, &version.hash).unwrap();
+                store.write(&id, &version.hash, &bytes).unwrap();
+            }
+        }
         store.write(&id, &hash, &raw).unwrap();
         let catalog = serde_json::json!({"version":1,"homes":[model::new_id().unwrap()],
             "notes":{(id):{"tips":[hash],"boundaries":[]}}});
