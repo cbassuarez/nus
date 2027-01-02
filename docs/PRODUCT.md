@@ -277,11 +277,13 @@ page".
 
 **Boosts.** `on_page(ctx)` in `rules.luau` returns `{ css, js }` per site.
 
-**Little nus.** Links from other apps open in a small floating window with
-the band and one page; Esc closes, Ctrl+Shift+O keeps it as a tab. One
-instance: later launches hand their URLs over. MAKE DEFAULT in settings
-registers nus as a browser (Windows now; bundle / .desktop for the
-others).
+**Little nus.** Links from other apps open in a small floating window
+with one page. The window follows the main window’s theme, frame, corners
+and opacity as you change Look. Panes & Toolbars includes the title bar.
+Whole Window also fades the web page. Esc closes the window. Press ⌘O on
+Mac or Ctrl+Shift+O elsewhere to keep the page as a tab. Later launches
+hand their URLs to the running instance. MAKE DEFAULT in settings
+registers nus as a browser (Windows now, bundle / .desktop for the others).
 
 **Accessibility.** The chrome is an AccessKit tree from day one: every hit
 target is a node with a spoken label and an action, panes carry their

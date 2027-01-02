@@ -1019,7 +1019,7 @@ impl ApplicationHandler<UserEvent> for Host {
             a.window.set_cursor(winit::window::CursorIcon::Default);
         }
         if let Some(url) = a.little_request.take() {
-            let attrs = Window::default_attributes()
+            let attrs = see_through(Window::default_attributes())
                 .with_title("nus · little")
                 .with_window_icon(icon_default())
                 .with_decorations(false)
@@ -1028,7 +1028,11 @@ impl ApplicationHandler<UserEvent> for Host {
                 .with_active(!background_check::enabled())
                 .with_inner_size(winit::dpi::LogicalSize::new(little::LITTLE_W, little::LITTLE_H));
             match event_loop.create_window(attrs) {
-                Ok(w) => {window_placement::keep_inside(&w);a.attach_little(Arc::new(w), &url);},
+                Ok(w) => {
+                    crate::macos::prepare_window(&w);
+                    window_placement::keep_inside(&w);
+                    a.attach_little(Arc::new(w), &url);
+                }
                 Err(e) => tracing::warn!("little window: {e}"),
             }
         }
