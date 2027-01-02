@@ -163,8 +163,8 @@ fn carapace(in: VsOut, detail: bool) -> vec4<f32> {
 // Magnify the upper-left corner in window coordinates. This keeps the cut,
 // light rig, Mercury phase and screen origin registered to the real rim.
 fn frame_lens(in: VsOut) -> vec4<f32> {
-    let pixels = (in.kind & 1u) != 0u;
-    let paper = in.kind >= 26u;
+    let pixels = (in.kind & (1u << 9u)) != 0u;
+    let paper = (in.kind & (1u << 10u)) != 0u;
     let material = in.extra & 15u;
     let dots = material == 1u;
     let plate = dots && !pixels;
@@ -234,6 +234,6 @@ fn frame_lens(in: VsOut) -> vec4<f32> {
 
 @fragment
 fn fs_frame(in: VsOut) -> @location(0) vec4<f32> {
-    if in.kind != 22u { return display_color(in, frame_lens(in)); }
+    if (in.kind & (1u << 8u)) != 0u { return display_color(in, frame_lens(in)); }
     return display_color(in, carapace(in, false));
 }

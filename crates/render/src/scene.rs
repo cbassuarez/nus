@@ -233,7 +233,9 @@ impl Instance {
     /// sample point to the physical pixel grid, including the edge filter.
     pub fn frame_inspector(r: Rect, look: CarapaceLook, pixels: bool, paper: bool) -> Instance {
         let mut i = Self::carapace(r, look);
-        i.kind = 24 + u32::from(pixels) + 2 * u32::from(paper);
+        // Keep the frame kind in the low byte. The preview flags belong
+        // only to frames and must not consume other quad kinds.
+        i.kind |= (1 << 8) | (u32::from(pixels) << 9) | (u32::from(paper) << 10);
         if look.material == 1 {
             // The Dither overview is measured in logical points. Bits 12..18
             // are unused between its fade selector and density.
@@ -898,7 +900,7 @@ impl Scene {
     pub fn push(&mut self, i: Instance) {
         // Keep the optical shader and textures off the glyph / pane hot path.
         // Preserve the current clip, including inside scrolling settings cards.
-        if matches!(i.kind, 22 | 24..=27) {
+        if i.kind & 0xff == 22 {
             let clip = self.clip();
             self.close();
             let start = self.instances.len();
@@ -1176,6 +1178,33 @@ mod tests {
         )
         .validate(&module)
         .unwrap_or_else(|e| panic!("{}", e.emit_to_string(source)));
+    }
+
+    #[test]
+    fn inspector_modes_share_the_frame_kind_and_preserve_ordinary_layers() {
+        let rect = Rect::new(0.0, 0.0, 640.0, 360.0);
+        let mut scene = Scene::new();
+        let look = CarapaceLook::default();
+        let frame = Instance::carapace(rect, look);
+        for pixels in [false, true] {
+            for paper in [false, true] {
+                let preview = Instance::frame_inspector(rect, look, pixels, paper);
+                assert_eq!(preview.kind & 0xff, frame.kind);
+                assert_eq!(
+                    preview.kind >> 8,
+                    1 + 2 * u32::from(pixels) + 4 * u32::from(paper)
+                );
+                scene.push(preview);
+            }
+        }
+        let mut ordinary = Instance::rect(rect, [1.0; 4]);
+        ordinary.kind = 24;
+        scene.push(ordinary);
+        scene.finish();
+        assert!(scene.layers()[..4]
+            .iter()
+            .all(|layer| matches!(layer.bind, Bind::Frame)));
+        assert!(!matches!(scene.layers()[4].bind, Bind::Frame));
     }
 
     #[test]
