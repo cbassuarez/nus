@@ -61,6 +61,20 @@ Use the release tag to reproduce the reviewed binary. New commits and newer
 downloads do not inherit its evidence. The September security audit and native
 performance measurements retain their original dates and scope.
 
+## Reviewing a pull request
+
+Check that the commit in **NUS review** matches the latest push. Follow
+**Dependency review** for GitHub's advisory matches on changed dependencies.
+A match identifies an affected package version. Whether nus uses the affected
+code still needs human review.
+
+Use the advisory notes to find changes to CI, builds, credentials, sync,
+profiles or the browser. Inspect compiled files, text direction controls
+and long encoded or minified lines in context. The report reads up to 1,000
+files and checks only added lines in available patches. Review missing
+patches separately. Follow the CI link to see which tests ran and whether
+they passed.
+
 ## Build and checks
 
 Install stable Rust with rustfmt and clippy. macOS needs Xcode command line
