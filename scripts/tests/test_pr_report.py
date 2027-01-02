@@ -39,6 +39,18 @@ class ReportTest(unittest.TestCase):
         for cue in ("Partial diff", "CI and releases", "Credentials and sync", "Large change"):
             self.assertIn(cue, body)
 
+    def test_binary_addition_with_zero_text_lines_marks_coverage_partial(self):
+        file = {"filename": "art.png", "changes": 0, "status": "added"}
+        body = report.render(PR, [file], "Passed")
+        self.assertIn("Partial diff", body)
+        self.assertIn("without a text patch · 1", body)
+        self.assertNotIn("No additional review signals", body)
+
+    def test_large_doc_change_only_reports_size(self):
+        body = report.render(dict(PR, additions=1200), [dict(FILE, filename="intro.md")], "Passed")
+        self.assertIn("Large change", body)
+        self.assertNotIn("No additional review signals", body)
+
     def test_failed_job_is_not_reported_as_a_confirmed_finding(self):
         self.assertIn("job error", report.review_status(dict(RUN, conclusion="failure")))
         self.assertNotIn("Passed", report.review_status(dict(RUN, conclusion="timed_out")))

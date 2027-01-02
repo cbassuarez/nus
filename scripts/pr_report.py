@@ -12,7 +12,7 @@ BIDI = re.compile(r"[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]")
 ENCODED = re.compile(r"[A-Za-z0-9+/]{256}")
 HUNK = re.compile(r"^@@ -[0-9,]+ \+(\d+)")
 FOCUS = {
-    "CI and releases": r"^(\.github/workflows/|\.github/actions/|packaging/|scripts/.*(release|sign-|installer))",
+    "CI and releases": r"^(\.github/workflows/|\.github/actions/|packaging/|scripts/pr_report\.py$|scripts/.*(release|sign-|installer))",
     "Dependencies and builds": r"(^|/)(Cargo\.(lock|toml)|build\.rs|package(-lock)?\.json|\.gitmodules)$|^vendor/",
     "Credentials and sync": r"^crates/(vault|sync)/|/src/(forge|passwords|autofill|sync\w*|notes_history)([./])",
     "Saved profiles": r"^crates/compat/|/src/(prefs|compatibility|notes_schema)\.",
@@ -79,7 +79,8 @@ def render(pr, files, review):
         for name, pattern in FOCUS.items():
             if any(re.search(pattern, p) for p in (path, file.get("previous_filename", ""))):
                 focus.setdefault(name, path)
-        if file.get("changes") and not file.get("patch"):
+        # GitHub can return zero changed lines for a binary addition or edit.
+        if not file.get("patch") and (file.get("changes") or file["status"] in ("added", "modified")):
             unavailable += 1
         for reason, line in signals(file).items():
             location = f" L{line}" if line else ""
@@ -95,13 +96,14 @@ def render(pr, files, review):
     ]
     for name, path in focus.items():
         parts.append(f"- {name} · {label(path)}")
-    if pr["changed_files"] > 30 or pr["additions"] + pr["deletions"] > 1000:
+    large = pr["changed_files"] > 30 or pr["additions"] + pr["deletions"] > 1000
+    if large:
         parts.append("- Large change. Review handwritten code separately from generated files.")
     if focus and not tests:
         parts.append("- No standalone test files changed. Check existing coverage and the author's validation.")
     if tests:
         parts.append(f"- Test files changed · {tests}")
-    if not focus and not flags and not tests and len(files) == pr["changed_files"] and not unavailable:
+    if not (focus or flags or tests or large or unavailable) and len(files) == pr["changed_files"]:
         parts.append("- No additional review signals in the available diff.")
     parts.extend(flags[:8])
     if len(flags) > 8:
