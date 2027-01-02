@@ -4,6 +4,7 @@
 
 mod cache;
 pub mod dock_icon;
+mod frame;
 pub mod gpu;
 pub mod grid;
 pub mod icon;

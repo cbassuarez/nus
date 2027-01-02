@@ -1,4 +1,4 @@
-//! wgpu device plus the one quad pipeline, and per-window `Target`s. Screen
+//! wgpu device plus the quad pipelines, and per-window `Target`s. Screen
 //! size travels as an immediate, so bind groups are window-independent and
 //! one `Gpu` can drive the main window, PiP, and the quick terminal.
 
@@ -28,6 +28,7 @@ pub struct SharedGpu {
     sampler: wgpu::Sampler,
     points_bgl: wgpu::BindGroupLayout,
     adapter: wgpu::Adapter,
+    frames: std::sync::OnceLock<crate::frame::Frames>,
 }
 
 thread_local! {
@@ -194,39 +195,8 @@ impl Gpu {
             bind_group_layouts: &[Some(&bgl), Some(&points_bgl)],
             immediate_size: 32,
         });
-        let make_pipeline = |format, blend| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("quad"),
-            layout: Some(&layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                buffers: &[Some(wgpu::VertexBufferLayout {
-                    array_stride: std::mem::size_of::<Instance>() as u64,
-                    step_mode: wgpu::VertexStepMode::Instance,
-                    attributes: &wgpu::vertex_attr_array![
-                        0 => Float32x2, 1 => Float32x2, 2 => Float32x4, 3 => Float32x4, 4 => Uint32, 5 => Uint32, 6 => Float32, 7 => Uint32
-                    ],
-                })],
-                compilation_options: Default::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_main"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    blend: Some(blend),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: Default::default(),
-            }),
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        })
-        };
+        let make_pipeline =
+            |format, blend| quad_pipeline(&device, &layout, &shader, "fs_main", format, blend);
         // Grounds (Scene::ground) replace the pixel: the colour written
         // premultiplied, as the surface holds it, and nothing of what was
         // beneath kept.
@@ -274,6 +244,7 @@ impl Gpu {
             sampler,
             points_bgl,
             adapter,
+            frames: Default::default(),
         });
         SHARED.with(|s| *s.borrow_mut() = Arc::downgrade(&shared));
         Self::with_shared(shared, window, surface)
@@ -966,6 +937,7 @@ impl Gpu {
             };
             start(&mut pass, false);
             let mut grounding = false;
+            let mut framing = false;
             pass.set_vertex_buffer(0, self.instances.slice(..));
             for layer in scene.layers() {
                 if layer.range.is_empty() {
@@ -985,11 +957,26 @@ impl Gpu {
                     continue;
                 }
                 pass.set_scissor_rect(x, y, w, h);
-                if layer.ground != grounding {
+                if matches!(layer.bind, Bind::Frame) {
+                    if !framing {
+                        let frames = self.frames.get_or_init(|| {
+                            crate::frame::Frames::new(&self.device, &self.queue, self.format)
+                        });
+                        pass.set_pipeline(if hdr { &frames.hdr } else { &frames.sdr });
+                        pass.set_immediates(0, bytemuck::cast_slice(&immediates));
+                        pass.set_bind_group(0, &frames.bind, &[]);
+                        framing = true;
+                    }
+                    pass.draw(0..6, layer.range.start as u32..layer.range.end as u32);
+                    continue;
+                }
+                if framing || layer.ground != grounding {
+                    framing = false;
                     grounding = layer.ground;
                     start(&mut pass, grounding);
                 }
                 match &layer.bind {
+                    Bind::Frame => unreachable!(),
                     Bind::Atlas => pass.set_bind_group(0, &self.atlas_bind, &[]),
                     Bind::External(bg) => pass.set_bind_group(0, bg.as_ref(), &[]),
                 }
@@ -1127,6 +1114,47 @@ impl TextureBinder {
             &self.sampler,
         ))
     }
+}
+
+pub(super) fn quad_pipeline(
+    device: &wgpu::Device,
+    layout: &wgpu::PipelineLayout,
+    shader: &wgpu::ShaderModule,
+    fragment: &str,
+    format: wgpu::TextureFormat,
+    blend: wgpu::BlendState,
+) -> wgpu::RenderPipeline {
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("quad"),
+            layout: Some(layout),
+            vertex: wgpu::VertexState {
+                module: shader,
+                entry_point: Some("vs_main"),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<Instance>() as u64,
+                    step_mode: wgpu::VertexStepMode::Instance,
+                    attributes: &wgpu::vertex_attr_array![
+                        0 => Float32x2, 1 => Float32x2, 2 => Float32x4, 3 => Float32x4, 4 => Uint32, 5 => Uint32, 6 => Float32, 7 => Uint32
+                    ],
+                })],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: shader,
+                entry_point: Some(fragment),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: Some(blend),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        })
 }
 
 #[cfg(test)]

@@ -5,7 +5,7 @@ use std::time::Instant;
 use crate::app::{App, Pane};
 use nus_render::{Color, Instance, Rect, Scene, Target, Theme};
 use crate::carapace_activity::{Activity, ActivityInput};
-use crate::surface::{Material, OpacityOn, Reaction, Shell, Surface};
+use crate::surface::{DitherFade, Material, MercuryFlow, OpacityOn, Reaction, Shell, Surface};
 
 impl Surface {
     pub(crate) fn ground_alpha(&self, translucent: bool, chrome: bool) -> f32 {
@@ -28,8 +28,33 @@ impl Surface {
         }
     }
 
-    fn spread_px(&self, material: Material, scale: f32) -> f32 {
-        if material == Material::Dither { (self.dither_spread * scale).round() } else { 0.0 }
+    pub(crate) fn spread_px(&self, material: Material, scale: f32) -> f32 {
+        if material == Material::Dither && self.dither_fade != DitherFade::Even {
+            (self.dither_spread * scale).round()
+        } else {
+            0.0
+        }
+    }
+
+    /// A theme card, inspector tile and live window all resolve the same finish.
+    pub(crate) fn frame_look(&self, material: Material, ink: Color, scale: f32) -> nus_render::CarapaceLook {
+        let (signal, secondary) = if material.uses_pair() {
+            let stops = self.ramp(ink);
+            (stops[0], stops[1])
+        } else {
+            (self.signal, self.signal)
+        };
+        nus_render::CarapaceLook {
+            material: material.render_id(), band: self.shell == Shell::Band, scale,
+            signal, secondary, light: self.frame_light, gold_trim: self.gold_trim,
+            glass_fluting: self.glass_fluting, glass_cut: self.glass_cut.render_id(),
+            glass_finish: self.glass_finish.render_id(), glass_reverse: self.glass_face.render_id() != 0,
+            glass_spacing: self.glass_spacing, glass_grooves: self.glass_grooves.round() as u32,
+            dither_pattern: self.dither_pattern.render_id(), dither_fade: self.dither_fade.render_id(),
+            dither_size: (self.dither_size * scale).round().max(1.0), dither_density: self.dither_density,
+            mercury_ripple: self.mercury_ripple, clasp_length: self.clasp_length,
+            ..Default::default()
+        }
     }
 }
 
@@ -110,6 +135,7 @@ struct Seen {
 #[derive(Default)]
 pub(crate) struct Carapace {
     pub activity: Activity,
+    flow: FlowClock,
     pub output: u64,
     pub typed: u64,
     /// NUS_SHOT's deterministic visual fixture; ordinary windows leave it empty.
@@ -118,6 +144,42 @@ pub(crate) struct Carapace {
     pub workspace_material: Option<Material>,
     completion: u64,
     seen: HashMap<(u64, bool), Seen>,
+}
+
+/// One seamless turn in 12 seconds. Do not jump on resume, direction changes
+/// or when the machine wakes. This is independent of the activity overlay.
+#[derive(Default)]
+struct FlowClock {
+    last: Option<Instant>,
+    phase: f64,
+}
+
+impl FlowClock {
+    fn advance(&mut self, now: Instant, flow: MercuryFlow, speed: f32, visible: bool) -> bool {
+        if !visible || flow == MercuryFlow::Paused {
+            self.last = None;
+            return false;
+        }
+        if let Some(last) = self.last.replace(now) {
+            let elapsed = now.saturating_duration_since(last).as_secs_f64().min(0.1);
+            let direction = if flow == MercuryFlow::Reverse { -1.0 } else { 1.0 };
+            self.phase = (self.phase + direction * elapsed * f64::from(speed) / 12.0).rem_euclid(1.0);
+        }
+        true
+    }
+}
+
+impl App {
+    pub(crate) fn frame_flow_tick(&mut self, material: Material) {
+        let active = (material == Material::Mercury
+                      || (self.little.is_some() && self.surface.material == Material::Mercury))
+            && !self.motion.reduced() && self.surface.mercury_ripple > 0.0;
+        if self.carapace.flow.advance(crate::clock::now(), self.surface.mercury_flow, self.surface.mercury_speed, active)
+            && material == Material::Mercury
+        {
+            self.dirty = true;
+        }
+    }
 }
 
 impl App {
@@ -218,19 +280,13 @@ impl App {
     }
 
     pub(crate) fn material_look(&self, material: Material, width: f32, radius: f32, spread: f32) -> nus_render::CarapaceLook {
-        let surface = &self.surface;
         let frame = self.carapace.activity.frame();
-        let colors = self.frame_colors(material);
         nus_render::CarapaceLook {
-            material: material.render_id(), width, radius, band: surface.shell == Shell::Band,
-            signal: colors[0], secondary: *colors.last().unwrap(),
-            glass_fluting: surface.glass_fluting,
-            dither_pattern: surface.dither_pattern.render_id(),
-            dither_size: self.px(surface.dither_size).max(1.0),
-            dither_density: surface.dither_density,
-            dither_spread: spread,
+            width, radius, dither_spread: spread,
+            mercury_phase: self.carapace.flow.phase as f32,
             phase: frame.phase, energy: frame.energy, progress: frame.progress,
             attention: frame.attention,
+            ..self.surface.frame_look(material, self.theme.ink, self.scale)
         }
     }
 
@@ -259,5 +315,41 @@ impl App {
             scene.push(Instance::stroke_stops(rect, radius, width, &colors, surface.angle, phase, aurora));
         }
         if band { scene.layer(clip); }
+    }
+}
+
+#[cfg(test)]
+mod frame_tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn mercury_pauses_reverses_and_resumes_without_a_jump() {
+        let now = Instant::now();
+        let mut flow = FlowClock::default();
+        let mut step = |ms, motion, visible| {
+            let redraw = flow.advance(now + Duration::from_millis(ms), motion, 1.5, visible);
+            (redraw, flow.phase)
+        };
+        use MercuryFlow::*;
+        assert_eq!(step(0, Clockwise, true), (true, 0.0));
+        let moving = step(80, Clockwise, true).1;
+        assert!((moving - 0.01).abs() < 1e-8);
+        assert_eq!(step(100, Paused, true), (false, moving));
+        assert_eq!(step(5000, Reverse, true), (true, moving));
+        assert_eq!(step(5080, Reverse, true), (true, 0.0));
+        assert_eq!(step(5120, Reverse, false), (false, 0.0));
+        assert_eq!(step(5160, Clockwise, true), (true, 0.0));
+    }
+
+    #[test]
+    fn even_dither_uses_only_core_width_on_both_displays() {
+        let mut s = Surface { shell_width: 4.0, dither_spread: 14.0, ..Surface::default() };
+        for fade in DitherFade::ALL {
+            s.dither_fade = *fade;
+            let total = if *fade == DitherFade::Even { 4.0 } else { 18.0 };
+            assert_eq!(s.frame_extent(Material::Dither, 1.0), total);
+            assert_eq!(s.frame_extent(Material::Dither, 2.0), total * 2.0);
+        }
     }
 }

@@ -449,192 +449,6 @@ fn atom(in: VsOut) -> vec4<f32> {
     return vec4(out.rgb / out.a, out.a * in.color.a);
 }
 
-// Distance along the outer rounded perimeter, starting at its top-left
-// tangent. Unlike a nearest-side coordinate, this stays continuous on arcs.
-fn carapace_path(p: vec2<f32>, size: vec2<f32>, radius: f32) -> vec2<f32> {
-    let r = radius;
-    let a = r * 1.570796327;
-    let w = size.x - 2.0 * r;
-    let h = size.y - 2.0 * r;
-    let length = 2.0 * (w + h) + 4.0 * a;
-    var s = p.x - r;
-    if r > 0.0 && p.x > size.x - r && p.y < r {
-        s = w + (atan2(p.y - r, p.x - size.x + r) + 1.570796327) * r;
-    } else if r > 0.0 && p.x > size.x - r && p.y > size.y - r {
-        s = w + a + h + atan2(p.y - size.y + r, p.x - size.x + r) * r;
-    } else if r > 0.0 && p.x < r && p.y > size.y - r {
-        s = 2.0 * w + 2.0 * a + h + (atan2(p.y - size.y + r, p.x - r) - 1.570796327) * r;
-    } else if r > 0.0 && p.x < r && p.y < r {
-        s = length + (atan2(p.y - r, p.x - r) + 1.570796327) * r;
-    } else if min(p.x, size.x - p.x) < min(p.y, size.y - p.y) {
-        s = select(length - a - (p.y - r), w + a + p.y - r, p.x > size.x * 0.5);
-    } else if p.y > size.y * 0.5 {
-        s = w + 2.0 * a + h + size.x - r - p.x;
-    }
-    return vec2(s, max(length, 1.0));
-}
-
-fn ordered_screen(grid: vec2<u32>) -> f32 {
-    let bayer = array<u32, 64>(0,32,8,40,2,34,10,42,48,16,56,24,50,18,58,26,12,44,4,36,14,46,6,38,60,28,52,20,62,30,54,22,3,35,11,43,1,33,9,41,51,19,59,27,49,17,57,25,15,47,7,39,13,45,5,37,63,31,55,23,61,29,53,21);
-    return (f32(bayer[(grid.y & 7u) * 8u + (grid.x & 7u)]) + 0.5) / 64.0;
-}
-
-// The three screens assign one threshold to each whole cell. Every row
-// and column of the ordered and clustered screens includes both low and high
-// ranks, so even the thinnest border has pigment and holes at extreme settings.
-fn pigment_screen(grid: vec2<u32>, pattern: u32) -> f32 {
-    if pattern == 2u {
-        var n = grid.x * 1597334677u + grid.y * 3812015801u;
-        n = (n ^ (n >> 16u)) * 2246822519u;
-        return f32(n ^ (n >> 13u)) / 4294967296.0;
-    }
-    let fine = 0.23 + ordered_screen(grid >> vec2<u32>(1u)) * 0.54;
-    if pattern == 1u {
-        // Lattice vectors (4,-1) and (1,4) enclose 17 cells. Visit them
-        // from the centre outward to grow discrete, staggered dot clusters.
-        let dots = array<u32, 17>(0,1,9,7,3,5,13,15,11,12,16,14,6,4,8,10,2);
-        let i = (grid.x + grid.y * 4u) % 17u;
-        return (f32(dots[i]) + fine) / 17.0;
-    }
-    // Bayer's alternating parity at half coverage, with its lower bits
-    // permuted between rows to avoid synchronised stripes as density fades.
-    let x = array<u32, 16>(0,8,4,12,7,15,3,11,1,9,5,13,6,14,2,10);
-    let y = array<u32, 16>(0,14,3,13,6,9,5,10,1,15,2,12,7,8,4,11);
-    let rank = x[grid.x & 15u] ^ y[grid.y & 15u];
-    return (f32(rank) + fine) / 16.0;
-}
-
-// kind 22: a material, not a rectangular texture overlay. All light, pigment,
-// and activity share the exact same final silhouette.
-fn carapace(in: VsOut) -> vec4<f32> {
-    let half = in.size * 0.5;
-    let radius = in.params.x;
-    let width = in.params.y;
-    if width <= 0.0 || min(in.size.x, in.size.y) <= 0.0 { return vec4(0.0); }
-    let p = in.local;
-    let outer = sd_box(p - half, half, radius);
-    let spread = f32(in.extra >> 8u) / 64.0;
-    let extent = width + spread;
-    let material = in.extra & 15u;
-    let inner = sd_box(p - half, max(half - vec2(extent), vec2(0.0)), max(radius - extent, 0.0));
-    // Half a pixel keeps straight Dither edges binary while smoothing
-    // curved corners. Wider filtering would tint the first content pixel.
-    let aa = select(0.6, 0.5, material == 1u);
-    var alpha = (1.0 - smoothstep(-aa, aa, outer)) * smoothstep(-aa, aa, inner);
-    let band = (in.extra & 32u) != 0u;
-    if band { alpha *= 1.0 - smoothstep(extent - 0.5, extent + 0.5, p.y); }
-    if alpha <= 0.0 { return vec4(0.0); }
-    let depth = -outer;
-    let u = clamp(depth / width, 0.0, 1.0);
-    let v = p / max(in.size, vec2(1.0));
-    let path = carapace_path(p, in.size, radius);
-    let s = path.x;
-    let perimeter = path.y;
-    let e = in.controls.x;
-    // A still material is independent of the caller's clock, including its
-    // geometry. Attention can leave a held accent without introducing motion.
-    let determinate = in.controls.y >= 0.0 && e > 0.0;
-    let progress = clamp(in.controls.y, 0.0, 1.0);
-    let phase = select(0.0, select(in.phase * 6.283185307, progress * 3.141592654, determinate), e > 0.0);
-    let travel = select(0.0, select(in.phase, progress, determinate), e > 0.0);
-    let attention = (in.extra & 16u) != 0u;
-    let base = in.color.rgb;
-    let black = vec3(0.059, 0.086, 0.102);
-    let white = vec3(0.969, 0.945, 0.871);
-    let tau = 6.283185307;
-    let along = s / perimeter;
-    // A local reflection follows actual progress when known. At rest the
-    // light rigs are completely stationary, even if the scene clock runs.
-    let delta = abs(select(along, v.x, band) - travel);
-    let dist = select(min(delta, 1.0 - delta), delta, determinate);
-    let shine = e * (1.0 - smoothstep(0.0, 0.14, dist));
-    let detail = smoothstep(1.0, 5.0, width);
-    var color = base;
-
-    if material == 1u {
-        // Keep a single pixel lattice across all four sides and corners.
-        // Vary area coverage, never opacity. A cell either transmits its
-        // background or carries the full pigment through the entire fade.
-        let cell = max(1.0, f32(in.raw2 & 255u));
-        let pattern = (in.raw2 >> 8u) & 3u;
-        let grid = floor(p / cell);
-        let threshold = pigment_screen(vec2<u32>(grid), pattern);
-        let density = in.color2.a;
-        var level = density + min(density, 1.0 - density) * shine * 0.72;
-        if spread > 0.0 {
-            // Depth grows from the desktop toward the window. Keep the
-            // full-density core against the content, starting at spread.
-            let centre = (grid + 0.5) * cell;
-            let distance = select(-sd_box(centre - half, half, radius), centre.y, band);
-            level *= clamp(distance / spread, 0.0, 1.0);
-        }
-        alpha *= select(0.0, 1.0, threshold < level);
-    } else if material == 2u {
-        // A saturated enamel body under a convex clear coat. Long soft
-        // boxes cross the rim at a slant; a second much narrower reflection
-        // sits on the lip, above a deep inner line of pigment.
-        let bend = 0.036 * cos(tau * along * 3.0 + sin(phase) * e);
-        let glint = v.x + v.y * 0.31 + (u - 0.5) * 0.065 + bend + e * sin(phase) * 0.11;
-        let box = max(1.0 - smoothstep(0.048, 0.079, abs(glint - 0.29)),
-                      1.0 - smoothstep(0.015, 0.041, abs(glint - 1.09)));
-        let sky = 0.5 + 0.5 * cos(tau * (along * 2.0 - 0.16));
-        let nose = 1.0 - smoothstep(0.025, 0.155, abs(u - 0.23 - bend));
-        let glaze = 1.0 - smoothstep(0.0, 0.31, abs(u - 0.32));
-        let lip = smoothstep(0.70, 1.0, u) + 0.31 * (1.0 - smoothstep(0.0, 0.17, u));
-        color = mix(base, black, 0.08 + 0.19 * (1.0 - sky) + 0.51 * lip * detail);
-        color = mix(color, base, 0.60 * sin(u * 3.141592654));
-        let inner_lip = (1.0 - detail) * smoothstep(0.50, 0.78, u);
-        color = mix(color, black, inner_lip * 0.54);
-        color = mix(color, vec3(0.90, 0.96, 1.0),
-                    (0.05 + sky * 0.23 + box * 0.47 + shine * 0.20) * mix(0.53, glaze, detail));
-        let thin_glint = 0.76 * box * (1.0 - inner_lip);
-        color = mix(color, vec3(1.0), (0.12 + sky * 0.28 + box * 0.59) * mix(thin_glint, nose, detail));
-        color += 0.15 * vec3(1.0, 0.90, 0.72) * smoothstep(0.94, 1.0, u) * detail;
-    } else if material == 5u {
-        let near = min(p, in.size - p);
-        let active_corner = p.x < half.x && p.y < half.y;
-        let resting_length = min(max(36.0, radius + width * 1.5), min(in.size.x, in.size.y) * 0.28);
-        var extension = e * 18.0 * (0.5 + 0.5 * sin(phase - s / perimeter * 6.283185307));
-        if determinate {
-            let corner_index = select(select(3.0, 2.0, p.x >= half.x), select(0.0, 1.0, p.x >= half.x), p.y < half.y);
-            extension = e * 18.0 * clamp(progress * 4.0 - corner_index, 0.0, 1.0);
-        }
-        if attention { extension = select(0.0, 12.0 + e * 9.0, active_corner); }
-        let arm = min(resting_length + extension, min(in.size.x, in.size.y) * 0.38);
-        // Empty spans stay empty during activity.
-        alpha *= 1.0 - smoothstep(arm - 0.6, arm + 0.6, max(near.x, near.y));
-        if attention && active_corner { color = mix(color, white, 0.20 + e * 0.25); }
-    } else if material == 7u {
-        // A transparent centre transmits the actual surface behind the
-        // frame. Opposing rims catch and occlude light. Increasing fluting
-        // adds lateral refraction and a small caustic to each ridge.
-        let amount = in.color2.a;
-        let flutes = max(1.0, round(perimeter / max(4.8, width * 0.58)));
-        let x = fract(along * flutes);
-        let facet = 1.0 - smoothstep(0.0, 0.63, abs(x - 0.35));
-        let focus = 1.0 - smoothstep(0.0, 0.19, abs(x - 0.25));
-        let rotation = along * tau * 2.0 + 0.73 + e * sin(phase) * 0.61;
-        let split = cos(rotation + 0.65 * (x - 0.5) * amount);
-        let tint = mix(base, in.color2.rgb, smoothstep(-0.90, 0.90, split));
-        let rim = 1.0 - smoothstep(0.54, 1.50, min(depth, width - depth));
-        let glare = 1.0 - smoothstep(0.02, 0.18, abs(fract(v.x + v.y * 0.48 + 0.08 * u + 0.08 * shine) - 0.21));
-        let edge = 1.0 - smoothstep(0.06, 0.29, abs(u - 0.25));
-        let sky = 0.5 + 0.5 * cos(rotation + u * 2.3);
-        let gloss = glare * (0.2 + edge * 0.36) + rim * (0.18 + 0.44 * sky) + shine * 0.18;
-        let bevel = 1.0 - smoothstep(0.0, 0.18, abs(u - 0.77 + 0.05 * cos(rotation)));
-        let smooth_glass = mix(tint * (1.0 - 0.46 * bevel * detail), vec3(1.0), clamp(gloss, 0.0, 1.0));
-        let rib = tint * (0.46 + 0.54 * facet) * (1.0 - 0.26 * detail * u);
-        let fluted = mix(rib, vec3(1.0), focus * (0.35 + 0.29 * shine) + 0.15 * shine);
-        color = mix(smooth_glass, fluted, amount);
-        let opacity = 0.30 + 0.42 * rim + 0.18 * glare + 0.06 * sky + 0.19 * detail * bevel;
-        alpha *= mix(min(opacity, 0.98), 0.89 + 0.08 * focus, amount);
-    }
-    if attention && material != 5u && v.x + v.y < 0.22 {
-        color = mix(color, white, (0.35 + 0.25 * e) * (1.0 - smoothstep(0.0, 0.22, v.x + v.y)));
-    }
-    return vec4(color, in.color.a * alpha);
-}
-
 // kind 0: solid. 1: atlas glyph (R = coverage). 2: external RGBA texture.
 // 3: rounded fill (params.x = radius). 4: rounded stroke (params.x = radius,
 // params.y = thickness). 3 and 4 blend toward color2 along a diagonal
@@ -663,9 +477,6 @@ fn shade(in: VsOut) -> vec4<f32> {
         // fs_main converts RGB for extended-linear output; alpha stays the
         // requested alpha on every target. Never substitute an opaque paper.
         return vec4(in.color.rgb, in.color.a * coverage);
-    }
-    if in.kind == 22u {
-        return carapace(in);
     }
     if in.kind == 20u {
         // Square, pixel-precise core with a small analytic halo outside it.
@@ -869,7 +680,11 @@ fn shade(in: VsOut) -> vec4<f32> {
 
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
-    var color = shade(in);
+    return display_color(in, shade(in));
+}
+
+fn display_color(in: VsOut, source: vec4<f32>) -> vec4<f32> {
+    var color = source;
     // Existing UI and Chromium textures are encoded sRGB. Extended linear
     // surfaces need linear light; SDR snapshots keep their original encoding.
     if globals.padding > 0.0 {
@@ -899,4 +714,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let q = abs(in.clip.xy - half_size) - half_size + vec2(radius);
     let distance = length(max(q, vec2(0.0))) + min(max(q.x, q.y), 0.0) - radius;
     return color * (1.0 - smoothstep(-0.5, 0.5, distance));
+}
+
+fn ordered_screen(grid: vec2<u32>) -> f32 {
+    let bayer = array<u32, 64>(0,32,8,40,2,34,10,42,48,16,56,24,50,18,58,26,12,44,4,36,14,46,6,38,60,28,52,20,62,30,54,22,3,35,11,43,1,33,9,41,51,19,59,27,49,17,57,25,15,47,7,39,13,45,5,37,63,31,55,23,61,29,53,21);
+    return (f32(bayer[(grid.y & 7u) * 8u + (grid.x & 7u)]) + 0.5) / 64.0;
 }
