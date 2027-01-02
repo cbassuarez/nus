@@ -1,230 +1,205 @@
-# nus
+<h1 align="center">
+  <picture>
+    <source media="(prefers-reduced-motion: reduce)" srcset="assets/icon/nus-256.png">
+    <img src="docs/media/nus-dock.png" width="104" height="104" alt="">
+  </picture><br>
+  nus
+</h1>
 
-<p align="center"><em>terminus</em>: the endpoint. the last terminal emulator, multiplexer, and browser you’ll install.</p>
+<p align="center"><strong>A terminal, browser, and editor that share your tabs.</strong></p>
 
 <p align="center">
-  <a href="https://github.com/cbassuarez/nus/releases/latest">Download</a> ·
-  <a href="docs/PRODUCT.md">Product</a> ·
-  <a href="docs/ARCHITECTURE.md">Architecture</a> ·
-  <a href="SECURITY.md">Security</a> ·
-  <a href="CONTRIBUTING.md">Contributing</a>
+  <a href="https://github.com/cbassuarez/nus/releases/latest"><img alt="Latest stable release" src="https://img.shields.io/github/v/release/cbassuarez/nus?style=flat-square&amp;labelColor=19191f&amp;label=stable&amp;color=c52136"></a>&nbsp;<a href="https://github.com/cbassuarez/nus/releases"><img alt="Release asset downloads" src="https://img.shields.io/github/downloads/cbassuarez/nus/total?style=flat-square&amp;labelColor=19191f&amp;color=ffd321"></a>
+  <a href="https://github.com/cbassuarez/nus/actions/workflows/ci.yml"><img alt="CI on main" src="https://img.shields.io/github/actions/workflow/status/cbassuarez/nus/ci.yml?style=flat-square&amp;labelColor=19191f&amp;branch=main&amp;label=CI"></a>&nbsp;<a href="LICENSE"><img alt="MIT license" src="https://img.shields.io/github/license/cbassuarez/nus?style=flat-square&amp;labelColor=19191f&amp;color=2b21ff"></a><br>
+  <a href="docs/INSTALL.md"><img alt="macOS on Apple silicon" src="https://img.shields.io/badge/macOS-24242c?style=flat-square"></a>&nbsp;<a href="docs/INSTALL.md"><img alt="Windows 11 on x86-64" src="https://img.shields.io/badge/Windows-24242c?style=flat-square"></a>&nbsp;<a href="docs/INSTALL.md"><img alt="Linux on x86-64" src="https://img.shields.io/badge/Linux-24242c?style=flat-square"></a>
+  <a href="#take-your-setup-with-you"><img alt="Account optional" src="https://img.shields.io/badge/Account_optional-332372?style=flat-square"></a>&nbsp;<a href="docs/SYNC.md"><img alt="Encrypted sync" src="https://img.shields.io/badge/Encrypted_sync-332372?style=flat-square"></a>
 </p>
 
 <p align="center">
-  <a href="https://github.com/cbassuarez/nus/releases/latest"><img alt="Latest stable release" src="https://img.shields.io/github/v/release/cbassuarez/nus?label=stable"></a>
-  <a href="https://github.com/cbassuarez/nus/actions/workflows/ci.yml"><img alt="CI on main" src="https://github.com/cbassuarez/nus/actions/workflows/ci.yml/badge.svg?branch=main"></a>
-  <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/github/license/cbassuarez/nus"></a>
+  <a href="https://github.com/cbassuarez/nus/releases/latest"><strong>Download nus</strong></a> ·
+  <a href="#install">Install</a> ·
+  <a href="#themes">Themes</a> ·
+  <a href="https://github.com/cbassuarez/nus/releases">What’s new</a> ·
+  <a href="https://cbassuarez.com/nus.dev/">Website</a>
 </p>
 
-[![A Clifford attractor in the nus browser beside a terminal histogram of step lengths. The sidebar tracks four simulated agents.](docs/media/readme-orbit.png)](docs/media/readme-orbit.png)
+<a href="docs/media/chaos/clifford.gif">
+  <picture>
+    <source media="(prefers-reduced-motion: reduce)" srcset="docs/media/chaos/clifford.webp">
+    <img src="docs/media/chaos/clifford.gif" alt="A shell plots the distribution of eight million step lengths. The browser draws the same Clifford attractor, with short steps in blue and long ones in pink and gold.">
+  </picture>
+</a>
 
-<p align="center"><sub>The browser draws a Clifford attractor while the terminal plots the distances between successive points.</sub></p>
+<p align="center"><sub>Eight million steps through a Clifford attractor. The shell counts them. The browser draws them. · <a href="docs/media/chaos/clifford.webp">Still image</a></sub></p>
 
-<p align="center">
-  <a href="docs/media/readme-browser.mp4">Watch the browser workflow</a> ·
-  <a href="docs/media/readme-shell-page.mp4">Watch a shell start its page</a> ·
-  <a href="docs/media/readme-orbit.png">Full-resolution still</a>
-</p>
+## Install
 
-## What nus is
-
-A terminal, browser, editor, local processes and an optional assistant usually live in separate applications even when they belong to the same task. nus gives them one window model: Spaces → tabs → splits. A shell and a page are peers; a URL typed at a prompt can open beside it, and the ports board can map a listener back to the shell that owns it.
-
-<table>
-  <tr>
-    <td width="33%"><strong>shell + page</strong></td>
-    <td width="33%"><strong>editor</strong></td>
-    <td width="33%"><strong>Hatch</strong></td>
-  </tr>
-  <tr>
-    <td>
-      <a href="docs/media/readme-workspace.png"><img alt="A running development server beside its working counter page in nus" src="docs/media/readme-workspace.png"></a>
-    </td>
-    <td>
-      <a href="docs/media/readme-editor.png"><img alt="The counter's JavaScript source in nus's native editor" src="docs/media/readme-editor.png"></a>
-    </td>
-    <td>
-      <a href="docs/media/readme-hatch.png"><img alt="Hatch showing a running development server and finished project checks" src="docs/media/readme-hatch.png"></a>
-    </td>
-  </tr>
-</table>
-
-## What it does
-
-- **Terminal:** its own VT core (`crates/vt`), GPU-rendered, Kitty keyboard
-  protocol, Kitty/iTerm2/Sixel images, OSC 133 blocks with lamps, folds and a
-  share page, OSC 9;4 progress in the sidebar and taskbar, mouse reporting,
-  DECRQSS/XTGETTCAP/XTVERSION.
-- **Browser:** Chromium (CEF) rendered offscreen and composited by us. Native DevTools,
-  a reader, per-site rules, ad blocking in the request handler,
-  userscripts, containers, our own picture-in-picture. **No Chrome
-  extensions today** — windowless CEF cannot host them; [docs/EXTENSIONS.md](docs/EXTENSIONS.md)
-  explains the wall and the routes through it.
-- **Incognito:** ⇧⌘N on macOS or Ctrl+Shift+N on Windows/Linux opens a private
-  browser window with temporary cookies and storage, no saved browsing history
-  or session restore, and downloads kept on disk. See [privacy and diagnostics](docs/PRIVACY_AND_DIAGNOSTICS.md).
-- **One window model:** Spaces → tabs → splits. A shell and a page are peers;
-  a URL typed at a prompt opens beside it. Stacks, folders (GitHub, ports,
-  files), tiles, peeks, a compact mode, a quick terminal (the hatch).
-- **An editor pane** on ropey with tree-sitter colour and a language-server
-  client (`crates/lsp`); the prompt line gets a language server too.
-- **The ports board:** what's listening, who owns it (down to the shell that
-  started it), and what to do about it.
-- **[Assistants](docs/ASSISTANTS.md)** for questions, terminal sessions and work in
-  a separate checkout. Review the context before sending it. Sharing a page
-  or tab list requires a fresh choice for each request.
-- **Remote control:** `nus ls · open · edit · launch · send-text · theme ·
-  hatch · block · ask …` from any shell or script (`crates/cli`); rules can
-  drive the window too.
-- **Layouts as Luau files**, shell integration that rides over ssh, a
-  Broadsheet look with a look studio and twenty stock themes.
-- **Config:** sandboxed Luau (`rules.luau`) for rules, folders, chains, skills,
-  ports, blocks, grouping, layouts.
-- **A local profile, not an account:** a name, a face, the day it began,
-  in a file in a folder on your machine. No server, no telemetry, nothing
-  sent; the card that sets it up says so.
-- **Sync without an account:** the profile on more than one device, sealed
-  with a key you copy, carried by a folder you already sync or a private git
-  remote. See [profile sync](docs/SYNC.md) for the merge rules.
-- **[Personal Notes](docs/NOTES_HISTORY_SYNC.md)** with full local revision
-  history and optional encrypted sync. Compare independent edits, resolve a
-  conflict or restore an earlier version while keeping later edits.
-- **Targets:** Windows 11 (daily), macOS (Apple silicon) and Linux (Wayland +
-  X11).
-
-## A few surfaces
-
-<table>
-  <tr>
-    <td width="50%"><strong>Home</strong></td>
-    <td width="50%"><strong>Command history</strong></td>
-  </tr>
-  <tr>
-    <td>
-      <a href="docs/media/readme-home.png"><img alt="nus Home with saved commands, a project and a resumable development session" src="docs/media/readme-home.png"></a>
-    </td>
-    <td>
-      <a href="docs/media/readme-history.png"><img alt="nus command history with searchable commands, output and a navigation map" src="docs/media/readme-history.png"></a>
-    </td>
-  </tr>
-</table>
-
-The screenshots and silent fourteen-second videos above come from the native
-macOS app in the Blueprint theme. Click any screenshot for its original pixels.
-
-## Status
-
-[Download the latest stable release](https://github.com/cbassuarez/nus/releases/latest) or read [what changed in 0.0.5](docs/releases/v0.0.5.md).
-
-| Platform | Target | Stable installation |
-| --- | --- | --- |
-| macOS | Apple silicon | Unzip the notarized Mac package and move nus.app to Applications. |
-| Windows 11 | x86-64 | Run the signed `-setup.exe` installer. |
-| Linux | Wayland + X11, x86-64 | Install the `.deb` on Debian or Ubuntu, or extract the `.tar.gz` archive. |
-
-Check the package against `SHA256SUMS.txt` on the release page. Stable and preview use separate profiles.
-
-### Command line
-
-Every channel installs the same command, `nus`: on its own it opens nus, and
-inside or outside nus it drives the running app (`nus open <url>`, `nus ls`,
-`nus --help`).
-It also looks after its own copy, with no running nus needed: `nus version`,
-`nus update` (`--check` to only ask), `nus doctor` (what could keep nus from
-working here, each with its fix), `nus uninstall` (the profile stays unless
-`--everything`), `nus channel preview|stable [--carry]` (the other channel
-beside this one, settings carried over if asked) and `nus logs [--bundle]`
-(where the logs are; a report with secrets, addresses and home paths
-removed). Syncing between your devices — pairing, the paper key, devices,
-rotation, conflicts, restore — is `nus sync …` (docs/SYNC.md).
-
-### Preview packages
-
-The commands below opt into the preview channel.
-
-macOS (Homebrew):
-
-```sh
-brew install cbassuarez/tap/nus@preview
-```
-
-Windows (winget):
-
-```sh
-winget install cbassuarez.nus.Preview
-```
-
-Debian and Ubuntu (apt; updates arrive with your system updates):
-
-```sh
-sudo curl -fsSLo /usr/share/keyrings/nus-archive-keyring.gpg https://github.com/cbassuarez/nus/releases/download/apt-preview/nus-archive-keyring.gpg
-sudo curl -fsSLo /etc/apt/sources.list.d/nus-preview.sources https://github.com/cbassuarez/nus/releases/download/apt-preview/nus-preview.sources
-sudo apt update && sudo apt install nus-preview
-```
-
-[Browse all releases](https://github.com/cbassuarez/nus/releases) for individual preview downloads.
-
-### Website installers
-
-The website scripts check release hashes and use apt where available. For a specific version and channel, use the GitHub release page above.
+**macOS and Linux**
 
 ```sh
 curl -fsSL https://cbassuarez.com/nus.dev/install.sh | sh
 ```
 
+**Windows PowerShell**
+
 ```powershell
-irm https://cbassuarez.com/nus.dev/install.ps1 | iex
+Invoke-RestMethod https://cbassuarez.com/nus.dev/install.ps1 | Invoke-Expression
 ```
 
-## What this is, and isn't
+The [install scripts](docs/INSTALL.md#website-installers) try the latest
+stable release first. If your platform has no matching package, they try
+Preview. You can also [download a stable build](https://github.com/cbassuarez/nus/releases/latest)
+or [build from source](docs/INSTALL.md#build-from-source).
 
-nus is my terminal and my browser. I built it for one user (me!) the way I
-want it, and I use it every day. I made it for personal and professional work, because none of the popular cross-platform tools integrated with the popular cross-platform browsers. I leave it FOSS as someone else might get some use out of this.
+## Where did the two peaks go?
 
-That means:
+Run a program in nus and open the address it prints. The result appears
+beside the shell that produced it. Here, the two tallest bars count steps
+between 1.9 and 2.0 units and between 2.2 and 2.3. The colors tell you
+where those steps land in the picture.
 
-- **I decide the design.** The product decisions live in [docs/PRODUCT.md](docs/PRODUCT.md)
-  and [docs/DESIGN.md](docs/DESIGN.md); each "settled" pass there is a decision
-  already made. A change that contradicts them is out of scope, however good.
-- **Feature requests are welcome.** Describe the problem you want to solve;
-  requests inform development without promising implementation. Check whether
-  a setting, `rules.luau`, a theme or a layout already covers it.
-- **I read bug reports and small fixes.** A crash with a reproduction, a
-  platform build fix, a typo, a wrong doc: very much welcome. I’ll try to stamp out bugs as quickly as they come in. See
-  [CONTRIBUTING.md](CONTRIBUTING.md) before opening anything, and email contact@cbassuarez.com for secured/responsible disclosure of vulnerabilities. There are limited funds available (I am one person, funding this by themselves, though I am awaiting extra funding to establish an actual program).
-- **Stable and preview channels.** See the [maintenance policy](docs/MULTI_VERSION_SUPPORT.md)
-  for supported stable versions. Preview builds are for early testing.
+Now open the same run’s CSV in a second tab. Each row combines two neighboring
+bars. The biggest total lands **between** the two peaks. Row 11 counts
+1,207,901 steps from 2.0 up to 2.2. The original plot is still running in tab 7.
 
-## Building
+[![Tab 8 shows steps.csv at row 11 beside a second calculation that checks all 32 counts in eight groups of one million steps.](docs/media/chaos/csv.webp)](docs/media/chaos/csv.webp)
 
-Requires stable Rust (`rustup`), plus:
+To find the command that printed that number, search
+[Command History](docs/media/chaos/history.webp) for `1207901`. You can
+copy the output or share the session as a single HTML file. Download
+the recording below and open it in your browser to play it offline.
 
-- Windows: VS 2022 with the *Desktop development with C++* workload.
-- macOS: Xcode command line tools.
-- Linux: `build-essential pkg-config libwayland-dev libxkbcommon-dev libgtk-3-dev`.
+[Run the study](docs/media/chaos/README.md) · [Recorded session · HTML](docs/media/chaos/replay.html)
 
-```
-scripts/fetch-cef.sh              # the CEF binary matching vendor/cef-rs, into vendor/cef
-export CEF_PATH=$PWD/vendor/cef   # see vendor/cef-rs/README.md for per-OS library paths
-cargo build                       # the workspace crates
-cd spikes/composite && cargo build   # the app (still called the composite spike)
-```
+## Two terminals, one tiny bug
 
-`spikes/composite` is the app; it moves into `crates/app` when the spike is
-done. See [docs/SPIKES.md](docs/SPIKES.md) for what was de-risked and
-[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the decisions.
+The label starts with 👩‍🚀. Keep just the first Unicode code point and
+you lose the rocket. Keep the first *grapheme* and the astronaut stays
+intact. So why does JavaScript give `"👩‍🚀".length` as **5**?
 
-On macOS, [run background checks and send agent pings](docs/BACKGROUND_CHECKS.md)
-through Hatch and the menu bar. A window request can wait for approval while you
-keep working in another app.
+Run the tests in one terminal and count characters in another. The
+astronaut row tells the story in three numbers. Five UTF-16 code units,
+three code points, one grapheme. Browse MDN beside the syntax-highlighted
+source, change the loop in `labels.mjs`, and save. The tests run again
+while the counts stay in view.
 
-## Credits
+<a href="docs/media/glyph/tiles.gif">
+  <picture>
+    <source media="(prefers-reduced-motion: reduce)" srcset="docs/media/glyph/tiles.webp">
+    <img src="docs/media/glyph/tiles.gif" alt="Below the JavaScript editor and MDN, one terminal watches five passing tests. In the other, the Smear cursor follows a command that filters the table to the astronaut row, then reruns the full count.">
+  </picture>
+</a>
 
-Phosphor Icons (MIT), IBM Plex Mono (OFL), Newsreader (OFL), the Chromium
-Embedded Framework (BSD), tree-sitter and its grammars (MIT), ropey (MIT),
-Neovide's cursor renderer and neoscroll's easings (MIT, ported). See
-[NOTICE](NOTICE).
+Drag tabs together to tile up to eight of them. Resize each split, switch
+to another tab, then come back to any tile to see the whole group again.
 
-## License
+[Open this layout and try the example](docs/media/glyph/README.md) · [Still image](docs/media/glyph/tiles.webp)
 
-MIT. See [LICENSE](LICENSE).
+## Keep the project together
+
+Open **Notes** beside a print proof. A checklist in the note becomes a
+task list in the sidebar. The note lives in the project folder, alongside
+the [code for the print](docs/media/terminus/editor.webp).
+
+[![A mountain print beside its paper tests and deadline. Three unchecked tasks from the note appear in the sidebar.](docs/media/terminus/notes.webp)](docs/media/terminus/notes.webp)
+
+- **Find the server.** Open Ports to jump back to the shell that started it.
+- **Check on a job.** Open Hatch to see what’s running, what finished, and
+  which terminals need you.
+- **Get a second opinion.** Ask an [assistant](docs/ASSISTANTS.md) about
+  a failed command or have it work in a separate copy. Review the changes
+  before applying them. Sharing a page or tab list takes a fresh choice
+  each time.
+- **Try a second sign-in.** Choose **File → New incognito window**. Tabs
+  in that [private session](docs/PRIVACY_AND_DIAGNOSTICS.md#incognito)
+  share a temporary login. Close its last window to sign out. Files you
+  downloaded stay on disk.
+
+## Themes
+
+Open **Settings → Look → Themes** and use **Hold to Preview** to see
+a theme around your own tabs. Here’s the same run in **Terminus**, the
+theme used throughout this README, and five more themes. Select a view
+to see it full size.
+
+<table>
+  <tr>
+    <td width="50%" align="center"><a href="docs/media/themes/terminus.webp"><img alt="Terminus, translucent black with a multicolor frame" src="docs/media/themes/terminus.webp"></a><br><strong>Terminus</strong></td>
+    <td width="50%" align="center"><a href="docs/media/themes/catppuccin.webp"><img alt="Catppuccin, soft pastels on dark blue" src="docs/media/themes/catppuccin.webp"></a><br><strong>Catppuccin</strong></td>
+  </tr>
+  <tr>
+    <td align="center"><a href="docs/media/themes/canopy.webp"><img alt="Canopy, deep green with cream text" src="docs/media/themes/canopy.webp"></a><br><strong>Canopy</strong></td>
+    <td align="center"><a href="docs/media/themes/vermilion.webp"><img alt="Vermilion, red with pale lettering" src="docs/media/themes/vermilion.webp"></a><br><strong>Vermilion</strong></td>
+  </tr>
+  <tr>
+    <td align="center"><a href="docs/media/themes/blueprint.webp"><img alt="Blueprint, cobalt with open white corners" src="docs/media/themes/blueprint.webp"></a><br><strong>Blueprint</strong></td>
+    <td align="center"><a href="docs/media/themes/carbon.webp"><img alt="Carbon, bright blue accents on OLED black" src="docs/media/themes/carbon.webp"></a><br><strong>Carbon (OLED)</strong></td>
+  </tr>
+</table>
+
+### Make a theme your own
+
+Choose **Save Current as a Copy** to start with a theme you like. Pin your
+version to the sidebar, or pair it with a second theme and let nus switch
+between them as your system moves from light to dark.
+
+- **Set the type for each task.** Pack more rows into the terminal, set
+  Notes to a 64-character line, and compare two fonts for your editor.
+  The interface and web pages have their own font settings too.
+- **Tune the terminal.** Set all 16 [ANSI colors](docs/media/terminus/colors.webp)
+  and check text contrast against the background. Try a steady beam or a
+  gliding underline in the live cursor preview.
+- **Shape the window.** Set the opacity of panes and toolbars. Give Aurora
+  a four-color gradient, add fluting to Glass, or choose how far Dither’s
+  dots fade into the desktop.
+- **Decide what moves.** Let the frame show a job’s progress or signal
+  when a background command needs you. Keep it still while you type.
+
+Even the [app icon](docs/media/terminus/icon.webp) has a type picker. Open
+the Standard card to try six versions of the **n** inside the same orbit.
+
+### Make a workspace your own
+
+Arrange your shells, files, and reference pages once. In **Settings →
+Start/New Tab**, choose **Layout** for **Launch** and save the window.
+Add a `run` field to a [layout file](docs/media/glyph/glyph.nus.luau) to
+start a command in a particular pane.
+
+For routines you repeat throughout the day, try `chain review` in the
+command palette. It runs `git status` in a new shell and tiles GitHub
+pull requests beside it. In **Settings → Rules**, write your own chains
+in Luau, give one program its own palette, or fold long test output
+when the tests pass.
+
+## Take your setup with you
+
+You can use nus without an account. To bring your themes, settings, and
+[personal notes](docs/NOTES_HISTORY_SYNC.md) to another computer, choose
+what to share in **Settings → Sync**. Pair the devices and keep the encrypted
+copies in a folder you already sync, such as iCloud Drive, or a private Git
+repository. [Set up sync and recovery](docs/SYNC.md).
+
+## About nus
+
+I built nus because I kept switching between my terminal and my browser
+to work on the same thing. Now I use it for both, every day. It’s a personal
+project, free and open source. I welcome bug reports, small fixes, and ideas
+for things you’d like to do in nus.
+
+[Report a bug](https://github.com/cbassuarez/nus/issues/new) ·
+[Contribute](CONTRIBUTING.md) ·
+[Build from source](docs/INSTALL.md#build-from-source) ·
+[Report a security issue privately](SECURITY.md)
+
+<p align="center">
+  <a href="https://github.com/cbassuarez/nus/actions/workflows/benchmark.yml"><img alt="Benchmarks on main" src="https://img.shields.io/github/actions/workflow/status/cbassuarez/nus/benchmark.yml?style=flat-square&amp;labelColor=19191f&amp;branch=main&amp;label=benchmarks"></a>
+  <a href="https://github.com/cbassuarez/nus/actions/workflows/compatibility.yml"><img alt="Profile compatibility on main" src="https://img.shields.io/github/actions/workflow/status/cbassuarez/nus/compatibility.yml?style=flat-square&amp;labelColor=19191f&amp;branch=main&amp;label=profile%20compatibility"></a>
+  <a href="https://github.com/cbassuarez/nus/actions/workflows/verify.yml"><img alt="PTY buffer proof on main" src="https://img.shields.io/github/actions/workflow/status/cbassuarez/nus/verify.yml?style=flat-square&amp;labelColor=19191f&amp;branch=main&amp;label=PTY%20buffer%20proof"></a>
+</p>
+
+The [terminal buffer proof](docs/VERIFICATION.md) checks that the buffer
+keeps the most recent bytes that fit, even when a single write exceeds
+its capacity.
+
+[Screenshots and films](docs/media/README.md) · [Privacy](docs/PRIVACY_AND_DIAGNOSTICS.md) ·
+[Browser extensions](docs/EXTENSIONS.md) · [MIT license](LICENSE) · [Credits](NOTICE)
