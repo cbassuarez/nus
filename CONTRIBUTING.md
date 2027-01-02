@@ -19,7 +19,7 @@ open because open is right. This file says what that means in practice.
 
 ## What I decline
 
-- **Behaviour changes** I didn't ask for. Before a PR that changes what nus
+- **Major behavior changes** I didn't ask for, especially ones that go against decided design choices. Before a PR that changes what nus
   does or how it looks, open an issue first so we can agree on the scope. The design is settled in [docs/PRODUCT.md](docs/PRODUCT.md)
   and [docs/DESIGN.md](docs/DESIGN.md); explain any proposed departure before implementing it.
 - **Refactors for their own sake**, dependency swaps, formatting churn, and
