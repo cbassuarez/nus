@@ -3,9 +3,101 @@ use std::collections::HashMap;
 use std::time::Instant;
 
 use crate::app::{App, Pane};
-use nus_render::{Color, Instance, Rect, Scene};
+use nus_render::{Color, Instance, Rect, Scene, Target, Theme};
 use crate::carapace_activity::{Activity, ActivityInput};
-use crate::surface::{Material, Reaction, Shell};
+use crate::surface::{Material, OpacityOn, Reaction, Shell, Surface};
+
+impl Surface {
+    pub(crate) fn ground_alpha(&self, translucent: bool, chrome: bool) -> f32 {
+        match self.opacity_on {
+            OpacityOn::Panes if translucent && !chrome => self.opacity,
+            OpacityOn::Chrome if translucent => self.opacity,
+            _ => 1.0,
+        }
+    }
+
+    pub(crate) fn frame_extent(&self, material: Material, scale: f32) -> f32 {
+        (self.shell_width * scale).round() + self.spread_px(material, scale)
+    }
+
+    /// Physical pixels reserved at the top, right, bottom and left.
+    pub(crate) fn frame_insets(&self, extent: f32) -> (f32, f32, f32, f32) {
+        match self.shell {
+            Shell::Band => (extent, 0.0, 0.0, 0.0),
+            _ => (extent, extent, extent, extent),
+        }
+    }
+
+    fn spread_px(&self, material: Material, scale: f32) -> f32 {
+        if material == Material::Dither { (self.dither_spread * scale).round() } else { 0.0 }
+    }
+}
+
+/// One window's physical frame. Resolve the target's transparency and scale
+/// separately so a floating window can move between displays independently.
+pub(crate) struct WindowFrame {
+    pub clear: Color,
+    bounds: Rect,
+    material: Material,
+    width: f32,
+    radius: f32,
+    spread: f32,
+    body: Option<(Rect, f32)>,
+    chrome: Color,
+    fade: Option<f32>,
+}
+
+impl WindowFrame {
+    pub fn ground(&self, scene: &mut Scene) {
+        scene.layer(None);
+        scene.corner_radius = self.radius;
+        scene.fade = self.fade;
+        if let Some((rect, radius)) = self.body {
+            scene.push(Instance::rounded(rect, radius, self.chrome));
+        }
+    }
+
+    pub fn edge(&self, app: &App, scene: &mut Scene) {
+        app.draw_frame(scene, self.bounds, self.material, self.width, self.radius, self.spread);
+    }
+}
+
+impl App {
+    pub(crate) fn window_frame(&self, target: &Target, material: Material, inset: f32, arriving: bool) -> WindowFrame {
+        let bounds = Rect::new(0.0, 0.0, target.size.0 as f32, target.size.1 as f32);
+        let width = self.px(self.surface.shell_width);
+        let radius = self.px(self.surface.shell_radius);
+        // Material hover in Look can preview a fade without moving the controls.
+        let spread = self.dither_fade_px(material).min((inset - width).max(self.px(6.0)));
+        let extent = (width + spread).min(inset);
+        let translucent = target.translucent();
+        let mut chrome = self.paper();
+        chrome[3] = self.surface.ground_alpha(translucent, true);
+        let fade = (translucent && self.surface.opacity_on == OpacityOn::Window && self.surface.opacity < 1.0)
+            .then_some(self.surface.opacity);
+        // Dither and glass must reveal the desktop even with opaque toolbars.
+        let body = if material.has_transmission() && translucent {
+            if self.surface.shell == Shell::Band {
+                Some((Rect::new(0.0, extent, bounds.w, bounds.h - extent), 0.0))
+            } else {
+                Some((bounds.inset(extent), (radius - extent).max(0.0)))
+            }
+        } else if radius > 0.0 || arriving {
+            Some((bounds, radius))
+        } else {
+            None
+        };
+        let clear = if translucent && body.is_some() {
+            [0.0; 4]
+        } else if radius > 0.0 {
+            if self.theme.mode == nus_render::Mode::Ink { Theme::paper().paper } else { Theme::ink().paper }
+        } else {
+            let [r, g, b, a] = chrome;
+            [r * a, g * a, b * a, a]
+        };
+        WindowFrame { clear, bounds, material, width, radius, spread, body, chrome, fade }
+    }
+}
 
 #[derive(Default)]
 struct Seen {
@@ -114,7 +206,7 @@ impl App {
     }
 
     pub(crate) fn dither_fade_px(&self, material: Material) -> f32 {
-        if material == Material::Dither { self.px(self.surface.dither_spread) } else { 0.0 }
+        self.surface.spread_px(material, self.scale)
     }
 
     /// The dither falloff needs its own transparent margin beyond the core.
@@ -122,7 +214,7 @@ impl App {
     /// the material show the actual workspace at its new size.
     pub(crate) fn frame_extent_px(&self) -> f32 {
         let material = self.carapace.workspace_material.unwrap_or(self.surface.material);
-        self.px(self.surface.shell_width) + self.dither_fade_px(material)
+        self.surface.frame_extent(material, self.scale)
     }
 
     pub(crate) fn material_look(&self, material: Material, width: f32, radius: f32, spread: f32) -> nus_render::CarapaceLook {

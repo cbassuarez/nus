@@ -1,0 +1,61 @@
+# Switch Look with one live Chromium document. Compare the two toolbars
+# and check the alpha bytes for the toolbar and page independently.
+theme carbon
+radius 12
+opacity 0.6 chrome
+littlepage {fixture}/little-draft.html
+wait 1850
+assertlittle page
+shotlittle carbon 153 255
+shot main-carbon
+looktab 1
+wait 300
+settingseek Shell(Aurora)
+settingclick Shell(Aurora)
+wait 260
+assertchoice Shell(Aurora)
+close
+wait 400
+shotlittle aurora 153 255
+shot main-aurora
+opacity 0.6 panes
+wait 350
+shotlittle panes 255 255
+opacity 0.6 window
+wait 350
+shotlittle whole 153 153
+
+theme folio
+radius 0
+opacity 0.75 chrome
+wait 500
+asserttheme folio
+shotlittle folio 191 255
+shot main-folio
+
+# Changing the frame can change the page origin without resizing the window.
+looktab 1
+wait 300
+settingseek Material(Glass)
+settingclick Material(Glass)
+wait 350
+shotlittle glass 191 255
+settingseek Material(Dither)
+settingclick Material(Dither)
+wait 280
+settingseek Slider(DitherSpread,
+sliderdrag DitherSpread 1
+wait 300
+close
+radius 12
+wait 500
+shotlittle dither 191 255
+shot main-dither
+littleclick 60 40
+littlekey x
+wait 250
+littlekeep
+wait 550
+assertlittle closed
+eval draft.value
+awaitreply x
