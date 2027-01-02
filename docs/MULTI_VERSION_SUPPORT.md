@@ -61,7 +61,18 @@ Unknown contract versions, newer store formats, lower application versions,
 lower Chromium versions, cross-channel use, and ahead-of-build legacy settings
 schemas stop startup with an explanatory error. The original data stays intact.
 Current, Preview and Development use separate installation channel directories.
-Manual redownloads retain the existing separate Welcome/import behavior.
+Updates, renamed bundles and redownloads reuse the shared profile on this
+computer within a channel. No device sync is required. The first shared
+launch migrates the last local installation as a whole. If its pointer is
+missing, nus can use a single unambiguous legacy profile. It leaves multiple
+candidates and copies marked Own in place. In Settings → Updates → Profile
+& Recovery, Own Profile keeps a separate profile for this copy through in-app
+updates. Switching back to Shared takes effect after restarting.
+
+To install Stable alongside Preview and copy missing preferences once, run
+`nus channel stable --carry` from Preview. This reads Preview's shared
+profile, including your name, emoji, custom shells and themes. Existing
+destination files, sign-ins, sessions and vaults stay separate.
 
 Before an application, Chromium-major or registered store-format change, nus copies the quiescent profile to
 `generations/generation-*/profile`. `complete.json` is committed only after the

@@ -41,9 +41,10 @@ impl Family {
         }
     }
 }
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct Typography {
+    pub web: crate::web_fonts::WebFonts,
     pub system: [String;3],
     pub ui_scale: f32,
     pub terminal_size: f32,
@@ -64,10 +65,10 @@ pub struct Typography {
     /// 0: as wide as the pane.
     pub notes_measure: u16,
 }
-impl Default for Typography { fn default()->Self { Self {system:Default::default(),ui_scale:1.0,terminal_size:13.0,terminal_line:1.0,terminal_spacing:0.0,editor_family:Family::Plex,editor_weight:Weight::Regular,editor_size:13.0,editor_line:1.25,notes_family:Family::ArealMono,notes_weight:Weight::Medium,notes_size:14.0,notes_line:1.25,notes_spacing:0.25,notes_measure:72} } }
+impl Default for Typography { fn default()->Self { Self {web:Default::default(),system:Default::default(),ui_scale:1.0,terminal_size:13.0,terminal_line:1.0,terminal_spacing:0.0,editor_family:Family::Plex,editor_weight:Weight::Regular,editor_size:13.0,editor_line:1.25,notes_family:Family::ArealMono,notes_weight:Weight::Medium,notes_size:14.0,notes_line:1.25,notes_spacing:0.25,notes_measure:72} } }
 fn finite(v:f32,lo:f32,hi:f32,default:f32)->f32 {if v.is_finite(){v.clamp(lo,hi)}else{default}}
 impl Typography {
-    pub fn normalize(&mut self){self.ui_scale=finite(self.ui_scale,0.85,1.2,1.0);self.terminal_size=finite(self.terminal_size,9.0,24.0,13.0);self.terminal_line=finite(self.terminal_line,1.0,1.8,1.0);self.terminal_spacing=finite(self.terminal_spacing,0.0,3.0,0.0);self.editor_size=finite(self.editor_size,9.0,24.0,13.0);self.editor_line=finite(self.editor_line,1.0,1.8,1.25);self.notes_size=finite(self.notes_size,9.0,28.0,14.0);self.notes_line=finite(self.notes_line,1.0,2.0,1.25);self.notes_spacing=finite(self.notes_spacing,0.0,3.0,0.25);if self.notes_measure!=0{self.notes_measure=self.notes_measure.clamp(40,160);}}
+    pub fn normalize(&mut self){self.web.normalize();self.ui_scale=finite(self.ui_scale,0.85,1.2,1.0);self.terminal_size=finite(self.terminal_size,9.0,24.0,13.0);self.terminal_line=finite(self.terminal_line,1.0,1.8,1.0);self.terminal_spacing=finite(self.terminal_spacing,0.0,3.0,0.0);self.editor_size=finite(self.editor_size,9.0,24.0,13.0);self.editor_line=finite(self.editor_line,1.0,1.8,1.25);self.notes_size=finite(self.notes_size,9.0,28.0,14.0);self.notes_line=finite(self.notes_line,1.0,2.0,1.25);self.notes_spacing=finite(self.notes_spacing,0.0,3.0,0.25);if self.notes_measure!=0{self.notes_measure=self.notes_measure.clamp(40,160);}}
 }
 /// Fonts of your own, loaded without installing them.
 pub fn own_dir() -> std::path::PathBuf {
@@ -127,15 +128,41 @@ impl App {
         if !self.tabs.is_empty() {self.layout();} self.dirty=true;
     }
     pub(crate) fn font_pairing(&mut self,k:u8) {
-        self.behavior.typography=Typography::default();
-        let (ui,term)=crate::settings::workspace::pairing(k);
-        self.behavior.ui_font=ui;self.behavior.term_font=term;self.behavior.ui_weight=Weight::Regular;self.behavior.term_weight=Weight::Regular;
-        self.behavior.typography.editor_family=term;self.apply_fonts();
+        apply_pairing(&mut self.behavior,k);
+        self.apply_fonts();
     }
+}
 
+/// Only the three advertised family slots participate in a pairing.
+fn apply_pairing(b:&mut crate::settings::Behavior,k:u8) {
+    let (ui, code) = crate::settings::workspace::pairing(k);
+    b.ui_font = ui;
+    b.term_font = code;
+    b.typography.editor_family = code;
+    b.typography.system = Default::default();
 }
 #[cfg(test)] mod tests {
     use super::*;
+    #[test]
+    fn pairing_changes_only_the_three_advertised_faces() {
+        let mut b=crate::settings::Behavior::default();
+        b.typography.system=["One".into(),"Two".into(),"Three".into()];
+        b.ui_weight=Weight::Bold;
+        b.term_weight=Weight::Medium;
+        b.typography.editor_weight=Weight::Bold;
+        b.typography.terminal_line=1.55;
+        b.typography.ui_scale=1.15;
+        b.typography.notes_family=Family::Areal;
+        b.typography.notes_measure=104;
+        b.typography.web.families[0]="Georgia".into();
+        let mut expected=b.typography.clone();
+        expected.system=Default::default();
+        expected.editor_family=Family::Victor;
+        apply_pairing(&mut b,3);
+        assert_eq!((b.ui_font,b.term_font),(Family::Areal,Family::Victor));
+        assert_eq!((b.ui_weight,b.term_weight),(Weight::Bold,Weight::Medium));
+        assert_eq!(b.typography,expected);
+    }
     #[test] fn terminal_families_keep_fixed_columns_at_each_weight() {
         let mut fonts=nus_render::FontSystem::new();
         for family in Family::MONO {for weight in Weight::ALL {

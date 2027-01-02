@@ -70,6 +70,7 @@ mod download_peek;
 mod sidebar;
 mod pins;
 mod fonts;
+mod web_fonts;
 mod prompt;
 mod saved_commands;
 mod import_flow;
@@ -106,6 +107,7 @@ mod prompt_lsp;
 mod prompt_code;
 mod prompt_history;
 mod caret;
+mod cursor_terminal;
 mod blueprint;
 mod ports;
 mod hatch;
@@ -140,6 +142,7 @@ mod layout_file;
 mod ssh;
 mod tidy;
 mod syncui;
+mod sync_watch;
 mod me;
 mod hotkey;
 mod anim;
@@ -289,10 +292,42 @@ struct Host {
     finish: finish_work::FinishWork,
     urls_rx: std::sync::mpsc::Receiver<little::Inbound>,
     launch_acknowledged: bool,
+    profile_finished: bool,
     profile_guard: Option<nus_compat::profile::Guard>,
 }
 
 impl Host {
+    /// Save all windows before the one final profile exchange. Native quit
+    /// and a normal return from the event pump can both reach this point.
+    fn finish_profile(&mut self) {
+        if std::mem::replace(&mut self.profile_finished, true) { return; }
+        self.dock.prepare_quit();
+        // The quit shows at once: the saving, syncing and Chromium's close
+        // below can take seconds, and a window still up looks like a quit that
+        // didn't happen.
+        for a in self.apps.iter_mut() {
+            a.window.set_visible(false);
+            if let Some(h) = a.hatch.as_ref() { h.window.set_visible(false); }
+            if let Some(d) = a.menu_drawer.window.as_ref() { d.window.set_visible(false); }
+            if let Some(p) = a.pip.as_ref() { p.window.set_visible(false); }
+            if let Some(s) = a.hatch_state.shade.as_ref() { s.window.set_visible(false); }
+        }
+        let deadline = syncui::drain_for_quit(&mut self.apps);
+        for (_, title, status) in notes_session::flush_all() {
+            tracing::warn!("notes: {title} was not saved at quit: {status:?}");
+        }
+        for app in &mut self.apps {
+            app.library.flush(true);
+        }
+        // Every window's tabs go in the file: the first window's session carries the rest.
+        let others: Vec<start::Session> = self.apps.iter().skip(1).map(|a| a.session_snapshot()).collect();
+        if let Some(a) = self.apps.first_mut() {
+            a.other_sessions = others;
+            a.save_session();
+            a.sync_at_quit(deadline);
+        }
+    }
+
     /// Quitting waits for every note to be saved. One that cannot be (a
     /// full disk, a read-only folder, a conflict) holds the quit, and the
     /// window you were in says which and offers Retry and Save Copy.
@@ -330,6 +365,10 @@ impl Host {
             if a.little.as_ref().is_some_and(|l| l.window.has_focus()) { return Some((i, Target::Little)); }
             if a.hatch.as_ref().is_some_and(|h| h.window.has_focus()) { return Some((i, Target::Hatch)); }
             if a.window.has_focus() { return Some((i, Target::Main)); }
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(i) = application_menu::fullscreen_owner(&self.apps) {
+            return Some((i, Target::Main));
         }
         let i = self.focused.and_then(|id| self.app_index(id)).unwrap_or(0);
         self.apps.get(i).map(|_| (i, Target::Main))
@@ -649,11 +688,8 @@ impl ApplicationHandler<UserEvent> for Host {
         // (or the OS's) word, and nothing outlives it.
         self.release_finish_work();
         managed::shutdown(self.apps.iter_mut().filter_map(|app| app.managed.as_mut()));
-        // AppKit's native Quit can terminate inside the event pump, before
-        // main reaches its normal shutdown path.
-        self.dock.prepare_quit();
-        // So can unsaved notes' last chance: save what the disk takes.
-        let _ = notes_session::flush_all();
+        // AppKit can terminate inside the event pump, before main resumes.
+        self.finish_profile();
     }
 
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
@@ -921,10 +957,11 @@ impl ApplicationHandler<UserEvent> for Host {
         // PiP belongs to the process: replace its source, even when requested
         // by another nus window, instead of accumulating floating windows.
         let request = self.apps.iter_mut().enumerate().filter_map(|(i, a)| {
-            let (tab, right) = a.pip_request.take()?.locate(a)?;
-            a.pane_video(tab, right).map(|_| (i, tab, right))
+            a.take_ready_pip().map(|target| (i, target))
         }).last();
-        if let Some((owner,tab,right))=request.filter(|(owner,tab,right)| !self.apps[*owner].retarget_pip(*tab,*right)) {
+        if let Some((owner, target)) = request.filter(|(owner, target)| {
+            !self.apps[*owner].retarget_pip(target.tab, target.right)
+        }) {
             let mut existing=None;
             for a in &mut self.apps {
                 if let Some(p)=a.pip.take() {
@@ -954,7 +991,15 @@ impl ApplicationHandler<UserEvent> for Host {
                 }
             };
             if let Some(window)=window {
-                self.apps[owner].attach_pip(window,tab,right,previous);
+                self.apps[owner].attach_pip(window, target.tab, target.right, previous);
+            }
+        }
+        // Only the winning request may discard its fullscreen desktop, and
+        // only once its player is pinned in a working PiP window.
+        if let Some((owner, target)) = request.filter(|(_, target)| target.exit_fullscreen) {
+            let app = &mut self.apps[owner];
+            if app.refresh_pip_source() == Some((target.tab, target.right)) {
+                app.leave_video_fullscreen();
             }
         }
         debug_assert!(self.apps.iter().filter(|a|a.pip.is_some()).count()<=1,"one PiP per process");
@@ -1214,7 +1259,7 @@ impl ApplicationHandler<UserEvent> for Host {
             WindowEvent::Focused(f) => {
                 nus_pty::input_log::note(format!("focus {f}"));
                 a.focus_changed(f);
-                if f { default_browser::refresh(); }
+                if f { a.sync.schedule.resumed(crate::clock::now(), a.sync.last_auto); default_browser::refresh(); }
             },
             WindowEvent::ModifiersChanged(m) => { nus_pty::input_log::note(format!("mods {:?}", m.state())); a.modifiers(m.state()) },
             WindowEvent::Ime(winit::event::Ime::Preedit(text, _)) => {
@@ -1450,6 +1495,9 @@ fn run() -> i32 {
     };
     if !child_process {
         let launch_prefs = prefs::Prefs::load();
+        // Use the saved selection before the Dock starts its launch animation.
+        // A fresh 0.x eligibility receipt does not select Mercury.
+        crate::app_icon::select(launch_prefs.behavior.as_ref().map(|b| b.app_icon).unwrap_or_default());
         let reduced = launch_prefs.motion.unwrap_or_default().reduced();
         dock.begin_launch(reduced);
         // GNOME: the same launch on nus's dock icon, through its extension.
@@ -1468,7 +1516,6 @@ fn run() -> i32 {
         little::Claim::Primary(rx, port, tx) => (rx, port, tx),
     };
     if !background_check::enabled() {
-        mercury::observe_installation();
         protected_state::migrate(&std::env::current_dir().unwrap_or_default().join("profile"));
     }
 
@@ -1496,7 +1543,7 @@ fn run() -> i32 {
     browser_runtime::set_proxy(proxy.clone());
     if !background_check::enabled() { default_browser::init(); }
     let mut host = Host {
-        urls_rx, profile_guard, launch_acknowledged: false, proxy,
+        urls_rx, profile_guard, launch_acknowledged: false, profile_finished: false, proxy,
         apps: Vec::new(), access: Vec::new(), made: 0, focused: None,
         inbound: inbound_tx, tray: None, application_menu: None,
         work_at: None, hatch_owner: None, dock,
@@ -1536,29 +1583,8 @@ fn run() -> i32 {
         background_check::verify();
         eprintln!("NUS_SHOT_BACKGROUND_V2 passed");
     }
-    host.dock.prepare_quit();
-    // Notes unsaved when the loop ended some other way: saved now, as far
-    // as the disk allows.
-    for (_, title, status) in notes_session::flush_all() {
-        tracing::warn!("notes: {title} was not saved at quit: {status:?}");
-    }
-    // The quit shows at once: the saving, syncing and Chromium's close
-    // below can take seconds, and a window still up looks like a quit that
-    // didn't happen.
-    for a in host.apps.iter_mut() {
-        a.window.set_visible(false);
-        if let Some(h) = a.hatch.as_ref() { h.window.set_visible(false); }
-        if let Some(d) = a.menu_drawer.window.as_ref() { d.window.set_visible(false); }
-        if let Some(p) = a.pip.as_ref() { p.window.set_visible(false); }
-        if let Some(s) = a.hatch_state.shade.as_ref() { s.window.set_visible(false); }
-    }
-    // Every window's tabs go in the file: the first window's session carries the rest.
-    let others: Vec<start::Session> = host.apps.iter().skip(1).map(|a| a.session_snapshot()).collect();
-    if let Some(a) = host.apps.first_mut() {
-        a.other_sessions = others;
-        a.save_session();
-        a.sync_at_quit();
-    }
+    // Some platforms leave the pump without invoking exiting.
+    host.finish_profile();
     // Held shells: an idle prompt is let go, a running command is kept.
     // Our own shells go, with everything under them: no strays.
     for a in host.apps.iter_mut() {

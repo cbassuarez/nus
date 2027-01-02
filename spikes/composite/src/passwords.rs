@@ -17,27 +17,61 @@ use std::path::PathBuf;
 pub const JS: &str = r#"(()=>{try{
 if(window.__nusPw)return;Object.defineProperty(window,'__nusPw',{value:true});
 const send=o=>{try{nusPassword(JSON.stringify(o))}catch(_){}};
-const shown=el=>!!el&&el.getClientRects().length>0;
-const pws=()=>[...document.querySelectorAll('input[type=password]')].filter(shown);
-const userFor=pw=>{const scope=pw.form||document;let best=null;
- for(const i of scope.querySelectorAll('input')){if(i===pw||!shown(i))continue;
-  if(!/^(text|email|tel|)$/.test(i.type))continue;
-  if(i.compareDocumentPosition(pw)&Node.DOCUMENT_POSITION_FOLLOWING)best=i;}
- return best||scope.querySelector('input[autocomplete~=username]')};
+// Form-associated controls can be siblings of the form or inside an open shadow root.
+const current=()=>{let el=document.activeElement;while(el?.shadowRoot?.activeElement)el=el.shadowRoot.activeElement;return el};
+const scope=el=>el.form||el.getRootNode();
+const controls=s=>s.elements?[...s.elements]:[...s.querySelectorAll('input,select,textarea')].filter(i=>!i.form);
+const visible=el=>el.getClientRects().length&&!el.matches(':disabled')&&getComputedStyle(el).visibility==='visible';
+const fields=s=>controls(s).filter(i=>i.matches('input,select,textarea')&&visible(i));
+const passwords=s=>fields(s).filter(i=>i.type==='password');
+const tokens=i=>(i.getAttribute('autocomplete')||'').toLowerCase().split(/\s+/);
+const candidate=i=>i.tagName==='INPUT'&&/^(text|email|tel)$/.test(i.type)&&!tokens(i).includes('one-time-code');
+const userFor=pw=>{
+ const inputs=fields(scope(pw)).filter(candidate);
+ return inputs.find(i=>tokens(i).includes('username'))||
+   inputs.filter(i=>i.compareDocumentPosition(pw)&Node.DOCUMENT_POSITION_FOLLOWING).pop()||null
+};
+const set=(el,v)=>{
+ const proto=el.tagName==='TEXTAREA'?HTMLTextAreaElement.prototype:HTMLInputElement.prototype;
+ Object.getOwnPropertyDescriptor(proto,'value').set.call(el,v);
+ el.dispatchEvent(new Event('input',{bubbles:true,composed:true}));
+ el.dispatchEvent(new Event('change',{bubbles:true}))
+};
+Object.defineProperty(window,'__nusFormFields',{value:Object.freeze({current,scope,fields,passwords,userFor,tokens,set})});
 let last='';
-const capture=()=>{const f=pws().filter(p=>p.value);if(!f.length)return;
- let pw=f[0];if(f.length>1&&f[f.length-1].value===f[f.length-2].value)pw=f[f.length-1];
- const u=userFor(f[0]);const key=(u?u.value:'')+'\n'+pw.value;if(key===last)return;last=key;
- send({kind:'sent',user:u?u.value:'',pass:pw.value})};
-addEventListener('submit',capture,true);
-addEventListener('click',e=>{const t=e.target;if(t&&t.closest&&t.closest('button,input[type=submit],input[type=image],[role=button]'))capture()},true);
-addEventListener('keydown',e=>{if(e.key==='Enter'&&e.target&&e.target.tagName==='INPUT')capture()},true);
-addEventListener('pagehide',capture,true);
-const set=(el,v)=>{const d=Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value');d.set.call(el,v);
- el.dispatchEvent(new Event('input',{bubbles:true}));el.dispatchEvent(new Event('change',{bubbles:true}))};
-Object.defineProperty(window,'__nusFill',{value:(user,pass)=>{const a=document.activeElement,all=pws();
- const pw=(a&&a.form&&all.find(p=>p.form===a.form))||all[0];if(!pw)return false;
- const u=userFor(pw);if(u&&user)set(u,user);set(pw,pass);return true}});
+const capture=s=>{
+ if(!s)return;
+ const all=passwords(s).filter(p=>p.value&&!tokens(p).includes('one-time-code'));if(!all.length)return;
+ const fresh=all.filter(p=>tokens(p).includes('new-password'));
+ if(fresh.length>1&&fresh[0].value!==fresh[fresh.length-1].value)return;
+ const pw=fresh[0]||(all.length>1&&all[all.length-1].value===all[all.length-2].value?all[all.length-1]:all[0]);
+ const u=userFor(all[0])||controls(s).find(i=>candidate(i)&&tokens(i).includes('username'));
+ const user=u?u.value:'',key=user+'\n'+pw.value;if(key===last)return;last=key;
+ send({kind:'sent',user,pass:pw.value})
+};
+addEventListener('submit',e=>capture(e.composedPath()[0]),true);
+// Some single-page sign-in panels submit via a button without a form event.
+// Do not treat a visibility toggle, a different form or mere navigation as sign-in.
+addEventListener('click',e=>{
+ const b=e.composedPath().find(i=>i.matches?.('button,input[type=submit],input[type=image],[role=button]'));
+ if(!b)return;
+ const label=[b.innerText,b.value,b.getAttribute('aria-label')].filter(Boolean).join(' ');
+ if((b.form&&(b.type==='submit'||b.type==='image'))||/sign.?in|log.?in|sign.?up|register|continue|create account|save password/i.test(label))
+   capture(scope(b))
+},true);
+addEventListener('keydown',e=>{
+ const i=e.composedPath()[0];if(e.key==='Enter'&&!e.isComposing&&i?.tagName==='INPUT')capture(scope(i))
+},true);
+Object.defineProperty(window,'__nusFill',{value:(user,pass,token)=>{
+ const a=window.__nusFocused?.(token);if(!a)return false;
+ if(pass===null){if(!candidate(a)||!user)return false;set(a,user);return true}
+ const pw=a.type==='password'?a:passwords(scope(a)).find(p=>userFor(p)===a);
+ if(!pw||pw.readOnly||tokens(pw).includes('new-password'))return false;
+ const u=userFor(pw);
+ if(u&&user&&!u.readOnly&&u.value!==user)set(u,user);
+ if(window.__nusFocused(token)!==a||!pw.isConnected||scope(pw)!==scope(a)||pw.type!=='password'||pw.readOnly||!visible(pw))return false;
+ set(pw,pass);return true
+}});
 }catch(_){}})()"#;
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
@@ -56,7 +90,7 @@ pub enum Report {
     /// A field autofill knows took focus (autofill.rs): its kind, the
     /// kinds beside it, where it is in CSS px and the page's pixel ratio,
     /// and what's typed so far.
-    Focus { origin: String, context: i64, field: String, kinds: Vec<String>, rect: [f32; 4], dpr: f32, value: String },
+    Focus { origin: String, context: i64, token: i64, field: String, kinds: Vec<String>, rect: [f32; 4], dpr: f32, value: String },
     /// That field lost focus, or the page moved under it.
     Away { context: i64 },
     /// A card or address form was sent (never its security code).
@@ -83,7 +117,20 @@ pub fn store(list: &[Login]) -> std::io::Result<()> {
 
 /// Sites a password may be saved for: https, or this machine.
 pub fn savable(origin: &str) -> bool {
-    origin.starts_with("https://") || origin.starts_with("http://localhost") || origin.starts_with("http://127.0.0.1")
+    let Ok(site) = url::Url::parse(origin) else { return false };
+    if site.origin().ascii_serialization() != origin { return false; }
+    site.scheme() == "https" || (site.scheme() == "http" && match site.host() {
+        Some(url::Host::Domain("localhost")) => true,
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        _ => false,
+    })
+}
+
+/// Passwords ships as a standalone app starting with macOS 15.
+pub fn has_passwords_app() -> bool {
+    static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *AVAILABLE.get_or_init(|| cfg!(target_os = "macos") && std::path::Path::new("/System/Applications/Passwords.app").is_dir())
 }
 
 pub fn host(origin: &str) -> &str {
@@ -116,12 +163,9 @@ pub fn best<'a>(list: &'a [Login], origin: &str) -> Option<&'a Login> {
 }
 
 /// The page-side fill call, with the values as JSON string literals.
-pub fn fill_js(user: &str, pass: &str) -> String {
-    format!(
-        "window.__nusFill&&window.__nusFill({},{})",
-        serde_json::Value::String(user.into()),
-        serde_json::Value::String(pass.into())
-    )
+pub fn fill_js(user: &str, pass: Option<&str>, token: i64) -> String {
+    format!("window.__nusFill&&window.__nusFill({},{},{token})",
+        serde_json::json!(user), serde_json::json!(pass))
 }
 
 #[cfg(test)]
@@ -146,7 +190,12 @@ mod tests {
         assert!(savable("https://a.test"));
         assert!(savable("http://localhost:3000"));
         assert!(!savable("http://a.test"));
-        assert_eq!(fill_js("a\"b", "c'</script>"), r#"window.__nusFill&&window.__nusFill("a\"b","c'</script>")"#);
+        assert!(savable("http://[::1]:9000"));
+        assert!(!savable("http://localhost.example"));
+        assert!(!savable("http://127.0.0.1.example"));
+        assert!(!savable("https://example.test/another"));
+        assert_eq!(fill_js("a\"b", Some("c'</script>"), 8), r#"window.__nusFill&&window.__nusFill("a\"b","c'</script>",8)"#);
+        assert_eq!(fill_js("user", None, 3), r#"window.__nusFill&&window.__nusFill("user",null,3)"#);
     }
 }
 
@@ -168,16 +217,18 @@ impl crate::app::App {
         for tab in &self.tabs {
             for (right, pane) in std::iter::once((false, &tab.left)).chain(tab.right.as_ref().map(|p| (true, p))) {
                 if let crate::app::Pane::Web(w) = pane {
-                    for r in std::mem::take(&mut w.tab.shared.borrow_mut().passwords) {
-                        reports.push((tab.id, right, r));
+                    let pending = std::mem::take(&mut w.tab.shared.borrow_mut().passwords);
+                    if w.container == crate::containers::ASSISTANT || self.tabs.get(self.active).map(|t| t.id) != Some(tab.id)
+                        || (tab.focus_right && tab.right.is_some()) != right {
+                        continue;
                     }
+                    reports.extend(pending.into_iter().map(|r| (tab.id, right, r)));
                 }
             }
         }
         if reports.is_empty() {
             return;
         }
-        let list = load();
         use crate::toast::Act;
         use nus_render::text::icons;
         for (tab, right, report) in reports {
@@ -186,7 +237,7 @@ impl crate::app::App {
                     if !savable(&origin) {
                         continue;
                     }
-                    let Some(update) = offer(&list, &origin, &user, &pass) else { continue };
+                    let Some(update) = offer(&load(), &origin, &user, &pass) else { continue };
                     let who = if user.is_empty() { host(&origin).to_string() } else { format!("{user} · {}", host(&origin)) };
                     let words = if update { "Update Password?" } else { "Save Password?" };
                     self.passwords.save = Some((origin, user, pass));
@@ -204,6 +255,15 @@ impl crate::app::App {
         match store(&list) {
             Ok(()) => self.toast(nus_render::text::icons::CHECK, "Password Saved", host(&origin).to_string(), None),
             Err(e) => self.toast_problem("Could Not Save Password", e.to_string(), None),
+        }
+    }
+
+    /// An explicit handoff only. Do not send the site, account or field to Apple.
+    pub(crate) fn open_passwords(&mut self) {
+        if !has_passwords_app() || crate::private::enabled() || crate::background_check::enabled()
+            || std::env::var_os("NUS_SHOT").is_some() { return; }
+        if !nus_compat::command("/usr/bin/open").args(["-b", "com.apple.Passwords"]).status().is_ok_and(|status| status.success()) {
+            self.toast_problem("Could Not Open Passwords", "Open Passwords from Applications.", None);
         }
     }
 

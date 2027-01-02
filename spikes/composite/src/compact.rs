@@ -38,14 +38,12 @@ impl App {
     }
 
     /// The compact column: window square, NEW TAB, icon rows, settings.
-    pub(crate) fn draw_sidebar_compact(&mut self, scene: &mut Scene) {
+    pub(crate) fn draw_sidebar_compact(&mut self, scene: &mut Scene, g: &crate::app::SidebarGeom) -> Option<Rect> {
         let t = self.theme.clone();
         let ink = t.ink;
         let sb = self.sidebar_rect();
         let (mx, my) = self.mouse;
         self.side_hits.clear();
-        self.settle_sidebar_scroll();
-        let g = self.sidebar_geometry();
         let isz = self.px(16.0);
         let cx = sb.x + ((sb.w - isz) / 2.0).round();
         let row = self.px(40.0);
@@ -65,7 +63,7 @@ impl App {
         scene.hline(sb.x, sb.y + COMPACT_HEAD * self.scale - self.px(m::STRUCTURE), sb.w, self.px(m::STRUCTURE), ink);
         if self.side_page==crate::files::SidePage::Files {
             self.draw_tree(scene,sb,sb.y+self.px(COMPACT_HEAD),g.foot_y);
-            self.draw_responsive_footer(scene,sb,g.foot_y);self.draw_sidebar_menus(scene,sb);return;
+            self.draw_responsive_footer(scene,sb,g.foot_y);self.draw_sidebar_menus(scene,sb);return None;
         }
         self.draw_pins(scene,sb);
         // Pinned tabs first, as a block.
@@ -77,7 +75,7 @@ impl App {
             let cell = Rect::new(sb.x, py, sb.w, pin_h);
             // A pinned tile stays in its cell: previews are taller than icons.
             scene.layer(Some(cell));
-            let active = i == self.active;
+            let active = i == self.active && self.settings_view.is_none();
             if active {
                 scene.rect(cell, ink);
             } else if cell.contains(mx, my) {
@@ -99,18 +97,19 @@ impl App {
             let Some(cell) = (if h < 1.0 { None } else { g.clip(sb, y, h) }) else { continue };
             scene.layer(Some(cell));
             let tab = &tabs[i];
-            let active = i == self.active;
+            let active = i == self.active && self.settings_view.is_none();
             let hovered = cell.contains(mx, my);
             let selected = self.selected.contains(&i);
             if active {
-                scene.rect(cell, crate::surface::mix(self.paper(), ink, t.tint[3]));
+                self.draw_index_outline(scene, Rect::new(sb.x, y, sb.w, h));
             } else if hovered {
                 scene.rect(cell, t.tint);
             }
-            // The signal bar on the left: active, or selected.
-            if active || selected {
+            // A held selection stays distinct from the active outline.
+            if selected && !active {
                 let s = tab.look.signal.unwrap_or(self.surface.signal);
-                scene.rect(Rect::new(sb.x, y, self.px(3.0), h), if selected && !active { s } else { s });
+                let x = if self.sidebar_right() { sb.right() - self.px(3.0) } else { sb.x };
+                scene.rect(Rect::new(x, y, self.px(3.0), h), s);
             }
             // Depth nudges the icon right a touch, so stacks read.
             let depth = crate::app::depth_of(&tabs, i).min(3) as f32;
@@ -126,14 +125,14 @@ impl App {
             if hovered {
                 let d = self.px(11.0);
                 let cr = Rect::new(cell.right() - d - self.px(3.0), y + self.px(3.0), d, d);
-                let reach = crate::touch::grown(cr, self.px(5.0));
+                let reach = crate::touch::grown(cr, self.px(5.0)).intersect(&cell);
                 let hot = reach.contains(mx, my);
                 if hot {
                     // A square under it, so the mark reads as a target.
                     scene.rect(crate::touch::grown(cr, self.px(3.0)), crate::surface::mix(self.paper(), ink, 0.14));
                 }
                 self.fonts.draw_icon(scene, icons::CLOSE, d, cr.x, cr.y, if hot { ink } else { crate::app::fade(ink, 0.6) });
-                self.side_hits.push((reach, SideHit::Close(i)));
+                if reach.h > 0.0 { self.side_hits.push((reach, SideHit::Close(i))); }
             } else if self.tab_state_on() && self.tab_cell(tab).rank() > crate::tab_state::Cell::Idle.rank() {
                 // The state cell, as a mark on the icon's corner (tab_state.rs).
                 let c = self.tab_cell(tab);
@@ -154,6 +153,7 @@ impl App {
         self.tabs = tabs;
         self.compact_tip = tip;
         self.draw_sidebar_menus(scene, sb);
+        g.opening(sb, self.active)
     }
 
     /// Offer the visible row to the shared tooltip controller; it is drawn
@@ -184,12 +184,13 @@ impl App {
             return;
         }
         let (main, other) = tab.panes();
-        self.draw_pane_icon(scene, main, x, y, isz, color, None);
+        let clip = scene.clip();
+        self.draw_pane_icon(scene, main, x, y, isz, color, clip);
         if let Some(o) = other {
             let bsz = self.px(8.0);
             let br = Rect::new(x + isz - bsz + self.px(2.0), y + isz - bsz + self.px(2.0), bsz, bsz);
             scene.rect(Rect::new(br.x - self.px(1.5), br.y - self.px(1.5), bsz + self.px(3.0), bsz + self.px(3.0)), self.paper());
-            self.draw_pane_icon(scene, o, br.x, br.y, bsz, color, None);
+            self.draw_pane_icon(scene, o, br.x, br.y, bsz, color, clip);
         }
     }
 }

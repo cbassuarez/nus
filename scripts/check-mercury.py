@@ -31,12 +31,21 @@ def run(name, steps, *, reduced=False, width=1100, height=900, onboarding=False,
     if not reuse:
         for marker in ['mercury.json', 'mercury-closed.json', 'onboarded', 'me.json']:
             (profile / marker).unlink(missing_ok=True)
+        if name not in ("navigation", "onboarding"):
+            # Exercise an eligible returning user even on builds after 0.x.
+            receipt = {"version": "0.0.3"}
+            if name == "legacy":
+                receipt["claimed_at"] = 1_750_000_000
+            (profile / "mercury.json").write_text(json.dumps(receipt))
         if not onboarding:
             (profile / 'onboarded').write_text('skip')
             (profile / 'me.json').write_text(json.dumps({'name': 'Mercury Review', 'face': 'Initial', 'created': '2026-09-22'}))
+        behavior = {'splash': 'None', 'update_checks': False}
+        if name == "legacy":
+            behavior["app_icon"] = "Automatic"
         (profile / 'settings.json').write_text(json.dumps({
             'window_rect': [70, 70, width, height], 'motion': {'register': 0.5, 'reduce': reduced},
-            'behavior': {'splash': 'None', 'update_checks': False},
+            'behavior': behavior,
         }))
     script = directory / 'check.shot'
     script.write_text(f'wait 1400\nwindow {width} {height}\nwait 200\n' + steps + '\n')
@@ -60,22 +69,64 @@ def same(name, a, b):
     return ImageChops.difference(a, b).getbbox() is None
 
 
-open_settings = 'looktab 5\nwait 250\nsettingseek Mercury\nwait 180\n'
-claim = open_settings + 'shot settings-claim\nwait 850\nshot settings-liquid-next\nsettingclick Mercury\n'
+def check_fresh(profile):
+    version = json.loads((profile / "compatibility.json").read_text())["version"]
+    receipt = profile / "mercury.json"
+    if version.removeprefix("v").startswith("0."):
+        assert json.loads(receipt.read_text()) == {"version": version}
+    else:
+        assert not receipt.exists(), "A new profile earned Mercury after 0.x"
+
+
+open_settings = 'looktab 5\nwait 250\nsettingseek AppIcon(Mercury)\nwait 180\n'
+select = ('asserticon Newsreader\nmercurycheck\n' + open_settings +
+          'shot settings-standard\niconchoose Mercury\nwait 350\nasserticon Mercury\n'
+          'mercurystate absent\nsettingseek Mercury\nsettingclick Mercury\n')
 
 try:
-    navigation = run('navigation', '''looktab 0
+    navigation = run('navigation', '''asserticon Newsreader
+looktab 0
 wait 200
 settingseek LookTab(5)
 settingclick LookTab(5)
 wait 200
 settingsbounds
 shot app-icon-tab
-settingseek Mercury
-wait 100
-shot app-icon-card''')
-    assert not (navigation / 'mercury.json').exists(), 'Navigating to App icon claimed the award'
-    profile = run('animated', claim + '''wait 900
+settingseek IconKit
+asserticonkit
+asserticon Newsreader
+mercurystate absent''')
+    check_fresh(navigation)
+    # Automatic represented a prior explicit choice only for claimed profiles.
+    legacy = run('legacy', '''asserticon Mercury
+mercurycheck
+looktab 5
+wait 300
+settingseek IconMenu
+iconmenu
+wait 300
+settingseek IconFace(Plex)
+wait 250
+iconchoose Plex
+wait 350
+asserticon Plex
+settingseek AppIcon(Mercury)
+iconchoose Mercury
+wait 350
+asserticon Mercury
+mercurystate absent
+settingseek IconMenu
+iconmenu
+wait 300
+settingseek IconFace(Plex)
+wait 250
+iconchoose Plex
+wait 350
+asserticon Plex''')
+    run('legacy', 'asserticon Plex\nmercurycheck', reuse=True)
+    assert json.loads((legacy / 'mercury.json').read_text()) == {
+        'version': '0.0.3', 'claimed_at': 1_750_000_000}
+    profile = run('animated', select + '''wait 900
 shot arrival
 wait 1700
 shot earned
@@ -96,17 +147,17 @@ wait 150
 mercurystate closed
 shot settings-earned
 mercurycheck
-''' + f'mercuryexport {root / "icons"}\n' + '''settingclick Mercury
+''' + f'mercuryexport {root / "icons"}\n' + '''settingseek Mercury
+settingclick Mercury
 wait 250
 mercurypresentationcheck
 mercurycontinue
 mercurystate closed
 wait 4200''')
     switching = root / 'animated' / 'dock'
-    assert len(list(switching.glob('*mercury-shell-base.tiff'))) >= 2, 'Claim and replay must each run a shell over the current icon'
-    assert len(list(switching.glob('*mercury-intro-0.tiff'))) >= 2, 'Claim/replay skipped the construction loop'
+    assert len(list(switching.glob('*mercury-shell-base.tiff'))) >= 2, 'Selection and replay must each run a shell over the current icon'
+    assert len(list(switching.glob('*mercury-intro-0.tiff'))) >= 2, 'Selection/replay skipped the construction loop'
     assert not same('animated', 'earned', 'liquid-next'), 'Liquid motion did not change the rendered image'
-    assert not same('animated', 'settings-claim', 'settings-liquid-next'), 'Settings Mercury card is static'
     a = Image.open(root / 'animated/screens/earned-paper.png').convert('RGB').crop((380, 150, 730, 450))
     b = Image.open(root / 'animated/screens/liquid-next-paper.png').convert('RGB').crop((380, 150, 730, 450))
     from PIL import ImageStat
@@ -116,12 +167,12 @@ wait 4200''')
         return sum(max(p) < 180 for p in im.get_flattened_data())
     assert dark_pixels('hover-trail') > dark_pixels('hover-cleared') + 100, 'Dither trail did not appear and dissolve'
     receipt = (profile / 'mercury.json').read_bytes()
-    run('animated', 'mercurycheck\n' + open_settings + 'wait 5000\nshot settings-relaunch', reuse=True)
+    run('animated', 'mercurycheck\nasserticon Mercury\n' + open_settings + 'wait 5000\nshot settings-relaunch', reuse=True)
     assert (profile / 'mercury.json').read_bytes() == receipt
     dock = root / 'animated' / 'dock'
     assert not list(dock.glob('*mercury-liquid*.tiff')), 'Dock must not animate after construction'
     settled = sorted(dock.glob('*mercury-still.tiff'))
-    assert len(settled) >= 3, 'Claim, replay and relaunch did not settle'
+    assert len(settled) >= 3, 'Selection, replay and relaunch did not settle'
     def native_image(path):
         png = path.with_suffix('.png')
         subprocess.run(['/usr/bin/sips', '-s', 'format', 'png', str(path), '--out', str(png)], check=True, stdout=subprocess.DEVNULL)
@@ -129,7 +180,7 @@ wait 4200''')
     first = native_image(settled[0])
     assert all(not ImageChops.difference(first, native_image(p)).getbbox() for p in settled[1:]), 'Settled Dock artwork changed'
     bases = sorted(dock.glob('*mercury-shell-base.tiff'))
-    assert len(bases) >= 3, 'Claim, replay and launch must each retain the current icon as a shell base'
+    assert len(bases) >= 3, 'Selection, replay and launch must each retain the current icon as a shell base'
     first_base = native_image(bases[0])
     first_overlay = native_image(sorted(dock.glob('*mercury-intro-0.tiff'))[0])
     if first_base.size != first_overlay.size:
@@ -139,7 +190,7 @@ wait 4200''')
     assert solid and sum(overlay_alpha[i] > 240 for i in solid) / len(solid) > 0.98, 'Incoming shell erased the underlying icon'
 
 
-    run('reduced', claim + '''wait 100
+    run('reduced', select + '''wait 100
 mercurypresentationcheck
 shot reduced-a
 wait 700
@@ -148,7 +199,7 @@ key enter
 mercurystate closed''', reduced=True)
     assert same('reduced', 'reduced-a', 'reduced-b'), 'Reduced motion must be completely still'
 
-    run('narrow', claim + '''wait 2400
+    run('narrow', select + '''wait 2400
 mercurypresentationcheck
 shot narrow-modal
 key escape
@@ -157,7 +208,7 @@ mercurystate closed
 settingsbounds
 shot narrow-settings''', width=480, height=640)
 
-    run('short', claim + '''wait 2400
+    run('short', select + '''wait 2400
 mercurypresentationcheck
 shot short-modal
 key escape
@@ -170,9 +221,12 @@ welcome
 wait 100
 mercurystate absent
 shot welcome''', onboarding=True)
-    assert not (root / 'onboarding' / 'profile' / 'mercury.json').exists()
+    check_fresh(root / 'onboarding' / 'profile')
     if os.environ.get('NUS_MERCURY_RECORD') == '1':
-        run('film', open_settings + '''record mercury-reveal 8
+        run('film', open_settings + '''iconchoose Mercury
+wait 350
+settingseek Mercury
+record mercury-reveal 8
 at 0.0 settingclick Mercury
 at 3.0 hover 65 72
 at 3.15 hover 105 92
@@ -192,4 +246,4 @@ finally:
                         'dev.nus.local-state.v1', '-a', marker.read_text()],
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
 
-print('Mercury: Settings claim/replay, native Dock, animation, reduced motion, bounds, persistence and onboarding isolation passed.', flush=True)
+print('Mercury: Settings selection/replay, native Dock, animation, reduced motion, bounds, persistence and onboarding isolation passed.', flush=True)

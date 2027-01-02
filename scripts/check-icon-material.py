@@ -32,12 +32,18 @@ def run(name, steps):
     return evidence
 
 
-steps = ["looktab 5", "wait 700", "settingsscroll 300", "wait 200", "shot regular-choices"]
+def choose(face):
+    variant = {"Plex Italic": "PlexItalic", "Rubik Mono": "Rubik"}.get(face, face)
+    return ["settingseek IconMenu", "iconmenu", "wait 300", f"settingseek IconFace({variant})",
+            "wait 250", f"iconchoose {face}", "wait 450", f"asserticon {face}"]
+
+
+steps = ["asserticon Newsreader", "looktab 5", "wait 700", "settingseek IconMenu", "shot regular-choices"]
 for face, slug in zip(faces, slugs):
-    steps += [f"iconchoose {face}", "wait 450", f"asserticon {face}", f"shot chosen-{slug}"]
+    steps += choose(face) + [f"shot chosen-{slug}"]
 for family in ("nord", "dracula", "broadsheet"):
     steps += [f"theme {family}", "wait 1100", f"shot signal-{family}"]
-steps += ["iconchoose Plex", "wait 500", "asserticon Plex"]
+steps += choose("Plex")
 evidence = run("selection", "\n".join(steps))
 rows = [json.loads(line) for line in (evidence / "dock/events.jsonl").read_text().splitlines()]
 frames = [row for row in rows if row["event"] == "frame"]
@@ -58,8 +64,15 @@ for face, result in zip(faces, json.loads(decoded.stdout)):
     assert result["opaque_rgb_mean_error"] < 1 and result["opaque_rgb_p95_error"] <= 2 and result["alpha_max_error"] <= 1, (face, result)
     comparisons.append({"face": face, **result})
 assert json.loads((profile / "settings.json").read_text())["behavior"]["app_icon"] == "Plex"
-relaunch = run("relaunch", "asserticon Plex\nlooktab 5\nwait 800\nsettingsscroll 300\nwait 200\nshot persisted-plex\nappearance ink\nwait 700\nasserticon Plex\nshot regular-ink")
-assert not (profile / "mercury.json").exists(), "Regular icon selection claimed Mercury"
+version = json.loads((profile / "compatibility.json").read_text())["version"]
+receipt = profile / "mercury.json"
+if version.removeprefix("v").startswith("0."):
+    assert json.loads(receipt.read_text()) == {"version": version}
+else:
+    assert not receipt.exists(), "A fresh 1.x or newer profile earned Mercury"
+saved = receipt.read_bytes() if receipt.exists() else None
+relaunch = run("relaunch", "asserticon Plex\nlooktab 5\nwait 800\nsettingseek IconMenu\nwait 200\nshot persisted-plex\nappearance ink\nwait 700\nasserticon Plex\nshot regular-ink")
+assert (receipt.read_bytes() if receipt.exists() else None) == saved, "Standard selection changed eligibility"
 summary = {"passed": True, "faces": faces, "colors": sorted(colors), "readback": comparisons, "persistence": "Plex retained on relaunch and appearance change", "evidence": str(root)}
 (root / "validation.json").write_text(json.dumps(summary, indent=2) + "\n")
 print(json.dumps(summary, indent=2), flush=True)

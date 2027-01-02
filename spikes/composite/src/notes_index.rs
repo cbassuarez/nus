@@ -103,6 +103,31 @@ pub fn lookup_command(home_id: &str, command: &str) -> String {
     format!("cmd:{home_id}:{}", command.trim())
 }
 
+// Both creation and reindexing can replace rows. On macOS the bundled
+// SQLite crashed while compiling row-trigger programs for this DELETE,
+// even before it could find a matching note. Keep the dependent writes in
+// one transaction and retain FK checks without generating cascade triggers.
+fn remove_documents(
+    tx: &rusqlite::Transaction<'_>,
+    predicate: &'static str,
+    bindings: &[&dyn rusqlite::ToSql],
+) -> rusqlite::Result<()> {
+    // External-content FTS needs the exact old values before their removal.
+    tx.execute(&format!(
+        "INSERT INTO note_fts(note_fts, rowid, title, body, tags_text, source_text)
+         SELECT 'delete', row_id, title, body, tags_text, source_text
+         FROM note_document WHERE {predicate}"
+    ), bindings)?;
+    for table in ["note_source", "note_tag", "note_literal", "note_lookup"] {
+        tx.execute(&format!(
+            "DELETE FROM {table} WHERE (home_id, note_id) IN
+             (SELECT home_id, note_id FROM note_document WHERE {predicate})"
+        ), bindings)?;
+    }
+    tx.execute(&format!("DELETE FROM note_document WHERE {predicate}"), bindings)?;
+    Ok(())
+}
+
 impl Index {
     pub fn open() -> rusqlite::Result<Index> {
         let conn = Connection::open_in_memory()?;
@@ -129,7 +154,7 @@ impl Index {
         let locator = path.to_string_lossy().into_owned();
         let note_id = doc.id().map(str::to_string).unwrap_or_else(|| crate::notes_store::legacy_id(&home.id, path));
         let tx = self.conn.transaction()?;
-        tx.execute("DELETE FROM note_document WHERE home_id = ?1 AND (locator = ?2 OR note_id = ?3)", params![home.id, locator, note_id])?;
+        remove_documents(&tx, "home_id = ?1 AND (locator = ?2 OR note_id = ?3)", params![home.id, locator, note_id])?;
         let (body, complete) = if doc.body.len() > model::MAX_INDEXED {
             let mut end = model::MAX_INDEXED;
             while !doc.body.is_char_boundary(end) {
@@ -146,6 +171,11 @@ impl Index {
             "INSERT INTO note_document(note_id, home_id, scope, locator, content_sha256, document_revision, generation, title, body, tags_text, source_text, modified_ms, deleted, filed, index_complete)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
             params![note_id, home.id, scope_word(home.scope), locator, sha, doc.revision().max(1) as i64, self.generation as i64, doc.title(), body, tags.join(" "), source_text, (modified * 1000) as i64, doc.deleted_at().is_some() as i64, doc.filed() as i64, complete as i64],
+        )?;
+        tx.execute(
+            "INSERT INTO note_fts(rowid, title, body, tags_text, source_text)
+             SELECT row_id, title, body, tags_text, source_text FROM note_document WHERE row_id = ?1",
+            params![tx.last_insert_rowid()],
         )?;
         for t in &tags {
             tx.execute("INSERT OR IGNORE INTO note_tag VALUES (?1, ?2, ?3, ?4)", params![home.id, note_id, t, t.to_lowercase()])?;
@@ -195,14 +225,18 @@ impl Index {
     }
 
     pub fn remove_path(&mut self, home_id: &str, path: &Path) -> rusqlite::Result<()> {
-        self.conn.execute("DELETE FROM note_document WHERE home_id = ?1 AND locator = ?2", params![home_id, path.to_string_lossy()])?;
+        let tx = self.conn.transaction()?;
+        remove_documents(&tx, "home_id = ?1 AND locator = ?2", params![home_id, path.to_string_lossy()])?;
+        tx.commit()?;
         self.generation += 1;
         Ok(())
     }
 
     /// Forget a home entirely (a locked vault's, a project that went).
     pub fn clear_home(&mut self, home_id: &str) -> rusqlite::Result<()> {
-        self.conn.execute("DELETE FROM note_document WHERE home_id = ?1", params![home_id])?;
+        let tx = self.conn.transaction()?;
+        remove_documents(&tx, "home_id = ?1", params![home_id])?;
+        tx.commit()?;
         self.homes.remove(home_id);
         self.generation += 1;
         Ok(())
@@ -869,6 +903,44 @@ mod tests {
         assert_eq!(ids(&find(&i, "source:web")), vec!["2"]);
         assert!(i.search(&query::parse("color:red"), None, 9).is_err());
         let _ = (p, f);
+    }
+
+    #[test]
+    fn notes_enter_indexes_an_empty_note_and_subsequent_edits_on_the_worker() {
+        let mut i = Index::open().unwrap();
+        std::thread::spawn(move || {
+            let p = home("a", Scope::Personal, "personal");
+            let path = p.root.join("new.md");
+            let sha = "1".repeat(64);
+            // Notes → Enter saves a blank note. A scan and save can both see it.
+            for (revision, text) in ["", "", "observatory", ""].into_iter().enumerate() {
+                let d = doc("1", "", text);
+                i.put(&p, &path, &d, &sha, revision as u64).unwrap();
+                assert_eq!(i.paths(&p.id), vec![path.clone()]);
+                assert_eq!(find(&i, "observatory").len(), usize::from(!text.is_empty()));
+            }
+            i.remove_path(&p.id, &path).unwrap();
+            assert!(i.paths(&p.id).is_empty());
+            i.conn.execute("INSERT INTO note_fts(note_fts, rank) VALUES('integrity-check', 1)", []).unwrap();
+            // No row programs, including implicit ON DELETE CASCADE triggers.
+            let mut stmt = i.conn.prepare("EXPLAIN DELETE FROM note_document WHERE home_id = ?1 AND (locator = ?2 OR note_id = ?3)").unwrap();
+            let mut rows = stmt.query(params![p.id, path.to_string_lossy(), "1".repeat(32)]).unwrap();
+            while let Some(row) = rows.next().unwrap() {
+                assert_ne!(row.get::<_, String>(1).unwrap(), "Program");
+            }
+        }).join().unwrap();
+    }
+
+    #[test]
+    fn failed_replacement_preserves_the_original_search_and_metadata() {
+        let (mut i, p, _) = fixture();
+        let mut broken = doc("1", "", "discarded");
+        broken.set_tags(&["different".into()]);
+        assert!(i.put(&p, Path::new("/n/personal/1.md"), &broken, "bad hash", 99).is_err());
+        assert_eq!(ids(&find(&i, "quartz")), ["1"]);
+        assert_eq!(ids(&find(&i, "tag:research")), ["1"]);
+        assert!(find(&i, "discarded").is_empty());
+        i.conn.execute("INSERT INTO note_fts(note_fts, rank) VALUES('integrity-check', 1)", []).unwrap();
     }
 
     #[test]

@@ -8,7 +8,7 @@ use crate::app::App;
 use crate::fonts::{Family as FontFamily, Weight};
 use crate::settings::{Behavior, Blink, CursorColor, CursorMotion, CursorPrefs, CursorShapePref};
 use crate::shell_colors::ShellTint;
-use crate::surface::{Surface, TextureKind, TextureOn};
+use crate::surface::Surface;
 use crate::theme_edit::ThemeEdit;
 #[cfg(test)]
 use nus_render::theme::hex;
@@ -53,11 +53,6 @@ fn configure(
     surface.signal = blueprint.surface.signal;
     surface.base = None;
     surface.tint = 0.0;
-    surface.texture_kind = TextureKind::None;
-    surface.texture = 0.0;
-    surface.texture_scale = 5.0;
-    surface.texture_on = TextureOn::Panes;
-    surface.texture_motion = false;
 }
 
 /// Data-only startup defaults. Keep deserialization defaults unchanged so
@@ -136,11 +131,7 @@ mod tests {
         assert_eq!(cursor.motion, CursorMotion::Glide);
         assert_eq!(cursor.blink, Blink::Never);
         assert_eq!(cursor.color, CursorColor::Theme);
-        assert_eq!(surface.texture_kind, TextureKind::None);
-        assert_eq!(surface.texture, 0.0);
-        assert_eq!(surface.texture_scale, 5.0);
-        assert_eq!(surface.texture_on, TextureOn::Panes);
-        assert!(!surface.texture_motion);
+
         for (mode, paper, ink, caret) in [
             (Mode::Paper, 0x1f5fbf, 0xffffff, 0xffffff),
             (Mode::Ink, 0x1f5fbf, 0xffffff, 0xffffff),
@@ -222,16 +213,7 @@ mod tests {
 
         let mut expected_surface = before_surface;
         let actual_surface = serde_json::to_value(&surface).unwrap();
-        for field in [
-            "signal",
-            "base",
-            "tint",
-            "texture_kind",
-            "texture",
-            "texture_scale",
-            "texture_on",
-            "texture_motion",
-        ] {
+        for field in ["signal", "base", "tint"] {
             expected_surface[field] = actual_surface[field].clone();
         }
         assert_eq!(actual_surface, expected_surface);

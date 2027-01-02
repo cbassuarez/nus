@@ -1,5 +1,6 @@
 //! Deep controls for assistants, typography and the shared prompt, in nus's native settings.
 use super::*;
+use super::type_studio::Metric;
 use crate::connections::{Connection as RouteEntry, Directory, Editor as ConnectionEditor, Kind as ConnectionKind, Part};
 use crate::{
     assistants::{self, Field},
@@ -198,7 +199,7 @@ pub fn label(h: Hit) -> String {
     }
 }
 // Keep the samples and the command that applies a pairing on one source of truth.
-const PAIRINGS: [(&str, Family, Family); 4] = [
+pub(super) const PAIRINGS: [(&str, Family, Family); 4] = [
     ("Classic", Family::Plex, Family::Plex),
     ("Clear", Family::Areal, Family::JetBrains),
     ("Areal", Family::ArealSemiMono, Family::ArealMono),
@@ -210,34 +211,8 @@ pub(crate) fn pairing(index: u8) -> (Family, Family) {
     (ui, code)
 }
 
-enum Specimen {
-    Pair(u8),
-    Face(u8, Family),
-    Weight(u8, Weight),
-}
-
-fn specimen(hit: super::Hit) -> Option<Specimen> {
-    use super::Hit as H;
-    Some(match hit {
-        H::Workspace(Hit::Pairing(k)) => Specimen::Pair(k),
-        H::UiFont(f) => Specimen::Face(0, f),
-        H::TermFont(f) => Specimen::Face(1, f),
-        H::Workspace(Hit::EditorFont(f)) => Specimen::Face(2, f),
-        H::Workspace(Hit::NotesFont(f)) => Specimen::Face(3, f),
-        H::UiWeight(w) => Specimen::Weight(0, w),
-        H::TermWeight(w) => Specimen::Weight(1, w),
-        H::Workspace(Hit::EditorWeight(w)) => Specimen::Weight(2, w),
-        H::Workspace(Hit::NotesWeight(w)) => Specimen::Weight(3, w),
-        _ => return None,
-    })
-}
-
-pub(super) fn is_studio_font(hit: super::Hit) -> bool {
-    specimen(hit).is_some()
-}
-
 impl App {
-    fn role_font(&self, role: u8) -> (Family, Weight) {
+    pub(super) fn role_font(&self, role: u8) -> (Family, Weight) {
         let b = &self.behavior;
         let c = &b.typography;
         match role {
@@ -248,176 +223,6 @@ impl App {
         }
     }
 
-    // Four and six face strips break into even rows. The same geometry drives
-    // scrolling, clipping, pointer targets and the specimens themselves.
-    fn font_grid(&self, items: &[(String, super::Hit, bool)], w: f32) -> (usize, f32, f32) {
-        let (min, height) = match items.first().and_then(|item| specimen(item.1)) {
-            Some(Specimen::Pair(_)) => (156.0, 76.0),
-            Some(Specimen::Weight(..)) => (111.0, 38.0),
-            _ => (170.0, 74.0),
-        };
-        let gap = self.px(8.0);
-        let cols = (1..=items.len())
-            .rev()
-            .find(|&n| items.len() % n == 0 && n as f32 * (self.px(min) + gap) <= w + gap)
-            .unwrap_or(1);
-        (cols, self.px(height), gap)
-    }
-
-    pub(super) fn studio_fonts_height(&self, items: &[(String, super::Hit, bool)], w: f32) -> f32 {
-        let (cols, h, gap) = self.font_grid(items, w);
-        items.len().div_ceil(cols) as f32 * (h + gap) + self.px(8.0)
-    }
-
-    pub(super) fn draw_studio_fonts(
-        &mut self,
-        scene: &mut Scene,
-        r: Rect,
-        items: Vec<(String, super::Hit, bool)>,
-    ) {
-        let (cols, h, gap) = self.font_grid(&items, r.w);
-        let pitch = (r.w + gap) / cols as f32;
-        let ink = self.theme.ink;
-        let pad = self.px(12.0);
-        for (i, (name, hit, on)) in items.into_iter().enumerate() {
-            let x = r.x + ((i % cols) as f32 * pitch).round();
-            let y = r.y + (i / cols) as f32 * (h + gap);
-            let right = r.x + ((i % cols + 1) as f32 * pitch).round() - gap;
-            let card = Rect::new(x, y, right - x, h);
-            let visible = scene.clip().map_or(card, |clip| card.intersect(&clip));
-            if visible.h <= 0.0 || visible.w <= 0.0 {
-                continue;
-            }
-            let Some(kind) = specimen(hit) else {
-                continue;
-            };
-            self.settings_hits.push((card, hit));
-            let key = hover_key(&format!("specimen:{hit:?}"), i);
-            let hover = self.studio_hover(scene, card, key);
-            let color = if on { self.on_fill(ink) } else { ink };
-            if on {
-                scene.rect(card, ink);
-            } else {
-                scene.rect(card, fade(ink, 0.025 + 0.06 * hover));
-                scene.outline(card, self.px(1.0), fade(ink, 0.27 + 0.55 * hover));
-                if hover > 0.0 {
-                    scene.hline(
-                        x,
-                        card.bottom() - self.px(2.0),
-                        card.w * hover,
-                        self.px(2.0),
-                        ink,
-                    );
-                }
-            }
-
-            let style = Style {
-                color,
-                tracking: 0.0,
-                ..self.ui()
-            };
-            let width = (card.w - 2.0 * pad).max(1.0);
-            match kind {
-                Specimen::Pair(index) => {
-                    let (ui, code) = pairing(index);
-                    let title = Style {
-                        font: self.font_face(ui, Weight::Regular, ""),
-                        px: self.px(22.0),
-                        ..style
-                    };
-                    let sample = Style {
-                        font: self.font_face(code, Weight::Regular, ""),
-                        px: self.px(15.0),
-                        ..style
-                    };
-                    self.fonts.draw(
-                        scene,
-                        title,
-                        x + pad,
-                        y + self.px(31.0),
-                        &self.fit(title, name, width),
-                    );
-                    self.fonts
-                        .draw(scene, sample, x + pad, y + self.px(59.0), &self.fit(sample, "fn main() {}", width));
-                    if visible.contains(self.mouse.0, self.mouse.1) {
-                        self.offer_tip(
-                            key,
-                            visible,
-                            format!(
-                                "Interface · {}\nTerminal and editor · {}",
-                                ui.name(),
-                                code.name()
-                            ),
-                        );
-                    }
-                }
-                Specimen::Face(role, family) => {
-                    let (_, weight) = self.role_font(role);
-                    let face = Style {
-                        font: self.font_face(family, weight, ""),
-                        px: self.px(23.0),
-                        ..style
-                    };
-                    let sample = if self.fonts.measure(face, "Aa 0O 1lI") <= width - self.px(18.0) {
-                        "Aa 0O 1lI"
-                    } else {
-                        "Aa 0O"
-                    };
-                    self.fonts
-                        .draw(scene, face, x + pad, y + self.px(32.0), &self.fit(face, sample, width - self.px(18.0)));
-                    if on {
-                        let size = self.px(16.0);
-                        self.fonts.draw_icon(
-                            scene,
-                            icons::CHECK,
-                            size,
-                            card.right() - pad - size,
-                            y + self.px(15.0),
-                            color,
-                        );
-                    }
-                    let caption = Style {
-                        px: self.px(12.0) * self.behavior.typography.ui_scale,
-                        ..style
-                    };
-                    let label = self.fit(caption, name.as_str(), width);
-                    self.fonts
-                        .draw(scene, caption, x + pad, y + self.px(59.0), &label);
-                    if label.as_ref() != name.as_str() {
-                        self.offer_tip(key, visible, name);
-                    }
-                }
-                Specimen::Weight(role, weight) => {
-                    let (family, _) = self.role_font(role);
-                    let system = self
-                        .behavior
-                        .typography
-                        .system
-                        .get(role as usize)
-                        .cloned()
-                        .unwrap_or_default();
-                    let font = self.font_face(family, weight, &system);
-                    let mut face = Style {
-                        font,
-                        px: self.px(14.0),
-                        ..style
-                    };
-                    let available = (card.w - self.px(12.0)).max(1.0);
-                    let span = self.fonts.measure(face, &name);
-                    if span > available {
-                        face.px = (face.px * available / span).floor().max(self.px(10.0));
-                    }
-                    let text = self.fit(face, name, available);
-                    let start = x + (card.w - self.fonts.measure(face, &text)) * 0.5;
-                    self.fonts
-                        .draw(scene, face, start, y + self.px(24.0), &text);
-                }
-            }
-        }
-    }
-}
-
-impl App {
     pub(super) fn apply_workspace_setting(&mut self, h: Hit) {
         match h {
             Hit::Tools(i) => self.review_assistant_tools(i),
@@ -626,7 +431,7 @@ impl App {
                 }
             }
             Hit::Home => self.open_home(),
-            Hit::Pairing(i) => self.font_pairing(i),
+            Hit::Pairing(i) => {self.font_pairing(i);self.dismiss_font_picker();},
             Hit::EditorFont(f) => {
                 self.behavior.typography.editor_family = f;
                 self.behavior.typography.system[2].clear();
@@ -636,25 +441,8 @@ impl App {
                 self.behavior.typography.editor_weight = w;
                 self.apply_fonts();
             }
-            Hit::TypeSize(role, delta) => {
-                let c = &mut self.behavior.typography;
-                match role {
-                    0 => c.ui_scale += (delta as f32) * 0.05,
-                    1 => c.terminal_size += delta as f32,
-                    3 => c.notes_size += delta as f32,
-                    _ => c.editor_size += delta as f32,
-                };
-                self.apply_fonts();
-            }
-            Hit::TypeLine(role, delta) => {
-                let c = &mut self.behavior.typography;
-                match role {
-                    1 => c.terminal_line += delta as f32 * 0.05,
-                    3 => c.notes_line += delta as f32 * 0.05,
-                    _ => c.editor_line += delta as f32 * 0.05,
-                }
-                self.apply_fonts();
-            }
+            Hit::TypeSize(role, delta) => self.adjust_font(Metric::Size(role),delta),
+            Hit::TypeLine(role, delta) => self.adjust_font(Metric::Lines(role),delta),
             Hit::NotesFont(f) => {
                 self.behavior.typography.notes_family = f;
                 self.apply_fonts();
@@ -663,22 +451,17 @@ impl App {
                 self.behavior.typography.notes_weight = w;
                 self.apply_fonts();
             }
-            Hit::NotesTracking(delta) => {
-                self.behavior.typography.notes_spacing += delta as f32 * 0.25;
-                self.apply_fonts();
+            Hit::NotesTracking(delta) => self.adjust_font(Metric::Tracking,delta),
+            Hit::NotesMeasure(delta) => self.adjust_font(Metric::Measure,delta),
+            Hit::Tracking(delta) => self.adjust_font(Metric::Gap,delta),
+            Hit::ResetType => {
+                let web = std::mem::take(&mut self.behavior.typography.web);
+                self.behavior.typography = crate::fonts::Typography { web, ..Default::default() };
+                self.behavior.ui_weight=Weight::Regular;
+                self.behavior.term_weight=Weight::Regular;
+                self.font_pairing(0);
+                self.dismiss_font_picker();
             }
-            Hit::NotesMeasure(delta) => {
-                let c = &mut self.behavior.typography;
-                // Steps of eight characters; below 40 is as wide as the pane.
-                let next = if c.notes_measure == 0 { if delta < 0 { 0 } else { 40 } } else { (c.notes_measure as i32 + delta as i32 * 8).max(0) as u16 };
-                c.notes_measure = if next < 40 { 0 } else { next };
-                self.apply_fonts();
-            }
-            Hit::Tracking(delta) => {
-                self.behavior.typography.terminal_spacing += delta as f32 * 0.25;
-                self.apply_fonts();
-            }
-            Hit::ResetType => self.font_pairing(0),
         }
     }
     pub(super) fn prompt_settings(&self) -> Vec<(String, Control)> {
@@ -1076,197 +859,5 @@ impl App {
             }
         }
         rows
-    }
-    pub(super) fn fonts_settings(&self) -> Vec<(String, Control)> {
-        let b = &self.behavior;
-        let c = &b.typography;
-        let mut rows = vec![
-            (
-                "FONT PAIRINGS".into(),
-                buttons(PAIRINGS.iter().enumerate().map(|(i, &(name, _, _))| {
-                    (name, Hit::Pairing(i as u8))
-                }).collect()),
-            ),
-            info("Choosing a pairing replaces your fonts and resets sizes, weights and spacing. To change just one font, choose it below."),
-        ];
-        for role in 0..3u8 {
-            let name = ["INTERFACE", "TERMINAL", "EDITOR"][role as usize];
-            let (family, weight) = self.role_font(role);
-            rows.push((name.into(), Control::Caption));
-            rows.push((
-                format!("{name} FONT"),
-                Control::Strip(
-                    (if role == 0 {
-                        Family::ALL.to_vec()
-                    } else {
-                        Family::MONO.to_vec()
-                    })
-                    .into_iter()
-                    .map(|f| {
-                        (
-                            f.name().into(),
-                            match role {
-                                0 => super::Hit::UiFont(f),
-                                1 => super::Hit::TermFont(f),
-                                _ => hit(Hit::EditorFont(f)),
-                            },
-                            family == f && c.system[role as usize].is_empty(),
-                        )
-                    })
-                    .collect(),
-                ),
-            ));
-            rows.push((
-                format!(
-                    "{name} · {}",
-                    if c.system[role as usize].is_empty() {
-                        "bundled font"
-                    } else {
-                        &c.system[role as usize]
-                    }
-                ),
-                buttons(vec![(
-                    "Choose installed font…",
-                    Hit::Edit(Field::Font(role)),
-                )]),
-            ));
-            rows.push((
-                format!("{name} WEIGHT"),
-                Control::Strip(
-                    Weight::ALL
-                        .into_iter()
-                        .map(|w| {
-                            (
-                                w.name().into(),
-                                match role {
-                                    0 => super::Hit::UiWeight(w),
-                                    1 => super::Hit::TermWeight(w),
-                                    _ => hit(Hit::EditorWeight(w)),
-                                },
-                                w == weight,
-                            )
-                        })
-                        .collect(),
-                ),
-            ));
-            rows.push((
-                if role == 0 {
-                    format!("{name} SIZE · {}%", (c.ui_scale * 100.0).round())
-                } else {
-                    format!(
-                        "{name} SIZE · {} PT",
-                        if role == 1 {
-                            c.terminal_size
-                        } else {
-                            c.editor_size
-                        }
-                    )
-                },
-                buttons(vec![
-                    ("−", Hit::TypeSize(role, -1)),
-                    ("+", Hit::TypeSize(role, 1)),
-                ]),
-            ));
-            if role > 0 {
-                rows.push((
-                    format!(
-                        "{name} LINE SPACING · {:.2}×",
-                        if role == 1 {
-                            c.terminal_line
-                        } else {
-                            c.editor_line
-                        }
-                    ),
-                    buttons(vec![
-                        ("−", Hit::TypeLine(role, -1)),
-                        ("+", Hit::TypeLine(role, 1)),
-                    ]),
-                ));
-            }
-            if role == 1 {
-                rows.push((
-                    format!("TERMINAL COLUMN SPACING · {:.2} PX", c.terminal_spacing),
-                    buttons(vec![("−", Hit::Tracking(-1)), ("+", Hit::Tracking(1))]),
-                ));
-            }
-        }
-        // Notes: Blueprint's face unless you choose another; code keeps the
-        // editor's.
-        rows.push(("NOTES".into(), Control::Caption));
-        rows.push((
-            "NOTES FONT".into(),
-            Control::Strip(Family::ALL.into_iter().map(|f| (f.name().into(), hit(Hit::NotesFont(f)), c.notes_family == f)).collect()),
-        ));
-        rows.push((
-            "NOTES WEIGHT".into(),
-            Control::Strip(Weight::ALL.into_iter().map(|w| (w.name().into(), hit(Hit::NotesWeight(w)), w == c.notes_weight)).collect()),
-        ));
-        rows.push((format!("NOTES SIZE · {} PT", c.notes_size), buttons(vec![("−", Hit::TypeSize(3, -1)), ("+", Hit::TypeSize(3, 1))])));
-        rows.push((format!("NOTES LINE SPACING · {:.2}×", c.notes_line), buttons(vec![("−", Hit::TypeLine(3, -1)), ("+", Hit::TypeLine(3, 1))])));
-        rows.push((format!("NOTES COLUMN SPACING · {:.2} PX", c.notes_spacing), buttons(vec![("−", Hit::NotesTracking(-1)), ("+", Hit::NotesTracking(1))])));
-        rows.push((
-            if c.notes_measure == 0 { "NOTES LINE LENGTH · THE PANE'S WIDTH".into() } else { format!("NOTES LINE LENGTH · {} CHARACTERS", c.notes_measure) },
-            buttons(vec![("−", Hit::NotesMeasure(-1)), ("+", Hit::NotesMeasure(1))]),
-        ));
-        rows.push(info("The installed font picker also includes fonts in profile/fonts. Missing characters use system fallback fonts. The nus wordmark uses Newsreader Italic."));
-        rows.push(("FONT SAMPLES".into(), Control::FontProof));
-        rows.push((
-            String::new(),
-            buttons(vec![("Reset typography", Hit::ResetType)]),
-        ));
-        rows
-    }
-    pub(super) fn draw_type_proof(&mut self, scene: &mut Scene, r: Rect) {
-        scene.rect(r, self.theme.paper);
-        scene.outline(r, self.px(1.0), self.theme.dim);
-        let x = r.x + self.px(16.0);
-        let width = r.w - self.px(32.0);
-        let mut y = r.y + self.px(26.0);
-        let examples = [
-            (
-                self.f.ui,
-                self.ui().px,
-                "Interface · nus / Workspace / Settings",
-                self.theme.ink,
-            ),
-            (
-                self.f.term,
-                self.terminal_px(),
-                "$ cargo test   24 passed   0 failed",
-                self.surface.signal,
-            ),
-            (
-                self.f.editor,
-                self.behavior.typography.editor_size * self.scale * 96.0 / 72.0,
-                "fn main() { println!(\"hello, nus\"); }",
-                self.theme.ink,
-            ),
-            (
-                self.f.notes,
-                self.behavior.typography.notes_size * self.scale * 96.0 / 72.0,
-                "Notes · Keep a thought. Bring the source with it.",
-                self.theme.ink,
-            ),
-        ];
-        for (font, px, text, color) in examples {
-            let st = Style {
-                font,
-                px,
-                color,
-                tracking: 0.0,
-            };
-            let text = self.fit(st, text, width);
-            self.fonts.draw(scene, st, x, y, &text);
-            // Four roles and the glyph line, inside the proof's 206 px.
-            y += self.px(38.0);
-        }
-        let st = Style {
-            font: self.f.term,
-            px: self.terminal_px(),
-            color: self.theme.dim,
-            tracking: 0.0,
-        };
-        let text = self.fit(st, "0O  1lI  {} [] ()  => !=  ~/nus  → ✓", width);
-        self.fonts.draw(scene, st, x, y, &text);
     }
 }

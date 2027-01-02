@@ -1,6 +1,6 @@
 [package]
 name = "composite"
-version = "0.0.4"
+version = "0.0.5"
 rust-version = "1.89"
 edition = "2021"
 publish = false
@@ -27,6 +27,7 @@ nus-render = { path = "../../crates/render" }
 nus-astro = { path = "../../crates/astro" }
 nus-lsp = { path = "../../crates/lsp" }
 nus-sync = { path = "../../crates/sync" }
+qrcode = { version = "0.14", default-features = false }
 nus-vault = { path = "../../crates/vault" }
 ropey = "1.6"
 cef = { path = "../../vendor/cef-rs/cef", default-features = false, features = ["sandbox", "build-util", "resources", "accelerated_osr"] }

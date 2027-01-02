@@ -79,7 +79,7 @@ impl App {
     /// Present only the foreground dialog while setup covers the workspace.
     /// A token or pairing key is never included in a node's value.
     fn profile_access_tree(&mut self) -> Option<TreeUpdate> {
-        use crate::me::{CardHit, Step};
+        use crate::me::{sync_panel::Page, CardHit, Step};
         if !self.me_card.open && !self.arriving() { return None; }
         let c = &self.me_card;
         self.access_map.clear();
@@ -101,22 +101,44 @@ impl App {
             focus = id;
         } else {
             let title = match c.step {
-                Some(Step::Hello) => "Welcome to nus. Set up a local profile.",
+                Some(Step::Hello) => "Choose how to start your profile",
                 Some(Step::Name) => "Your name",
                 Some(Step::Face) if c.picker.is_some() => "Choose an emoji",
                 Some(Step::Face) => "Choose your avatar",
                 Some(Step::Device) => "Name this device",
-                Some(Step::Sync) => "Where to keep your profile",
+                Some(Step::Sync) => "Choose where to sync",
+                Some(Step::Folder) if c.icloud => "iCloud Drive folder",
                 Some(Step::Folder) => "Sync folder",
                 Some(Step::Forge) => "Git host",
                 Some(Step::ForgeToken) => "Access token",
                 Some(Step::ForgeWait) => "Sign in to sync",
-                Some(Step::Key) => "Sync key",
+                Some(Step::Key) => match c.sync_page {
+                    Page::Pair => "Pair with your other device. Enter the code and address together.",
+                    Page::Words => "Enter 24 recovery words or your nus key",
+                    Page::Remote => "Git remote",
+                    Page::Setup => "Connect this profile",
+                    Page::Review => "Review sync",
+                    Page::Transfer => "First sync",
+                    Page::Receipt => "Sync result",
+                    Page::Versions => "Saved versions",
+                    Page::RetryKey => "Retry joining this profile",
+                    Page::Offer => "Pair a device",
+                    _ => "Profile sync and recovery",
+                },
                 Some(Step::Terms) => "Privacy and terms",
-                Some(Step::Done) => "Your profile is ready",
+                Some(Step::Done) => "Your profile",
                 _ => "Your profile",
             };
             root.set_label(title);
+            if matches!(c.step, Some(Step::Hello | Step::Sync)) {
+                root.set_description("Use Tab or arrow keys to choose, then press Enter.");
+            } else if c.step == Some(Step::Key) && matches!(c.sync_page,
+                Page::Setup | Page::Pair | Page::Words | Page::Remote | Page::Review |
+                Page::Transfer | Page::Receipt | Page::RetryKey | Page::Versions)
+            {
+                let detail = self.sync.panel.access_description();
+                if !detail.is_empty() { root.set_description(detail); }
+            }
             root.set_bounds(bounds(c.rect));
             if let Some((rect, _, _)) = c.field.filter(|_| c.typing()) {
                 let secret = matches!(c.step, Some(Step::ForgeToken | Step::Key));
@@ -143,7 +165,7 @@ impl App {
             }
             for (i, (rect, hit)) in c.hits.iter().enumerate() {
                 let label = match *hit {
-                    CardHit::Next if c.step == Some(Step::Hello) => "Get started",
+                    CardHit::Next if c.step == Some(Step::Hello) => "Next",
                     CardHit::Next if c.photo_focus => "Choose photo",
                     CardHit::Next if c.editing => "Save",
                     CardHit::Next => "Continue",
@@ -166,18 +188,16 @@ impl App {
                     CardHit::Edit(Step::Face) => "Edit avatar",
                     CardHit::Edit(_) => "Edit device name",
                     CardHit::Folder => "Open profile folder",
-                    CardHit::Way(0) => "Local",
-                    CardHit::Way(1) => "Synced folder",
-                    CardHit::Way(_) => "Private Git repository",
+                    CardHit::Intent(_) | CardHit::Way(_) => c.choice_info(*hit).0,
                     CardHit::ForgeKind(i) => crate::forge::Kind::ALL[i as usize].name(),
                     CardHit::ForgeSignIn => "Sign in with GitHub",
+                    CardHit::ForgeNewRepo => "Create a private repository on GitHub",
+                    CardHit::ForgeGrant => "Manage GitHub repository access",
                     CardHit::ForgeToken => "Use an access token",
                     CardHit::ForgeFound(_) => "Use this account",
                     CardHit::OpenCodePage => "Open verification page",
                     CardHit::CopyCode => "Copy code",
-                    CardHit::KeyMode(0) => "Create a key",
-                    CardHit::KeyMode(_) => "Use my key",
-                    CardHit::CopyKey => "Copy key",
+                    CardHit::Sync(tool) => tool.title(),
                     CardHit::TermsTab(0) => "Privacy",
                     CardHit::TermsTab(1) => "Terms",
                     CardHit::TermsTab(_) => "Licenses",
@@ -187,6 +207,12 @@ impl App {
                 let id = NodeId(100 + i as u64);
                 let mut action = Node::new(Role::Button);
                 action.set_label(label);
+                if matches!(hit, CardHit::Intent(_) | CardHit::Way(_)) {
+                    let selected = c.chosen(*hit);
+                    action.set_description(c.choice_info(*hit).1);
+                    action.set_selected(selected);
+                    if selected { focus = id; }
+                }
                 if let Some(picker) = &c.picker {
                     if matches!(hit, CardHit::Emoji(_) | CardHit::EmojiGroup(_)) {
                         action.set_selected(picker.selected(*hit, &c.input));
@@ -252,10 +278,10 @@ impl App {
 
         // Sidebar rows (only when visible; hidden chrome is not in the tree).
         let mut side_kids = Vec::new();
-        if self.sidebar_visible() {
+        if self.sidebar_visible() && self.showing_tab_rows() {
             let g = self.sidebar_geometry();
-            let sb = self.sidebar_rect();
-            for (i, y, h) in g.rows {
+            let sb = self.list_rect();
+            for &(i, y, h) in &g.rows {
                 let id = fresh(&mut map, Target::Row(i));
                 let mut n = Node::new(Role::ListItem);
                 let t = &self.tabs[i];
@@ -271,7 +297,9 @@ impl App {
                     label.push_str(", waiting");
                 }
                 n.set_label(label);
-                n.set_bounds(bounds(nus_render::Rect::new(sb.x, y, sb.w, h)));
+                if let Some(row) = g.clip(sb, y, h) {
+                    n.set_bounds(bounds(row));
+                }
                 n.set_selected(i == self.active && self.settings_view.is_none());
                 n.add_action(Action::Click);
                 nodes.push((id, n));
@@ -300,7 +328,7 @@ impl App {
                 S::Look => "open Look settings".into(),
                 S::LookPreset(k) => format!("theme {}", crate::themes::all().into_iter().nth(k).map(|p| p.name).unwrap_or_default()),
                 S::LookQuick(q) => format!("quick {:?}", q).to_lowercase(),
-                S::LookStudio => "choose footer themes".into(),
+                S::LookStudio => "choose pinned themes".into(),
                 S::Closed => "recently closed".into(),
                 S::Files => "files, the folder this window works in".into(),
                 S::FilesPin => "keep this folder, or let it follow the shell".into(),
@@ -315,7 +343,7 @@ impl App {
                 S::ChangeRow(k) => self.tree.root.as_ref().and_then(|r| crate::git_side::get(r)).and_then(|s| s.changes.get(k).map(|f| format!("changed file {}", f.path))).unwrap_or_default(),
                 S::CommitRow(k) => self.tree.root.as_ref().and_then(|r| crate::git_side::get(r)).and_then(|s| s.log.get(k).map(|c| format!("commit {} {} · show it", c.hash, c.subject))).unwrap_or_default(),
                 S::Downloads => "downloads".into(),
-                S::Fold(i) => format!("{} {}", if self.collapsed.contains(&self.tabs[i].id) { "unfold" } else { "fold" }, self.tabs.get(i).map(|t| t.title()).unwrap_or_default()),
+                S::Fold(i) => format!("{} {}", if self.branch_open(i) { "fold" } else { "unfold" }, self.tabs.get(i).map(|t| t.title()).unwrap_or_default()),
                 S::Settings => if self.settings_view.is_some() { "close settings" } else { "settings" }.into(),
                 S::TabCopy(i) => { let n = self.copy_set(i).len(); if n > 1 { format!("copy {n} tabs' addresses") } else { "copy this tab's address".into() } }
                 S::TabRename(i) => format!("rename tab {}", self.tabs.get(i).map(|t| t.title()).unwrap_or_default()),
@@ -467,6 +495,19 @@ impl App {
                 if let Pane::Settings(settings) = p {
                     let states = self.setting_states(settings.section);
                     let mut kids = Vec::new();
+                    let preview_status = match settings.section {
+                        crate::settings::SEC_STARTUP => self.start_workspace.status.as_str(),
+                        crate::settings::SEC_TERMINAL => self.terminal_workspace.status.as_str(),
+                        _ => "",
+                    };
+                    if settings.drill && !preview_status.is_empty() {
+                        let id = fresh(&mut map, Target::None);
+                        let mut status = Node::new(Role::Status);
+                        status.set_label(preview_status.to_string());
+                        status.set_live(accesskit::Live::Polite);
+                        nodes.push((id, status));
+                        kids.push(id);
+                    }
                     if settings.section==14 {
                         let view=crate::updates::presentation();
                         let id=fresh(&mut map,Target::None);let mut status=Node::new(Role::Status);
@@ -477,13 +518,17 @@ impl App {
                     for (r, hit, label) in hits {
                         let cid = fresh(&mut map, Target::Setting(hit, r.x + r.w / 2.0));
                         let mut c = match hit {
-                            Hit::Section(_) | Hit::Tile(_) => Node::new(Role::Tab),
+                            Hit::Section(_) | Hit::Tile(_) | Hit::Terminal(crate::settings::terminal::Action::Group(_)) => Node::new(Role::Tab),
                             Hit::Slider(kind, _, _) => {
                                 let mut c = Node::new(Role::Slider);
                                 c.set_numeric_value(self.slider_value(kind) as f64 * 100.0);
                                 c.set_min_numeric_value(0.0);
                                 c.set_max_numeric_value(100.0);
-                                c.set_numeric_value_step(5.0);
+                                c.set_numeric_value_step(match kind {
+                                    crate::settings::Slider::SplashHold => 100.0 / 22.0,
+                                    crate::settings::Slider::Font(metric) => metric.step() as f64 * 100.0,
+                                    _ => kind.cursor_step().unwrap_or(0.05) as f64 * 100.0,
+                                });
                                 c.add_action(Action::SetValue);
                                 c.add_action(Action::Increment);
                                 c.add_action(Action::Decrement);
@@ -497,6 +542,15 @@ impl App {
                         };
                         c.set_label(label);
                         if let Hit::UpdateDetails(k)=hit {c.set_expanded(self.update_details[k as usize]);}
+                        if let Hit::Start(crate::settings::start::Action::Menu(k)) = hit {
+                            c.set_expanded(self.start_workspace.expanded(k));
+                        }
+                        if hit == Hit::Terminal(crate::settings::terminal::Action::Manage) {
+                            c.set_expanded(self.terminal_workspace.manage);
+                        }
+                        if hit == Hit::Appearance { c.set_expanded(self.studio.gallery.expanded); }
+                        if let Hit::ThemeSlot(dark) = hit { c.set_expanded(self.studio.gallery.slot == Some(dark)); }
+                        if hit == Hit::IconMenu { c.set_expanded(self.studio.icon_menu.is_some()); }
                         if let Some(selected) = match hit { Hit::Section(k)|Hit::Tile(k) => if let Pane::Settings(s)=p {Some(k==s.section)}else{None}, _=>None }.or_else(||states.iter().find(|(h,_)|*h==hit).map(|(_,v)|*v).or_else(||self.startup_choice_selected(hit))) {
                             c.set_toggled(if selected { accesskit::Toggled::True } else { accesskit::Toggled::False });
                         }
@@ -763,9 +817,14 @@ impl App {
                 }
             }
             (action @ (Action::SetValue | Action::Increment | Action::Decrement), Target::Setting(Hit::Slider(kind, _, _), _)) => {
+                let step = match kind {
+                    crate::settings::Slider::SplashHold => 1.0 / 22.0,
+                    crate::settings::Slider::Font(metric) => metric.step(),
+                    _ => kind.cursor_step().unwrap_or(0.05),
+                };
                 let value = match action {
-                    Action::Increment => self.slider_value(kind) + 0.05,
-                    Action::Decrement => self.slider_value(kind) - 0.05,
+                    Action::Increment => self.slider_value(kind) + step,
+                    Action::Decrement => self.slider_value(kind) - step,
                     _ => match req.data { Some(accesskit::ActionData::NumericValue(v)) if v.is_finite() => v as f32 / 100.0, _ => return },
                 };
                 self.set_slider(kind, value);
@@ -773,7 +832,7 @@ impl App {
             }
             (Action::Click, Target::Setting(hit, x)) => {
                 self.apply_setting(hit, x);
-                self.save_prefs();
+                if hit.saves_setting() { self.save_prefs(); }
             }
             (Action::Click, Target::Palette(i)) => {
                 self.palette_sel = i;

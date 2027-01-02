@@ -50,6 +50,12 @@ pub struct Layout {
     pub tiles: Option<crate::tiles::Node<usize>>,
 }
 
+impl Layout {
+    pub(crate) fn has_start_panes(&self) -> bool {
+        !self.tabs.is_empty() || self.hatch.as_ref().is_some_and(|h| *h != LayoutTab::default())
+    }
+}
+
 /// `tiles` from Luau: a number, or `{ row|column = { a, b }, ratio = r }`.
 pub fn tiles_from_lua(v: &mlua::Value) -> Option<crate::tiles::Node<usize>> {
     use crate::tiles::{Axis, Node};
@@ -358,12 +364,31 @@ impl App {
         if name.is_empty() {
             return;
         }
+        self.write_layout(name, &self.current_layout());
+    }
+
+    pub(crate) fn save_start_layout(&mut self) -> bool {
+        let layout = self.current_layout();
+        if !layout.has_start_panes() {
+            self.notice_problem("Nothing To Save", "Open a terminal, webpage or saved file first.");
+            return false;
+        }
+        if !self.write_layout("launch", &layout) { return false; }
+        self.behavior.then = crate::settings::Then::Layout;
+        self.behavior.then_layout = "launch".into();
+        true
+    }
+
+    fn write_layout(&mut self, name: &str, layout: &Layout) -> bool {
         let dir = layouts_dir();
         let _ = std::fs::create_dir_all(&dir);
         let path = dir.join(format!("{name}.nus.luau"));
-        match std::fs::write(&path, render(&self.current_layout())) {
-            Ok(()) => self.notice(nus_render::text::icons::CHECK, "Layout Saved", path.display().to_string()),
-            Err(e) => self.notice_problem("Could Not Save Layout", e.to_string()),
+        match std::fs::write(&path, render(layout)) {
+            Ok(()) => {
+                self.notice(nus_render::text::icons::CHECK, "Layout Saved", path.display().to_string());
+                true
+            }
+            Err(e) => { self.notice_problem("Could Not Save Layout", e.to_string()); false }
         }
     }
 
@@ -392,6 +417,19 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn start_layout_requires_a_pane() {
+        let mut layout = Layout::default();
+        assert!(!layout.has_start_panes());
+        layout.hatch = Some(LayoutTab::default());
+        assert!(!layout.has_start_panes());
+        layout.hatch = Some(LayoutTab { shell: Some("zsh".into()), ..Default::default() });
+        assert!(layout.has_start_panes());
+        layout.hatch = None;
+        layout.tabs.push(LayoutTab { page: Some("about:blank".into()), ..Default::default() });
+        assert!(layout.has_start_panes());
+    }
 
     #[test]
     fn round_trip() {

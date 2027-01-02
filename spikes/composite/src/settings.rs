@@ -7,10 +7,11 @@
 #[path = "workspace_settings.rs"]
 pub(crate) mod workspace;
 use crate::anim::Anim;
+use crate::me::sync_panel::Tool as SyncTool;
 use crate::app::{Caps, fade, hover_key, Hover};
 use crate::app::{App, Pane, SettingsPane};
 use crate::anim::{BarColor, BarStyle};
-use crate::surface::{self, ActivitySource, Fullscreen, HoverFrom, Material, OpacityOn, Reaction, Shell, Side, TextureKind, TextureOn, SWATCHES};
+use crate::surface::{self, ActivitySource, DitherPattern, Fullscreen, HoverFrom, Material, OpacityOn, Reaction, Shell, Side, SWATCHES};
 use nus_render::text::icons;
 use nus_render::Style;
 use nus_render::theme::metric as m;
@@ -20,6 +21,14 @@ use nus_render::{Color, Rect, Scene};
 /// The upper bit separates their stable art-key hashes from Home pane IDs.
 fn art_preview_view_id(key: &str) -> u64 {
     key.bytes().fold(0xcbf29ce484222325_u64, |hash, byte| (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3)) | (1_u64 << 63)
+}
+
+fn git_account_action(signed_in: bool, browser_sign_in: bool) -> &'static str {
+    match (signed_in, browser_sign_in) {
+        (true, _) => "Change account",
+        (false, true) => "Sign in",
+        (false, false) => "Git account",
+    }
 }
 
 /// Where links a page opens go (target=_blank, window.open).
@@ -467,6 +476,8 @@ pub enum Outside {
 #[serde(default)]
 pub struct Behavior {
     #[serde(default)] pub app_icon: crate::app_icon::Choice,
+    /// Remember the Standard n while wearing Mercury.
+    #[serde(default)] pub standard_icon: crate::app_icon::Choice,
     #[serde(default = "default_true")]
     pub update_checks: bool,
     /// Where a link clicked on a page opens. Its own tab by default; the key
@@ -486,8 +497,9 @@ pub struct Behavior {
     /// When each shell or machine was last opened (seconds): recent machines first.
     pub shells_used: std::collections::BTreeMap<String, u64>,
     pub follow_os_theme: bool,
-    /// The Start modal at launch, and its chime.
+    /// The Start modal at launch.
     pub start_on_launch: bool,
+    /// Keep the legacy launch chime preference readable by older versions.
     pub startup_sound: bool,
     #[serde(default = "default_window_start")]
     pub window_start: WindowStart,
@@ -524,7 +536,13 @@ pub struct Behavior {
     pub sync_git: String,
     #[serde(default)]
     pub sync_session: bool,
-    /// Minutes between exchanges; 0 = only on demand and at quit.
+    /// Sensitive cross-device content. Existing profiles retain their previous policy.
+    #[serde(default = "default_true")]
+    pub sync_personal: bool,
+    #[serde(default)]
+    pub sync_snapshots: bool,
+    /// Minutes between reconciliation checks. Zero is strictly manual.
+
     #[serde(default = "default_sync_every")]
     pub sync_every_min: u16,
     #[serde(default = "default_true")]
@@ -640,7 +658,7 @@ pub struct Behavior {
     /// Explicit consent to send the chosen Place to MET Norway for Sky weather.
     #[serde(default)]
     pub sky_weather: bool,
-    /// None uses the curated nine; a list is the user's footer collection.
+    /// None shows all authored themes. An explicit list keeps the user’s order.
     #[serde(default)]
     pub footer_themes: Option<Vec<String>>,
     #[serde(default)] pub download_rename: crate::downloads::Rename,
@@ -992,6 +1010,7 @@ impl Default for Behavior {
     fn default() -> Self {
         Behavior {
             app_icon: Default::default(),
+            standard_icon: Default::default(),
             update_checks: true,
             links: Links::NewTab,
             prompt_url: PromptUrl::Split,
@@ -1071,6 +1090,8 @@ impl Default for Behavior {
             sync_folder: String::new(),
             sync_git: String::new(),
             sync_session: false,
+            sync_personal: false,
+            sync_snapshots: false,
             sync_every_min: 10,
             sync_at_quit: true,
             tidy_every: TidyEvery::Off,
@@ -1127,11 +1148,15 @@ impl Default for Behavior {
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Slider {
+    Font(type_studio::Metric),
     PipSkip,
     Tint,
-    Texture,
     Opacity,
     ShellWidth,
+    DitherSize,
+    DitherDensity,
+    DitherSpread,
+    GlassFluting,
     Radius,
     Grace,
     SidebarWidth,
@@ -1139,7 +1164,6 @@ pub enum Slider {
     Motion,
     BarThickness,
     BarChase,
-    TexScale,
     Angle,
     Drift,
     Breath,
@@ -1161,7 +1185,13 @@ pub(crate) const LSP_TOOLS: [(&str, &str); 2] = [("bash-language-server", "BASH 
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Hit {
+    Font(type_studio::FontAction),
+    Start(start::Action),
+    Terminal(terminal::Action),
     AppIcon(crate::app_icon::Choice),
+    IconMenu,
+    IconFace(crate::app_icon::Choice),
+    IconKit,
     Mercury,
     CopySupportDetails,
     RecoverPrevious,
@@ -1181,14 +1211,20 @@ pub enum Hit {
     Egg(crate::skyview::Egg, bool),
     Section(usize),
     Theme(Option<bool>),
-    ThemePinned,
-    ThemeTarget(ThemeTarget),
+    Appearance,
+    ThemeSlot(bool),
+    UseTheme,
+    CancelTheme,
+    UndoTheme,
+    ThemeShortcut(usize),
+    MoreShortcuts,
     ThemeVariant(bool),
     SystemTheme(bool, usize),
     Signal(Color),
     Base(Option<Color>),
     Shell(Shell),
     Material(Material),
+    DitherPattern(DitherPattern),
     Reaction(Reaction),
     ReactTo(ActivitySource, bool),
     /// A slider bar: kind, bar x, bar width.
@@ -1215,6 +1251,7 @@ pub enum Hit {
     Widevine,
     /// BROWSER · PASSWORDS: delete every saved sign-in.
     ForgetPasswords,
+    OpenPasswords,
     /// BROWSER · AUTOFILL: delete every kept card and address.
     ForgetWallet,
     /// TERMINAL · SHELLS (shells.rs): open one, hide or show it, take one
@@ -1230,7 +1267,6 @@ pub enum Hit {
     /// PROMPT LSP: GET or REMOVE a prompt language server (index into LSP_TOOLS).
     LspTool(usize),
     StartOnLaunch(bool),
-    StartupSound(bool),
     ReloadAvatar,
     /// Browse for a picture for the face, on any platform.
     PickAvatar,
@@ -1245,9 +1281,6 @@ pub enum Hit {
     StopRemove,
     StopColor(Color),
     OpacityOn(OpacityOn),
-    TexKind(TextureKind),
-    TexOn(TextureOn),
-    TexMotion(bool),
     TokPaper(Color),
     TokInk(Color),
     TokPage(Color),
@@ -1328,6 +1361,9 @@ pub enum Hit {
     MeCard,
     MeFolder,
     MeForget,
+    SyncTool(SyncTool),
+    SyncPersonal(bool),
+    SyncSnapshots(bool),
     SyncSession(bool),
     SyncNotes(bool),
     SyncEvery(u16),
@@ -1392,6 +1428,8 @@ pub enum Hit {
     /// 0 cookies · 1 the cache.
     ClearBrowsing(u8),
     Downloads,
+    CursorSample,
+    CursorFocus(bool),
     CurShape(CursorShapePref),
     CurBlink(Blink),
     CurColor(CursorColor),
@@ -1431,11 +1469,10 @@ pub enum Hit {
     Outside(Outside),
     LoginItem(bool),
     SoundOn(bool),
-    /// Play a cue by index into sound::NAMES.
+    /// Explicit previews never change the automatic playback settings.
     Play(usize),
-    /// Event (index into sound::EVENTS) → cue index, or usize::MAX for quiet.
-    EventCue(usize, usize),
-    EventNext(usize),
+    /// Index into sound::EVENTS and the desired state.
+    SoundEvent(usize, bool),
 }
 
 /// The sections, grouped by what they're about: how nus looks, how it
@@ -1445,11 +1482,30 @@ pub const GROUPS: [(&str, std::ops::Range<usize>); 8] = [
     ("DESKTOP", 17..19), ("YOU", 12..15), ("INPUT", 16..17), ("EXPERIMENTS", 20..21),
 ];
 
+#[path = "settings_start.rs"]
+pub(crate) mod start;
+#[path = "settings_terminal.rs"]
+pub(crate) mod terminal;
+#[path = "settings_sound.rs"]
+mod resonance;
 #[path = "settings_look.rs"]
 mod look;
+#[path = "settings_theme_card.rs"]
+mod theme_card;
+#[path = "settings_theme_trial.rs"]
+mod trial;
+#[path = "settings_theme_header.rs"]
+mod theme_header;
+#[path = "settings_frame.rs"]
+mod frame;
+#[path = "settings_fonts.rs"]
+pub(crate) mod type_studio;
+#[path = "settings_cursor.rs"]
+pub(crate) mod cursor_studio;
+#[path = "settings_font_proof.rs"]
+mod font_proof;
 #[path = "settings_studio.rs"]
 pub(crate) mod studio;
-pub use look::ThemeTarget;
 
 pub const LOOK_TABS: [&str; 7] = ["THEMES", "FRAME", "COLORS", "FONTS", "CURSOR", "APP ICON", "MOTION"];
 pub const LOOK_PRESETS: usize = 0;
@@ -1544,19 +1600,19 @@ pub(crate) fn key(k: &str, shift: bool) -> String {
     }
 }
 
+type TokenTile = (String, Option<Color>, String, Hit, bool);
+
 /// One row's control.
 enum Control {
     AppIcons,
     /// The intelligence ring and what a launch sends.
     Intelligence,
     SavedCommand(usize),
-    Mercury,
-    FontProof,
     /// A wrapping row of named choices.
     Strip(Vec<(String, Hit, bool)>),
     Cards(Vec<studio::Sample>),
     /// Token tiles: name, colour (None = dashed "none/add"), caption, hit, selected, big.
-    Tokens(Vec<(String, Option<Color>, String, Hit, bool)>, bool),
+    Tokens(Vec<TokenTile>, bool),
     Info(String),
     UpdateStatus(crate::updates::Presentation),
     Disclosure(u8, bool),
@@ -1568,9 +1624,8 @@ enum Control {
     Tabs(Vec<(Option<Color>, Option<Color>, String, bool)>),
     /// The art picker: (key, name, says, hit, current, built-in), each card alive.
     Art(Vec<(String, String, String, Hit, bool, bool)>),
-    /// A sound event: (event index, its cue's index or None for quiet, a note).
-    /// One speaker toggle, the cue's name (click to hear it), a next.
-    Cue(usize, Option<usize>, String),
+    /// Event index, selected state and trigger description.
+    Cue(usize, bool, String),
     /// A chord as keycaps, then what it does.
     Keys(Vec<String>, String),
     /// A group heading within a page: the row's label, small and dim.
@@ -1647,9 +1702,13 @@ fn sectioned(mut rows: Vec<(String, Control)>, heads: &[(&str, &str)]) -> Vec<(S
 impl App {
     pub(crate) fn slider_value(&self, s: Slider) -> f32 {
         match s {
+            Slider::Font(metric) => metric.value(&self.behavior),
             Slider::Tint => self.surface.tint,
-            Slider::Texture => self.surface.texture / 0.3,
             Slider::Opacity => (self.surface.opacity - 0.5) / 0.5,
+            Slider::GlassFluting => self.surface.glass_fluting,
+            Slider::DitherSize => (self.surface.dither_size - 0.5) / 5.5,
+            Slider::DitherDensity => (self.surface.dither_density - 0.05) / 0.90,
+            Slider::DitherSpread => self.surface.dither_spread / 24.0,
             Slider::ShellWidth => (self.surface.shell_width - 1.0) / 11.0,
             Slider::Radius => self.surface.shell_radius / 24.0,
             Slider::Grace => self.sidebar_rules.grace_ms as f32 / 1000.0,
@@ -1659,7 +1718,6 @@ impl App {
             Slider::Motion => self.motion.register,
             Slider::BarThickness => (self.load_bar.thickness - 1.0) / 5.0,
             Slider::BarChase => (self.load_bar.chase - 2.0) / 14.0,
-            Slider::TexScale => (self.surface.texture_scale - 1.0) / 9.0,
             Slider::Angle => self.surface.angle / 360.0,
             Slider::Drift => self.surface.drift / 0.5,
             Slider::Breath => self.surface.breath,
@@ -1679,28 +1737,34 @@ impl App {
 
     pub(crate) fn set_slider(&mut self, s: Slider, v: f32) {
         let v = v.clamp(0.0, 1.0);
+        if matches!(s, Slider::ShellWidth | Slider::DitherSpread) && self.look_tab == LOOK_SURFACE
+            && self.settings_pane().is_some_and(|p| p.section == SEC_LOOK)
+        {
+            self.studio.resizing_frame = Some(s);
+        }
+        if s.cursor_step().is_some() { self.show_cursor_change(s == Slider::Smear); }
         match s {
+            Slider::Font(metric) => return self.set_font_metric(metric, v),
             Slider::Tint => self.surface.tint = v,
-            Slider::Texture => self.surface.texture = v * 0.3,
             Slider::Opacity => self.surface.opacity = 0.5 + v * 0.5,
+            Slider::GlassFluting => self.surface.glass_fluting = v,
+            Slider::DitherSize => self.surface.dither_size = (1.0 + v * 11.0).round() / 2.0,
+            Slider::DitherDensity => self.surface.dither_density = (5.0 + v * 90.0).round() / 100.0,
+            Slider::DitherSpread => self.surface.dither_spread = (v * 48.0).round() / 2.0,
             Slider::ShellWidth => self.surface.shell_width = (1.0 + v * 11.0).round(),
             Slider::Radius => self.surface.shell_radius = (v * 24.0).round(),
             Slider::Grace => self.sidebar_rules.grace_ms = (v * 1000.0).round() as u64,
             Slider::SidebarWidth => {self.sidebar_rules.compact=false;self.sidebar_rules.width=(48.0+v*432.0).round();},
             Slider::FooterSize => self.sidebar_rules.footer_row=(28.0+v*36.0).round(),
-            Slider::Smear => self.cursor.smear = v.clamp(0.1, 0.9),
+            Slider::Smear => self.cursor.smear = v,
             Slider::Motion => self.motion.register = v,
             Slider::BarThickness => self.load_bar.thickness = (1.0 + v * 5.0).round(),
             Slider::BarChase => self.load_bar.chase = (2.0 + v * 14.0).round(),
-            Slider::TexScale => self.surface.texture_scale = ((1.0 + v * 9.0) * 2.0).round() / 2.0,
             Slider::Angle => self.surface.angle = (v * 360.0 / 15.0).round() * 15.0 % 360.0,
             Slider::Drift => self.surface.drift = (v * 0.5 * 100.0).round() / 100.0,
             Slider::Breath => self.surface.breath = (v * 20.0).round() / 20.0,
             Slider::PipSkip => self.behavior.pip_skip_seconds = (1.0 + v * 119.0).round() as u16,
-            Slider::Volume => {
-                self.sound.prefs.volume = (v * 20.0).round() / 20.0;
-                self.sound.cue("tick");
-            }
+            Slider::Volume => self.sound.set_volume((v * 20.0).round() / 20.0),
             Slider::SplashHold => self.behavior.splash_hold = ((0.4 + v * 2.2) * 10.0).round() / 10.0,
             Slider::Saturation => {
                 self.theme_edit.saturation = ((0.5 + v) * 20.0).round() / 20.0;
@@ -1734,8 +1798,18 @@ impl App {
         use winit::keyboard::{Key,NamedKey};
         if ev.state!=winit::event::ElementState::Pressed || self.settings_view.is_none() {return false;}
         if self.settings_hits.is_empty(){return false;}
-        let preview_focus = self.settings_focus.and_then(|i| self.settings_hits.get(i)).is_some_and(|(_,h)| *h == Hit::Preview);
-        if (matches!(ev.logical_key, Key::Named(NamedKey::Space)) && (self.settings_focus.is_none() || preview_focus || self.settings_drag.is_some()))
+        if self.icon_menu_key(&ev.logical_key) {return true;}
+        let focus = self.settings_focus.and_then(|i| self.settings_hits.get(i)).map(|(_, h)| *h);
+        if focus == Some(Hit::CursorSample) && self.cursor_sample_key(&ev.logical_key) { return true; }
+        if let Some(Hit::CursorFocus(active)) = focus {
+            if matches!(ev.logical_key, Key::Named(NamedKey::Enter | NamedKey::Space)) {
+                self.set_cursor_focus(active);
+                return true;
+            }
+        }
+        let preview_focus = focus == Some(Hit::Preview);
+        let material_focus = matches!(focus, Some(Hit::Material(_) | Hit::Preset(_) | Hit::ThemeShortcut(_)));
+        if (matches!(ev.logical_key, Key::Named(NamedKey::Space)) && (self.settings_focus.is_none() || preview_focus || material_focus || self.settings_drag.is_some()))
             || (preview_focus && matches!(ev.logical_key, Key::Named(NamedKey::Enter))) {
             if !ev.repeat { self.settings_preview = Some(crate::live::Preview::Keyboard(ev.physical_key)); }
             self.dirty = true;
@@ -1744,6 +1818,19 @@ impl App {
         match &ev.logical_key {
             Key::Named(NamedKey::ArrowLeft)|Key::Named(NamedKey::ArrowRight) if self.settings_focus.is_some()=>{
                 let Some((_,hit))=self.settings_hits.get(self.settings_focus.unwrap()).copied() else {return false;};
+                if let Hit::Terminal(terminal::Action::Group(group)) = hit {
+                    let next = group.adjacent(ev.logical_key == Key::Named(NamedKey::ArrowRight));
+                    let target = Hit::Terminal(terminal::Action::Group(next));
+                    self.apply_setting(target, 0.);
+                    self.settings_focus = self.settings_hits.iter().position(|(_, h)| *h == target);
+                    return true;
+                }
+                if let Hit::Start(start::Action::Route(route)) = hit {
+                    let target = Hit::Start(start::Action::Route(route.adjacent(ev.logical_key == Key::Named(NamedKey::ArrowRight))));
+                    self.apply_setting(target, 0.0);
+                    self.settings_focus = self.settings_hits.iter().position(|(_, h)| *h == target);
+                    return true;
+                }
                 if let Hit::LookTab(k)=hit {
                     let n=LOOK_TABS.len();
                     let to=if ev.logical_key==Key::Named(NamedKey::ArrowLeft){(k+n-1)%n}else{(k+1)%n};
@@ -1751,13 +1838,43 @@ impl App {
                     self.settings_focus=self.settings_hits.iter().position(|(_,h)|*h==Hit::LookTab(to));
                     return true;
                 }
+                if let Hit::Material(_) = hit {
+                    let direction = if ev.logical_key == Key::Named(NamedKey::ArrowLeft) { -1 } else { 1 };
+                    let i = self.settings_focus.unwrap().saturating_add_signed(direction);
+                    if matches!(self.settings_hits.get(i), Some((_, Hit::Material(_)))) {
+                        self.settings_focus = Some(i);
+                        self.dirty = true;
+                    }
+                    return true;
+                }
                 let Hit::Slider(kind,_,_)=hit else{return false;};
-                let step=if kind==Slider::PipSkip {1.0/119.0}else{0.01};
+                // Each key press must cross one detent even on coarse tracks.
+                let step = match kind {
+                    Slider::Font(metric) => metric.step(),
+                    Slider::SplashHold => 1.0 / 22.0,
+                    Slider::PipSkip => 1.0 / 119.0,
+                    Slider::ShellWidth | Slider::DitherSize => 1.0 / 11.0,
+                    Slider::DitherDensity => 1.0 / 90.0,
+                    Slider::Radius | Slider::Angle => 1.0 / 24.0,
+                    Slider::DitherSpread => 1.0 / 48.0,
+                    Slider::Drift => 1.0 / 50.0,
+                    Slider::Breath | Slider::Volume => 1.0 / 20.0,
+                    _ => kind.cursor_step().unwrap_or(0.01),
+                };
                 let delta=if ev.logical_key==Key::Named(NamedKey::ArrowLeft){-step}else{step};
                 self.set_slider(kind,self.slider_value(kind)+delta);self.save_prefs();
             },
             Key::Named(NamedKey::Tab)=>{let n=self.settings_hits.len();self.settings_focus=Some(match self.settings_focus{Some(i) if self.mods.shift_key()=>(i+n-1)%n,Some(i)=>(i+1)%n,None=>0});},
-            Key::Named(NamedKey::Enter)|Key::Named(NamedKey::Space) if self.settings_focus.is_some()=>{let i=self.settings_focus.take().unwrap();if let Some((r,h))=self.settings_hits.get(i).copied(){self.apply_setting(h,r.x+r.w*0.5);self.save_prefs();}},
+            Key::Named(NamedKey::Enter)|Key::Named(NamedKey::Space) if self.settings_focus.is_some()=>{
+                let i=self.settings_focus.take().unwrap();
+                if let Some((r,h))=self.settings_hits.get(i).copied(){
+                    self.apply_setting(h,r.x+r.w*0.5);
+                    if matches!(h,Hit::Start(start::Action::Menu(_) | start::Action::Route(_)) | Hit::Terminal(terminal::Action::Group(_))) {
+                        self.settings_focus=Some(i);
+                    }
+                    if h.saves_setting() {self.save_prefs();}
+                }
+            },
             Key::Named(NamedKey::PageDown)|Key::Named(NamedKey::PageUp)=>{let down=matches!(ev.logical_key,Key::Named(NamedKey::PageDown));let limit=self.settings_scroll_max;let step=self.studio.viewport*0.75;if let Some(p) = self.settings_pane_mut(){p.scroll=(p.scroll+if down{step}else{-step}).clamp(0.0,limit);}self.settings_focus=None;},
             Key::Named(NamedKey::Escape) if self.settings_focus.is_some()=>self.settings_focus=None,
             _=>return false,
@@ -1772,8 +1889,20 @@ impl App {
         }
         let pad = self.touch_pad();
         self.settings_focus=None;
-        let Some(&(_, hit)) = self.settings_hits.iter().find(|(r, _)| r.contains(x, y))
-            .or_else(|| self.settings_hits.iter().find(|(r, _)| crate::touch::grown(*r, pad).contains(x, y))) else { return true };
+        if self.studio.icon_menu.is_some() && !self.settings_hits.iter().any(|(r,h)| r.contains(x,y) && matches!(h, Hit::IconMenu | Hit::IconFace(_))) {
+            self.dismiss_icon_menu();
+            return true;
+        }
+        let hit = self.settings_hits.iter().find(|(r, _)| r.contains(x, y))
+            .or_else(|| self.settings_hits.iter().find(|(r, _)| crate::touch::grown(*r, pad).contains(x, y))).map(|(_,hit)| *hit);
+        if !matches!(hit, Some(Hit::Terminal(terminal::Action::Prompt(_)))) {
+            self.terminal_workspace.prompt.blur();
+        }
+        let Some(hit) = hit else { self.dirty = true; return true };
+        if matches!(hit, Hit::CursorSample | Hit::CursorFocus(_)) {
+            self.apply_setting(hit, x);
+            return true;
+        }
         if hit == Hit::Preview {
             self.settings_preview = Some(crate::live::Preview::Pointer);
             self.dirty = true;
@@ -1781,36 +1910,53 @@ impl App {
         }
         match hit {
             // A bundle's GET plays its own press.
-            Hit::Play(_) | Hit::EventCue(..) | Hit::EventNext(_) | Hit::SoundOn(_) | Hit::Slider(..) | Hit::LspTool(_) => {}
+            Hit::Play(_) | Hit::SoundEvent(..) | Hit::SoundOn(_) | Hit::Slider(..) | Hit::LspTool(_) => {}
             Hit::ReloadRules | Hit::OpenRules | Hit::ResetRules | Hit::MakeDefault | Hit::Unregister | Hit::Widevine | Hit::ReloadAvatar | Hit::PickAvatar | Hit::OpenProfileDir | Hit::ApplyBlueprint | Hit::SavePreset | Hit::OpenPresets | Hit::StopAdd | Hit::StopRemove | Hit::ShellOpen(_) | Hit::ShellRemove(_) | Hit::ShellGet(_) | Hit::ShellAdd | Hit::ShellEdit | Hit::ShellRescan => {
                 self.play_event("control.press")
             }
             _ => self.play_event("toggle"),
         }
-        if matches!(hit, Hit::Slider(..)) { self.settings_drag = Some(hit); }
+        if matches!(hit, Hit::Slider(..)) {
+            self.studio.fonts.recorded_drag = false;
+            self.settings_drag = Some(hit);
+        }
         self.apply_setting(hit, x);
-        self.save_prefs();
+        if hit.saves_setting() { self.save_prefs(); }
         self.dirty = true;
         true
     }
 
     /// Whether AccessKit should present the control as an action.
-    pub(crate) fn setting_is_action(hit: Hit) -> bool { catalog::is_action(hit) }
+    pub(crate) fn setting_is_action(hit: Hit) -> bool { type_studio::is_font_action(hit) || matches!(hit, Hit::Start(_) | Hit::Terminal(_) | Hit::CursorSample | Hit::StopAdd | Hit::StopRemove | Hit::IconKit | Hit::IconMenu | Hit::Mercury) || catalog::is_action(hit) }
 
     pub(crate) fn setting_states(&self, section: usize) -> Vec<(Hit, bool)> {
-        self.rows_for(section).into_iter().flat_map(|(_,control)| match control {
-            Control::Cards(cards) => cards.into_iter().map(|s|(s.hit,s.selected)).collect(),
+        let mut states: Vec<_> = self.rows_for(section).into_iter().flat_map(|(_,control)| match control {
+            Control::Cards(cards) => cards.into_iter().flat_map(|s| [
+                (Hit::Preset(s.index), s.selected), (Hit::FooterTheme(s.index), s.pinned),
+            ]).collect(),
             Control::Pics(cards) => cards.into_iter().map(|(_,_,_,hit,on)|(hit,on)).collect(),
             Control::Art(cards) => cards.into_iter().map(|(_,_,_,hit,on,_)|(hit,on)).collect(),
             Control::Choice(cards) | Control::Strip(cards) => cards.into_iter().map(|(_,hit,on)|(hit,on)).collect(),
+            Control::Tokens(tiles,_) => tiles.into_iter().filter(|(_,_,_,hit,_)| matches!(hit, Hit::TokSel(_) | Hit::TokSet(_))).map(|(_,_,_,hit,on)|(hit,on)).collect(),
+            Control::Cue(i, enabled, _) => vec![(Hit::SoundEvent(i, true), enabled), (Hit::SoundEvent(i, false), !enabled)],
+            Control::AppIcons => self.icon_states(),
             Control::Disclosure(k,on)=>vec![(Hit::UpdateDetails(k),on)],
             _ => Vec::new(),
-        }).collect()
+        }).collect();
+        if section == SEC_STARTUP { self.start_workspace.states(&mut states); }
+        if section == SEC_TERMINAL { self.terminal_workspace.states(&mut states); }
+        if section==SEC_LOOK { self.appearance_states(&mut states); }
+        if section==SEC_LOOK && self.look_tab==LOOK_FONTS {states.extend(self.font_states());}
+        if section==SEC_LOOK && self.look_tab==LOOK_CURSOR {
+            states.extend([true, false].map(|on| (Hit::CursorFocus(on), on != self.studio.cursor.inactive)));
+        }
+        states
     }
 
     pub(crate) fn startup_choice_selected(&self, hit: Hit) -> Option<bool> {
         let b = &self.behavior;
         Some(match hit {
+            Hit::OpenedBy(v) => b.opened_by_others == v,
             Hit::Lead(v) => b.lead == v,
             Hit::WindowStart(v) => b.window_start == v,
             Hit::Splash(v) => b.splash == v,
@@ -1870,12 +2016,19 @@ impl App {
 
     pub(crate) fn setting_label(&self, hit: Hit) -> String {
         match hit {
+            Hit::Start(action) => self.start_workspace.label(action),
+            Hit::Terminal(action) => self.terminal_workspace.label(action),
+            Hit::Slider(Slider::SplashHold, ..) => format!("Minimum logo duration, {:.1} seconds", self.behavior.splash_hold),
             Hit::Workspace(h) => workspace::label(h),
             Hit::Egg(e, on) => format!("{} {}", e.label().to_lowercase(), if on { "on" } else { "off" }),
             Hit::Section(k) | Hit::Tile(k) => SECTIONS[k].0.to_lowercase(),
             Hit::Back => "back to settings".into(),
-            Hit::ThemeTarget(target) => format!("Choose themes for {}", target.label().to_lowercase()),
-            Hit::ThemePinned => "keep the selected theme".into(),
+            Hit::Appearance => "Appearance, light, dark or follow system".into(),
+            Hit::ThemeSlot(dark) => format!("System {} theme, {}", if dark {"dark"} else {"light"}, self.system_themes.choice(dark).name),
+            Hit::UseTheme => format!("Use {}{}", self.studio.gallery.trial.as_ref().map_or("theme",|t| t.name.as_str()), if self.behavior.follow_os_theme { " instead of System" } else { "" }),
+            Hit::CancelTheme => "Cancel theme preview".into(),
+            Hit::UndoTheme => "Undo theme change".into(),
+            Hit::MoreShortcuts => "Show more pinned themes".into(),
             Hit::ThemeVariant(dark) => format!("{} variant", if dark { "dark" } else { "light" }),
             Hit::SystemTheme(dark, i) => format!("{} system theme {}", if dark { "dark" } else { "light" }, crate::themes::all().get(i).map(|t| t.name.as_str()).unwrap_or("")),
             Hit::Theme(None) => "theme follows the OS".into(),
@@ -1884,8 +2037,29 @@ impl App {
             Hit::Signal(c) => format!("signal {}", surface::hex(c)),
             Hit::Base(None) => "no base".into(),
             Hit::Base(Some(c)) => format!("base {}", surface::hex(c)),
-            Hit::Shell(s) => format!("carapace {}", if self.surface.material != Material::Plain && s == Shell::Stroke { "perimeter" } else { s.name() }),
-            Hit::Material(m) => format!("carapace material: {}", m.name()),
+            Hit::Shell(s) => format!("frame {}", match s {
+                Shell::Band => "top band",
+                Shell::Stroke if self.surface.material == Material::Plain => "solid",
+                Shell::Stroke => "outline",
+                _ => s.name(),
+            }),
+            Hit::Material(m) => format!("frame material {}", m.name()),
+            Hit::DitherPattern(p) => format!("dither pattern {}", p.name()),
+            Hit::Font(action) => self.font_action_label(action),
+            Hit::Slider(Slider::Volume, ..) => "Resonance volume".into(),
+            Hit::Slider(Slider::Font(metric), ..) => metric.description(&self.behavior),
+            Hit::Slider(Slider::CurWeight, ..) => format!("Cursor thickness, {} pixels",self.cursor.weight),
+            Hit::Slider(Slider::CurHdrGain, ..) => format!("HDR brightness, {:.2} times",self.cursor.hdr_gain),
+            Hit::Slider(Slider::CurGlow, ..) => format!("Cursor glow, {:.0} percent",self.cursor.glow*100.),
+            Hit::Slider(Slider::BlinkPeriod, ..) => format!("Blink cycle, {} milliseconds",self.cursor.period),
+            Hit::Slider(Slider::Smear, ..) => format!("Smear trail length, {:.0} percent",self.cursor.smear*100.),
+            Hit::Slider(Slider::GlassFluting, ..) => "glass fluting".into(),
+            Hit::Slider(Slider::DitherSize, ..) => "dither pixel size".into(),
+            Hit::Slider(Slider::DitherDensity, ..) => "dither core coverage".into(),
+            Hit::Slider(Slider::ShellWidth, ..) if self.surface.material == Material::Dither => "dither core width".into(),
+            Hit::Slider(Slider::ShellWidth, ..) => "frame width".into(),
+            Hit::Slider(Slider::Radius, ..) => "corner radius".into(),
+            Hit::Slider(Slider::DitherSpread, ..) => "dither fade to desktop".into(),
             Hit::Reaction(r) => format!("carapace reaction: {}", r.name()),
             Hit::ReactTo(source, on) => format!("{} carapace response to {}", if on { "enable" } else { "disable" }, source.name()),
             Hit::Slider(k, _, _) => format!("{:?}", k).to_lowercase(),
@@ -1918,7 +2092,7 @@ impl App {
             Hit::ResetRules => "reset rules to default".into(),
             Hit::Reduce(None) => "reduce motion follows the OS".into(),
             Hit::Reduce(Some(r)) => format!("reduce motion {}", if r { "on" } else { "off" }),
-            Hit::Preset(k) => format!("theme {}", crate::themes::all().get(k).map(|p| p.name.clone()).unwrap_or_default()),
+            Hit::Preset(k) | Hit::ThemeShortcut(k) => format!("Preview theme {}", crate::themes::all().get(k).map(|p| p.name.clone()).unwrap_or_default()),
             Hit::ApplyBlueprint => "apply Blueprint terminal appearance".into(),
             Hit::SavePreset => "save the look as a theme".into(),
             Hit::OpenPresets => "open the presets folder".into(),
@@ -1939,14 +2113,20 @@ impl App {
             Hit::OpenThemes => "open the themes folder".into(),
             Hit::Starter(k) => format!("start from {}", surface::STARTERS.get(k).map(|s| s.0).unwrap_or("")),
             Hit::LookTab(k) => LOOK_TABS.get(k).map(|t| t.to_lowercase()).unwrap_or_default(),
+            Hit::TokSel(TokSel::Signal) => "edit accent".into(),
+            Hit::TokSel(TokSel::Stop(i)) => format!("edit frame stop {}", i + 1),
             Hit::TokSel(t) => format!("edit {:?}", t).to_lowercase(),
             Hit::TokSet(c) => format!("set to {}", surface::hex(c)),
             Hit::ShellInt(b) => if b { "shell integration auto".into() } else { "shell integration off".into() },
             Hit::Welcome => "open the welcome page".into(),
             Hit::PinDisplay(mode) => format!("pinned tiles {mode:?}"),
             Hit::Report(crate::support::Kind::Bug) => "Report a bug · opens a GitHub draft with version and OS".into(),
-            Hit::AppIcon(choice)=>format!("Use {} app icon",choice.name()),
-            Hit::Mercury => if crate::mercury::earned() { "Replay Mercury" } else { "Claim Mercury" }.into(),
+            Hit::AppIcon(crate::app_icon::Choice::Mercury) => "Use Mercury app icon".into(),
+            Hit::AppIcon(choice) => format!("Use Standard app icon with {} n",choice.name()),
+            Hit::IconMenu => format!("Standard app icon, {}. Choose an n", self.standard_icon().name()),
+            Hit::IconFace(choice) => format!("{} n",choice.name()),
+            Hit::IconKit => "Design an icon for nus. Open the icon kit and submission guide".into(),
+            Hit::Mercury => "Watch the Mercury reveal".into(),
             Hit::CopySupportDetails=>"Copy the support details shown below".into(),
             Hit::RecoverPrevious=>"Review recovery to the previous version".into(),
             Hit::UpdateDetails(k)=>if k==0 {"Profile & recovery".into()} else {"Support & privacy".into()},
@@ -2015,12 +2195,17 @@ impl App {
             Hit::SyncAtQuit(b) => if b { "sync at quit".into() } else { "no sync at quit".into() },
             Hit::SyncForget => "key forgotten".into(),
             Hit::SyncNow => "syncing".into(),
-            Hit::SyncKey => "key copied".into(),
+            Hit::SyncKey => "profile recovery".into(),
+            Hit::SyncTool(tool) => tool.title().into(),
+            Hit::SyncPersonal(on) => if on {"personal data syncs".into()}else{"personal data stays here".into()},
+            Hit::SyncSnapshots(on) => if on {"local snapshots enabled".into()}else{"automatic snapshots off".into()},
+            Hit::SyncEdit(0) => "Choose folder".into(),
+            Hit::SyncEdit(1) => git_account_action(crate::forge::load().is_some(), crate::forge::client_id().is_some()).into(),
             Hit::SyncEdit(_) => "sync".into(),
             Hit::MeWalk(0) => "how the profile lives".into(),
             Hit::MeWalk(2) => "import from another application".into(),
             Hit::MeWalk(_) => "a forge".into(),
-            Hit::ForgeForget => "forget the forge".into(),
+            Hit::ForgeForget => "Sign out of Git account".into(),
             Hit::PortsGrouping(g) => g.name().into(),
             Hit::PortsOpen(o) => format!("open in {}", match o { PortsOpen::Tab => "a tab", PortsOpen::Split => "the split", PortsOpen::Peek => "a peek" }),
             Hit::PortsPoll(n) => format!("refresh the open Ports board every {n}s"),
@@ -2060,9 +2245,11 @@ impl App {
             Hit::HdrCaret(b) => if b { "kinds caret on".into() } else { "kinds caret off".into() },
             Hit::HdrRailHover(b) => if b { "rail on hover".into() } else { "rail always".into() },
             Hit::HdrFlash(b) => if b { "press flash".into() } else { "no press flash".into() },
-            Hit::CurShape(s) => format!("cursor {:?}", s).to_lowercase(),
-            Hit::CurBlink(b) => format!("blink {:?}", b).to_lowercase(),
-            Hit::CurColor(c) => format!("cursor color {:?}", c).to_lowercase(),
+            Hit::CursorSample => "Terminal preview. Click to move the cursor or use the arrow keys.".into(),
+            Hit::CursorFocus(on) => if on { "Preview active terminal".into() } else { "Preview inactive terminal".into() },
+            Hit::CurShape(s) => format!("Terminal cursor shape, {}",s.caption()),
+            Hit::CurBlink(b) => format!("Cursor blink, {}",b.caption()),
+            Hit::CurColor(c) => format!("Cursor color, {}", c.caption()),
             Hit::CurMotion(m) => format!("cursor motion {:?}", m).to_lowercase(),
             Hit::CurHollow(h) => if h { "hollow when unfocused".into() } else { "hidden when unfocused".into() },
             Hit::CurHide(h) => if h { "hide the pointer while typing".into() } else { "keep the pointer while typing".into() },
@@ -2083,8 +2270,8 @@ impl App {
             Hit::OpenArtFolder => "the art folder".into(),
             Hit::PlaceEdit => "location".into(),
             Hit::SkyWeather(on) => if on { "use local weather from MET Norway" } else { "keep sky weather illustrated" }.into(),
-            Hit::FooterTheme(i) => format!("footer theme {}", crate::themes::all().get(i).map(|t|t.name.as_str()).unwrap_or("")),
-            Hit::FooterDefaults => "reset footer themes".into(),
+            Hit::FooterTheme(i) => format!("Pin {} to the sidebar’s Look menu", crate::themes::all().get(i).map(|t|t.name.as_str()).unwrap_or("")),
+            Hit::FooterDefaults => "Reset pinned themes".into(),
             Hit::Search => "Search settings".into(),
             Hit::Preview => "Preview workspace. Escape returns to Settings.".into(),
             Hit::UiFont(f)|Hit::TermFont(f) => f.name().into(),
@@ -2103,19 +2290,14 @@ impl App {
             Hit::MeFolder => "open the profile folder".into(),
             Hit::MeForget => "start the profile over".into(),
             Hit::LoginItem(on) => if on { "start with the system".into() } else { "do not start with the system".into() },
-            Hit::SoundOn(b) => if b { "sound on".into() } else { "sound off".into() },
-            Hit::Play(i) => format!("play {}", crate::sound::NAMES.get(i).copied().unwrap_or("")),
-            Hit::EventCue(e, c) => format!("{} → {}", crate::sound::EVENTS[e].0, if c == usize::MAX { "quiet" } else { crate::sound::NAMES[c] }),
-            Hit::EventNext(e) => format!("{}: next cue", crate::sound::EVENTS[e].0),
+            Hit::SoundOn(b) => format!("Agent sounds {}", if b { "on" } else { "off" }),
+            Hit::Play(i) => format!("Preview {}. {}", crate::sound::EVENTS[i].1, crate::sound::EVENTS[i].2),
+            Hit::SoundEvent(i, b) => format!("{} sound {}", crate::sound::EVENTS[i].1, if b { "on" } else { "off" }),
             Hit::OpacityOn(o) => format!("opacity on {:?}", o).to_lowercase(),
-            Hit::TexKind(k) => format!("texture {}", k.name()),
-            Hit::TexOn(o) => format!("texture on {:?}", o).to_lowercase(),
-            Hit::TexMotion(b) => if b { "texture animated".into() } else { "texture still".into() },
             Hit::ReloadAvatar => "reload avatar".into(),
             Hit::PickAvatar => "choose a picture for your profile".into(),
             Hit::OpenProfileDir => "open the profile folder".into(),
             Hit::StartOnLaunch(b) => if b { "atlas also at launch".into() } else { "atlas from the planet".into() },
-            Hit::StartupSound(b) => if b { "startup sound on".into() } else { "startup sound off".into() },
             Hit::MakeDefault => "make nus the default browser".into(),
             Hit::DefaultDoc(doc) => if cfg!(windows) {
                 format!("open Default Apps to choose nus for {} files", doc.label())
@@ -2127,6 +2309,7 @@ impl App {
             Hit::Widevine => "fetch the Widevine module now".into(),
             Hit::LspTool(i) => self.lsp_tool_words(i).1,
             Hit::ForgetPasswords => "forget every saved password".into(),
+            Hit::OpenPasswords => "open Apple Passwords".into(),
             Hit::ForgetWallet => "forget every kept card and address".into(),
             Hit::ShellOpen(i) => format!("open {}", self.profiles.get(i).map(|p| p.name.as_str()).unwrap_or("shell")),
             Hit::ShellHide(i) => format!("{} {}", if self.shell_hidden(i) { "show" } else { "hide" }, self.profiles.get(i).map(|p| p.name.as_str()).unwrap_or("shell")),
@@ -2143,27 +2326,29 @@ impl App {
     pub(crate) fn apply_setting(&mut self, hit: Hit, x: f32) {
         // Choosing another control ends capture before any navigation or search.
         if hit != Hit::HatchRecord { self.hotkey_recording = false; }
+        if !matches!(hit, Hit::IconMenu | Hit::IconFace(_)) { self.studio.icon_menu = None; }
+        if matches!(hit, Hit::CurShape(_) | Hit::CurColor(_) | Hit::CurBlink(_) | Hit::CurMotion(_)) {
+            self.show_cursor_change(matches!(hit, Hit::CurMotion(_)));
+        }
+        if matches!(hit, Hit::Import(_) | Hit::SavePreset) {
+            self.studio.gallery.clear_trial();
+        }
+        if self.settings_pane().is_some_and(|p| p.section == SEC_STARTUP) { self.start_workspace.changed(hit); }
+        if self.settings_pane().is_some_and(|p| p.section == SEC_TERMINAL) { self.terminal_changed(hit); }
+        let font_before = self.font_before(hit);
         match hit {
+            Hit::Start(action) => { self.start_action(action); return; }
+            Hit::Terminal(action) => { self.terminal_action(action); return; }
+            Hit::Font(action) => self.font_action(action),
             Hit::Workspace(h) => self.apply_workspace_setting(h),
             Hit::Egg(e, on) => self.behavior.eggs.set(e, on),
             Hit::Section(k) | Hit::Tile(k) => self.open_settings_at(k, None),
-            Hit::ThemeTarget(target) => { self.theme_target = target; }
-            Hit::ThemePinned => { self.behavior.follow_os_theme = false; }
-            Hit::SystemTheme(dark, i) => self.choose_system_theme(dark, i),
-            Hit::ThemeVariant(dark) => {
-                self.remember_appearance();
-                self.behavior.follow_os_theme = false;
-                self.theme_edit.source_ink = Some(dark);
-                self.rebuild_theme();
-                self.remember_appearance();
-            }
-            Hit::Theme(None) => {
-                let dark = self.window.theme().is_some_and(|t| t == winit::window::Theme::Dark);
-                self.follow_system_appearance(dark);
-            },
-            Hit::Theme(Some(dark)) => {
-                self.follow_system_appearance(dark);
-                self.behavior.follow_os_theme = false;
+            Hit::Appearance | Hit::ThemeSlot(_) | Hit::Preset(_) | Hit::ThemeShortcut(_) | Hit::MoreShortcuts |
+            Hit::SystemTheme(..) | Hit::Theme(_) | Hit::ThemeVariant(_) | Hit::UseTheme | Hit::CancelTheme |
+            Hit::UndoTheme => {
+                self.gallery_action(hit);
+                self.dirty = true;
+                return;
             }
             Hit::Signal(c) => {
                 self.surface.signal = c;
@@ -2184,6 +2369,7 @@ impl App {
                 self.layout();
             }
             Hit::Material(material) => self.surface.material = material,
+            Hit::DitherPattern(pattern) => self.surface.dither_pattern = pattern,
             Hit::Reaction(reaction) => self.surface.reaction = reaction,
             Hit::ReactTo(source, on) => self.surface.react_to.set(source, on),
             Hit::Slider(kind, x0, w) => self.set_slider(kind, (x - x0) / w),
@@ -2267,6 +2453,7 @@ impl App {
                 self.refresh_rules_folders();
             }
             Hit::Back => {
+                self.studio.gallery = Default::default();
                 self.glide_stop(crate::scrolling::Glider::Settings(0));
                 if let Some(s) = self.settings_pane_mut() {
                     s.drill = false;
@@ -2274,6 +2461,7 @@ impl App {
                 }
             }
             Hit::ForgetPasswords => self.ask_forget_passwords(),
+            Hit::OpenPasswords => self.open_passwords(),
             Hit::ForgetWallet => self.ask_forget_wallet(),
             Hit::LspTool(i) => {
                 if let Some((id, _)) = LSP_TOOLS.get(i) {
@@ -2295,15 +2483,9 @@ impl App {
                 // Existing internal tag now means Check Again; no deletion.
                 self.refresh_register_note();
             }
-            Hit::Preset(k) => {
-                if let Some(t) = crate::themes::all().get(k).cloned() {
-                    self.apply_theme(&t);
-                }
-            }
             Hit::ApplyBlueprint => self.apply_blueprint_terminal(),
             Hit::SavePreset => {
                 if let Ok(name) = crate::themes::save_copy(self.current_theme(&self.preset_name)) {
-                    self.theme_target = ThemeTarget::Current;
                     self.preset_name = name;
                     self.behavior.follow_os_theme = false;
                 } else {
@@ -2423,8 +2605,9 @@ impl App {
             }
             Hit::Starter(k) => self.rules.write_starter(k),
             Hit::LookTab(k) => {
+                self.leave_font_picker();
                 self.glide_stop(crate::scrolling::Glider::Settings(0));
-                if k != self.look_tab { self.theme_target = ThemeTarget::Current; }
+                self.studio.gallery = Default::default();
                 self.look_tab = k;
                 if let Some(s) = self.settings_pane_mut() {
                     s.scroll = 0.0;
@@ -2443,8 +2626,13 @@ impl App {
             Hit::Welcome => self.open_welcome(),
             Hit::PinDisplay(mode) => self.sidebar_rules.pin_display = mode,
             Hit::Report(kind) => self.run(crate::app::Action::Report(kind)),
-            Hit::AppIcon(choice)=>{if choice==crate::app_icon::Choice::Mercury && !crate::mercury::earned(){self.claim_mercury();}
-                if choice!=crate::app_icon::Choice::Mercury || crate::mercury::earned(){self.behavior.app_icon=choice;crate::app_icon::select(choice);self.refresh_icon();self.toast(nus_render::text::icons::APP_WINDOW,"App Icon Changed",choice.name(),None);}},
+            Hit::AppIcon(choice) | Hit::IconFace(choice) => self.choose_icon(choice),
+            Hit::IconMenu => {
+                self.studio.icon_menu = self.studio.icon_menu.is_none().then(||self.standard_icon());
+                self.studio.reveal_icon_menu = self.studio.icon_menu.is_some();
+                self.dirty = true;
+            }
+            Hit::IconKit => self.run(crate::app::Action::NewBrowser(crate::app_icon::KIT_URL.into())),
             Hit::Mercury => self.claim_mercury(),
             Hit::CopySupportDetails => {
                 match arboard::Clipboard::new().and_then(|mut cb| cb.set_text(crate::support::details())) {
@@ -2516,9 +2704,7 @@ impl App {
                 }
             }
             Hit::SetLaunchTabs => {
-                self.save_layout("launch");
-                self.behavior.then = Then::Layout;
-                self.behavior.then_layout = "launch".into();
+                self.save_start_layout();
             }
             Hit::ClearLaunchTabs => {
                 let _ = std::fs::remove_file(std::env::current_dir().unwrap_or_default().join("profile").join("layouts").join("launch.nus.luau"));
@@ -2580,30 +2766,26 @@ impl App {
                 self.user_name = self.me_name();
                 self.open_me_card();
             }
+            Hit::SyncTool(tool) => self.sync_tool(tool),
+            Hit::SyncPersonal(on) => self.behavior.sync_personal=on,
+            Hit::SyncSnapshots(on) => { self.behavior.sync_snapshots=on; self.sync.last_snapshot=None; }
             Hit::SyncSession(b) => self.behavior.sync_session = b,
             Hit::SyncNotes(on) => {
                 if let Err(error) = crate::syncui::set_notes_enabled(on) {
                     self.notice_problem("Could Not Change Notes Sync", error);
                     return;
                 }
-                if on { self.sync_now(); }
+                if on && self.sync_ready() { self.sync_now(); }
             }
             Hit::SyncEvery(n) => self.behavior.sync_every_min = n,
             Hit::SyncAtQuit(b) => self.behavior.sync_at_quit = b,
-            Hit::SyncForget => {
-                if let Err(e) = crate::syncui::forget_key() {
-                    self.notice_problem("Could Not Forget Sync Key", e);
-                }
-            }
+            Hit::SyncForget => self.sync_tool(SyncTool::Forget),
             Hit::SyncNow => self.sync_now(),
             Hit::SyncKey => self.run(crate::app::Action::SyncKey),
-            Hit::SyncEdit(k) => self.open_palette(match k { 0 => crate::app::PaletteMode::SyncFolder, 1 => crate::app::PaletteMode::SyncGit, _ => crate::app::PaletteMode::SyncJoin }),
-            Hit::MeWalk(k) => self.open_me_card_at(match k {0=>crate::me::Step::Sync,2=>crate::me::Step::Import,_=>crate::me::Step::Forge}),
+            Hit::SyncEdit(k) => self.open_me_card_at(match k {0=>crate::me::Step::Folder,1=>crate::me::Step::Forge,_=>crate::me::Step::Sync}),
+            Hit::MeWalk(k) => self.open_me_card_at(match k {0 if self.behavior.sync_folder.is_empty() && self.behavior.sync_git.is_empty()=>crate::me::Step::Hello,0=>crate::me::Step::Sync,2=>crate::me::Step::Import,_=>crate::me::Step::Forge}),
             Hit::ForgeForget => {
-                if let Some(f) = crate::forge::load() { let _ = crate::forge::set_git_uses(&f.host, false); }
-                self.behavior.forge_git = false;
-                crate::forge::forget();
-                self.behavior.sync_git.clear();
+                if let Err(e) = self.sign_out_sync() { self.notice_problem("Could not sign out", e); return; }
                 self.notice(nus_render::text::icons::GITHUB, "Forge Forgotten", "the repo is still yours to delete");
             }
             Hit::ForgetMemory => {
@@ -2671,7 +2853,12 @@ impl App {
             Hit::CurBlink(b) => self.cursor.blink = b,
             Hit::CurColor(c) => self.cursor.color = c,
             Hit::CurMotion(m) => self.cursor.motion = m,
-            Hit::CurHollow(h) => self.cursor.hollow_unfocused = h,
+            Hit::CursorSample => return self.move_cursor_sample(self.studio.cursor.terminal.column_at(x)),
+            Hit::CursorFocus(on) => return self.set_cursor_focus(on),
+            Hit::CurHollow(h) => {
+                self.cursor.hollow_unfocused = h;
+                self.set_cursor_focus(false);
+            }
             Hit::CurHide(h) => self.cursor.hide_while_typing = h,
             Hit::OpenThemes => {
                 let dir = crate::theme_edit::themes_dir();
@@ -2717,9 +2904,9 @@ impl App {
                 }
             }
             Hit::HomeArt(i) => {
-                if let Some(a) = crate::art::list().get(i) {
+                if let Some(key) = self.start_workspace.art_key(i) {
                     self.behavior.home_look = HomeLook::Art;
-                    self.behavior.home_art = a.key.clone();
+                    self.behavior.home_art = key;
                 }
             }
             Hit::AddArt => self.add_art(),
@@ -2731,6 +2918,7 @@ impl App {
                 if !on { crate::weather::revoke(); }
             }
             Hit::FooterTheme(i) => {
+                self.studio.gallery.footer_start = 0;
                 if let Some(theme) = crate::themes::all().get(i) {
                     let mut names = self.footer_theme_names();
                     if let Some(at) = names.iter().position(|name| name == &theme.name) { names.remove(at); }
@@ -2741,7 +2929,7 @@ impl App {
             }
             Hit::Preview => self.settings_preview = Some(crate::live::Preview::Accessible),
             Hit::Search => self.open_palette(crate::app::PaletteMode::Settings),
-            Hit::FooterDefaults => { self.behavior.footer_themes = None; self.look_scroll = 0.0; }
+            Hit::FooterDefaults => { self.studio.gallery.footer_start = 0; self.behavior.footer_themes = None; self.look_scroll = 0.0; }
             Hit::UiFont(f) => {self.behavior.typography.system[0].clear();self.behavior.ui_font=f;self.apply_fonts();}
             Hit::UiWeight(w) => {self.behavior.ui_weight=w;self.apply_fonts();}
             Hit::TermFont(f) => {self.behavior.typography.system[1].clear();self.behavior.term_font=f;self.apply_fonts();}
@@ -2749,8 +2937,8 @@ impl App {
 
             Hit::Then(t) => self.behavior.then = t,
             Hit::StartupLayout(i) => {
-                if let Some((name, _)) = crate::layout_file::saved().get(i) {
-                    self.behavior.then_layout = name.clone();
+                if let Some(name) = self.start_workspace.layout_name(i) {
+                    self.behavior.then_layout = name;
                     self.behavior.then = Then::Layout;
                 }
             }
@@ -2779,52 +2967,10 @@ impl App {
                     Err(e) => e,
                 };
             }
-            Hit::SoundOn(b) => {
-                self.sound.prefs.enabled = b;
-                if b {
-                    self.sound.cue("chime");
-                }
-            }
-            Hit::Play(i) => {
-                if let Some(n) = crate::sound::NAMES.get(i) {
-                    self.sound.cue(n);
-                }
-            }
-            Hit::EventCue(e, c) => {
-                let ev = crate::sound::EVENTS[e].0.to_string();
-                let cue = if c == usize::MAX { String::new() } else { crate::sound::NAMES[c].to_string() };
-                if !cue.is_empty() {
-                    self.sound.cue(&cue);
-                }
-                if ev == "launch" {
-                    self.behavior.startup_sound = !cue.is_empty();
-                }
-                self.sound.prefs.map.insert(ev, cue);
-            }
-            Hit::EventNext(e) => {
-                let ev = crate::sound::EVENTS[e].0;
-                let cur = self.sound.prefs.cue_for(ev);
-                let idx = cur.as_deref().and_then(|c| crate::sound::NAMES.iter().position(|n| *n == c));
-                let next = match idx {
-                    Some(i) if i + 1 < crate::sound::NAMES.len() => Some(i + 1),
-                    Some(_) => None,
-                    None => Some(0),
-                };
-                let cue = next.map(|i| crate::sound::NAMES[i].to_string()).unwrap_or_default();
-                if !cue.is_empty() {
-                    self.sound.cue(&cue);
-                }
-                self.sound.prefs.map.insert(ev.to_string(), cue);
-            }
+            Hit::SoundOn(b) => self.sound.set_enabled(b),
+            Hit::Play(i) => self.sound.preview(i),
+            Hit::SoundEvent(i, b) => self.sound.set_listens(i, b),
             Hit::OpacityOn(o) => self.surface.opacity_on = o,
-            Hit::TexKind(k) => {
-                self.surface.texture_kind = k;
-                if k != TextureKind::None && self.surface.texture == 0.0 {
-                    self.surface.texture = 0.08;
-                }
-            }
-            Hit::TexOn(o) => self.surface.texture_on = o,
-            Hit::TexMotion(b) => self.surface.texture_motion = b,
             Hit::ReloadAvatar => self.load_avatar(),
             Hit::PickAvatar => self.pick_avatar(),
             Hit::OpenProfileDir => {
@@ -2839,37 +2985,39 @@ impl App {
                 self.run_in_shell(&cmd);
             }
             Hit::StartOnLaunch(b) => self.behavior.start_on_launch = b,
-            Hit::StartupSound(b) => {
-                self.behavior.startup_sound = b;
-                if b {
-                    self.play_event("launch");
-                }
-            }
             Hit::Reduce(r) => self.motion.reduce = r,
             Hit::BarStyle(b) => self.load_bar.style = b,
             Hit::BarColor(c) => self.load_bar.color = c,
         }
+        if let Some(snapshot)=font_before {self.remember_fonts(snapshot);}
         // A preference can change row heights, hit targets and pane geometry.
         // Recompute them for every input path, including accessibility.
         self.layout();
         self.dirty = true;
     }
 
-    // A theme or frame change can retire the gradient being edited.
     fn active_token(&self) -> TokSel {
+        if self.look_tab == LOOK_SURFACE { self.frame_token() } else { self.colors_token() }
+    }
+
+    fn colors_token(&self) -> TokSel {
         match self.tok_sel {
-            TokSel::Stop(i) if self.surface.material != Material::Plain || i >= self.surface.ramp(self.theme.ink).len() => TokSel::Signal,
+            TokSel::Stop(i) if i >= self.surface.ramp(self.theme.ink).len() => TokSel::Signal,
             token => token,
         }
     }
 
     /// The colour of the token the picker is on.
     pub(crate) fn tok_color(&self) -> Color {
+        self.token_color(self.active_token())
+    }
+
+    fn token_color(&self, token: TokSel) -> Color {
         let ink = self.theme.ink;
         // The tokens as the user set them, before they were made legible on
         // the tinted paper; editing the drawn ones would tint twice.
         let own = self.theme_edit.build(self.theme.mode, self.surface.signal);
-        match self.active_token() {
+        match token {
             TokSel::Signal => self.surface.signal,
             TokSel::Stop(i) => self.surface.ramp(ink).get(i).copied().unwrap_or(self.surface.signal),
             TokSel::Paper => own.paper,
@@ -2883,7 +3031,8 @@ impl App {
 
     /// Set the token the picker is on.
     pub(crate) fn set_tok(&mut self, c: Color) {
-        let hit = match self.active_token() {
+        self.tok_sel = self.active_token();
+        let hit = match self.tok_sel {
             TokSel::Signal => Hit::Signal(c),
             TokSel::Stop(i) => {
                 self.stop_sel = i;
@@ -3431,117 +3580,11 @@ impl App {
                 let mut v = vec![("".into(), Strip(strip))];
                 let rest: Vec<(String, Control)> = match tab {
                     LOOK_PRESETS => self.theme_settings(),
-                    LOOK_SURFACE => {
-                let translucent = self.target.translucent();
-                let plain = self.surface.material == Material::Plain;
-                let mut v = vec![
-                    ("FRAME MATERIAL".into(), Choice(Material::ALL.iter().map(|&m| (m.name().caps(), Hit::Material(m), m == self.surface.material)).collect())),
-                    ("".into(), Info(self.surface.material.description().into())),
-                ];
-                if !plain { v.extend(vec![
-                    ("REACTION STRENGTH".into(), Choice(Reaction::ALL.iter().map(|&r| (r.name().caps(), Hit::Reaction(r), r == self.surface.reaction)).collect())),
-                    ("".into(), Info("Choose how much the frame moves. Reduce motion keeps it still.".into())),
-                    ("RESPOND TO ACTIVITY".into(), Choice(ActivitySource::ALL.iter().map(|&source| {
-                        let enabled = self.surface.react_to.enabled(source);
-                        (source.name().caps(), Hit::ReactTo(source, !enabled), enabled)
-                    }).collect())),
-                    ("".into(), Info("Select the events that animate the frame. Each event can be switched on or off.".into())),
-                ]); }
-                v.extend(vec![
-                    (
-                        "OPACITY".into(),
-                        Slider(
-                            self::Slider::Opacity,
-                            self.slider_value(self::Slider::Opacity),
-                            if translucent {
-                                format!("{}%", (self.surface.opacity * 100.0).round())
-                            } else {
-                                // Only where the display composites no alpha at all.
-                                format!("{}% · this display draws windows solid", (self.surface.opacity * 100.0).round())
-                            },
-                        ),
-                    ),
-                    (
-                        "APPLY OPACITY TO".into(),
-                        Choice(vec![
-                            ("PANES".into(), Hit::OpacityOn(OpacityOn::Panes), self.surface.opacity_on == OpacityOn::Panes),
-                            ("PANES & TOOLBARS".into(), Hit::OpacityOn(OpacityOn::Chrome), self.surface.opacity_on == OpacityOn::Chrome),
-                            ("WHOLE WINDOW".into(), Hit::OpacityOn(OpacityOn::Window), self.surface.opacity_on == OpacityOn::Window),
-                        ]),
-                    ),
-                    (
-                        "TEXTURE".into(),
-                        Choice(TextureKind::OFFERED.iter().map(|&k| (k.name().caps(), Hit::TexKind(k), k == self.surface.texture_kind)).collect()),
-                    ),
-                    (
-                        "TEXTURE STRENGTH".into(),
-                        Slider(self::Slider::Texture, self.slider_value(self::Slider::Texture), format!("{}%", (self.surface.texture * 100.0).round())),
-                    ),
-                    (
-                        "TEXTURE SCALE".into(),
-                        Slider(self::Slider::TexScale, self.slider_value(self::Slider::TexScale), format!("{}px pitch", self.surface.texture_scale)),
-                    ),
-                    (
-                        "APPLY TEXTURE TO".into(),
-                        Choice(vec![
-                            ("FRAME".into(), Hit::TexOn(TextureOn::Carapace), self.surface.texture_on == TextureOn::Carapace),
-                            ("TOOLBARS".into(), Hit::TexOn(TextureOn::Chrome), self.surface.texture_on == TextureOn::Chrome),
-                            ("PANES".into(), Hit::TexOn(TextureOn::Panes), self.surface.texture_on == TextureOn::Panes),
-                        ]),
-                    ),
-                ]);
-                if self.surface.material == Material::Plain || self.surface.texture_on != TextureOn::Carapace {
-                    v.push((
-                        "TEXTURE MOTION".into(),
-                        Choice(vec![
-                            ("STILL".into(), Hit::TexMotion(false), !self.surface.texture_motion),
-                            ("ANIMATED".into(), Hit::TexMotion(true), self.surface.texture_motion),
-                        ]),
-                    ));
-                }
-                v.extend(vec![
-                    (
-                        "FRAME STYLE".into(),
-                        Choice(if plain {
-                            Shell::ALL.iter().map(|&s| (s.name().caps(), Hit::Shell(s), s == self.surface.shell)).collect()
-                        } else { vec![
-                            ("BAND".into(), Hit::Shell(Shell::Band), self.surface.shell == Shell::Band),
-                            ("PERIMETER".into(), Hit::Shell(Shell::Stroke), self.surface.shell != Shell::Band),
-                        ] }),
-                    ),
-                    ("".into(), Info(if plain { "Band follows the top edge. Other styles outline the window. Angle affects Gradient and Aurora. Edit the gradient stops in Colors." } else { "Band follows the top edge. Perimeter outlines the window." }.into())),
-                    (
-                        "FRAME WIDTH".into(),
-                        Slider(self::Slider::ShellWidth, self.slider_value(self::Slider::ShellWidth), format!("{}px", self.surface.shell_width)),
-                    ),
-                    (
-                        "CORNER RADIUS".into(),
-                        Slider(self::Slider::Radius, self.slider_value(self::Slider::Radius), format!("{} px", self.surface.shell_radius)),
-                    ),
-                ]);
-                if plain { v.extend(vec![
-                    (
-                        "GRADIENT ANGLE".into(),
-                        Slider(self::Slider::Angle, self.slider_value(self::Slider::Angle), format!("{}°", self.surface.angle)),
-                    ),
-                    (
-                        "AURORA DRIFT".into(),
-                        Slider(self::Slider::Drift, self.slider_value(self::Slider::Drift), format!("{} turns/s", self.surface.drift)),
-                    ),
-                    (
-                        "AURORA PULSE".into(),
-                        Slider(self::Slider::Breath, self.slider_value(self::Slider::Breath), format!("{}%", (self.surface.breath * 100.0).round())),
-                    ),
-                ]); }
-                if !TextureKind::OFFERED.contains(&self.surface.texture_kind) {
-                    v.push(("SAVED TEXTURE".into(), Info(format!("This look keeps its saved {} texture. New materials use only Grain on the carapace; the saved texture still works on chrome and panes. Choose None or Grain above to replace it.", self.surface.texture_kind.name()))));
-                }
-                v
-            }
+                    LOOK_SURFACE => self.frame_settings(),
                     LOOK_TOKENS => {
                 use crate::theme_edit::{contrast, grade, Family};
                 let t = self.theme.clone();
-                let token = self.active_token();
+                let token = self.colors_token();
                 let ink_mode = t.mode == nus_render::Mode::Ink;
                 let papers: &[u32] = if ink_mode { &[0x141414, 0x0f0f0f, 0x1b1a1a, 0x1c1b19, 0x1e2126, 0x16253a, 0x201c1c, 0x0d1117] } else { &[0xffffff, 0xfcfcfa, 0xf4f1ea, 0xfffdf7, 0xf7f3e8, 0xece7da, 0xfbf1c7, 0xfdf6e3] };
                 let inks: &[u32] = if ink_mode { &[0xece7da, 0xf4f1ea, 0xffffff, 0xd8d2c4, 0xe6e1d3, 0xcdd6f4, 0xa89984, 0x93a1a1] } else { &[0x141414, 0x000000, 0x2b2a27, 0x3c3836, 0x073642, 0x1c1b19, 0x3b4252, 0x4a4740] };
@@ -3554,7 +3597,7 @@ impl App {
                 let c_dim = contrast(t.dim, t.paper);
                 let c_sig = contrast(self.surface.signal, t.paper);
                 let hx = surface::hex;
-                let tiles: Vec<(String, Option<Color>, String, Hit, bool)> = vec![
+                let tiles: Vec<TokenTile> = vec![
                     ("BACKGROUND".into(), Some(t.paper), hx(t.paper), Hit::TokSel(TokSel::Paper), token == TokSel::Paper),
                     ("TEXT".into(), Some(t.ink), hx(t.ink), Hit::TokSel(TokSel::Ink), token == TokSel::Ink),
                     ("PAGE BASE".into(), Some(t.page), hx(t.page), Hit::TokSel(TokSel::Page), token == TokSel::Page),
@@ -3562,25 +3605,19 @@ impl App {
                     ("CURSOR".into(), Some(t.caret), if edit.caret.is_some() { hx(t.caret) } else { "Match text".into() }, Hit::TokSel(TokSel::Caret), token == TokSel::Caret),
                     ("SELECTION".into(), Some(nus_render::Theme::with_alpha(t.selection, 1.0)), if edit.selection.is_some() { hx(t.selection) } else { "Match text".into() }, Hit::TokSel(TokSel::Selection), token == TokSel::Selection),
                 ];
-                let ansi_tiles: Vec<(String, Option<Color>, String, Hit, bool)> = (0..16).map(|i| (format!("{i}"), Some(ansi[i]), hx(ansi[i]), Hit::TokSel(TokSel::Ansi(i)), token == TokSel::Ansi(i))).collect();
-                let ramp = self.surface.ramp(t.ink);
-                let mut stops: Vec<_> = ramp.iter().enumerate().map(|(i,&color)|
-                    (format!("STOP {}",i+1),Some(color),hx(color),Hit::TokSel(TokSel::Stop(i)),token==TokSel::Stop(i))).collect();
-                if ramp.len() < 4 { stops.push(("ADD".into(), None, "Color stop".into(), Hit::StopAdd, false)); }
-                if ramp.len() > 2 { stops.push(("REMOVE".into(), None, "Last stop".into(), Hit::StopRemove, false)); }
+                let ansi_tiles: Vec<TokenTile> = (0..16).map(|i| (format!("{i}"), Some(ansi[i]), hx(ansi[i]), Hit::TokSel(TokSel::Ansi(i)), token == TokSel::Ansi(i))).collect();
                 let mut bases = vec![("NONE".into(), None, String::new(), Hit::Base(None), self.surface.base.is_none())];
                 bases.extend(SWATCHES[6..].iter().chain(SWATCHES[..6].iter()).map(|&(_, color)|
                     (String::new(), Some(color), hx(color), Hit::Base(Some(color)), self.surface.base == Some(color))));
-                let cur = self.tok_color();
-                let mut tray: Vec<(String, Option<Color>, String, Hit, bool)> = match token {
+                let cur = self.token_color(token);
+                let mut tray: Vec<TokenTile> = match token {
                     TokSel::Paper => papers.iter().map(|&v| { let c = nus_render::theme::hex(v); (String::new(), Some(c), hx(c), Hit::TokSet(c), c == cur) }).collect(),
                     TokSel::Ink => inks.iter().map(|&v| { let c = nus_render::theme::hex(v); (String::new(), Some(c), hx(c), Hit::TokSet(c), c == cur) }).collect(),
                     TokSel::Page => pages.iter().map(|&v| { let c = nus_render::theme::hex(v); (String::new(), Some(c), hx(c), Hit::TokSet(c), c == cur) }).collect(),
                     TokSel::Caret | TokSel::Selection => marks.iter().map(|&c| (String::new(), Some(c), hx(c), Hit::TokSet(c), c == cur)).collect(),
                     TokSel::Ansi(_) => nus_render::theme::signal::ALL.into_iter().flat_map(surface::family).take(24)
                         .map(|c| (String::new(),Some(c),hx(c),Hit::TokSet(c),c==cur)).collect(),
-                    TokSel::Signal | TokSel::Stop(_) => surface::family(self.surface.signal).into_iter()
-                        .chain(SWATCHES.iter().map(|&(_,c)|c)).map(|c| (String::new(),Some(c),hx(c),Hit::TokSet(c),c==cur)).collect(),
+                    TokSel::Signal | TokSel::Stop(_) => self.frame_swatches(cur),
                 };
                 // The accent family and stock swatches may contain the same color.
                 let mut seen = std::collections::HashSet::new();
@@ -3588,12 +3625,6 @@ impl App {
                 let mut v: Vec<(String, Control)> = vec![
                     ("THEME COLORS".into(), Tokens(tiles, true)),
                 ];
-                let picker = |v: &mut Vec<(String, Control)>, what: String, me: &Self| {
-                    let (h, sa, l) = surface::to_hsl(me.tok_color());
-                    v.push((format!("{} HUE", what.caps()), Slider(self::Slider::Hue, me.slider_value(self::Slider::Hue), format!("{}°", (h * 360.0).round()))));
-                    v.push(("SATURATION".into(), Slider(self::Slider::Sat, me.slider_value(self::Slider::Sat), format!("{}%", (sa * 100.0).round()))));
-                    v.push(("LIGHTNESS".into(), Slider(self::Slider::Light, me.slider_value(self::Slider::Light), format!("{}% · {}", (l * 100.0).round(), hx(me.tok_color())))));
-                };
                 match token {
                     TokSel::Ansi(_) | TokSel::Stop(_) => {}
                     token => {
@@ -3601,7 +3632,7 @@ impl App {
                             TokSel::Signal => "accent", TokSel::Paper => "background", TokSel::Ink => "text",
                             TokSel::Page => "page base", TokSel::Caret => "cursor", _ => "selection",
                         };
-                        picker(&mut v, name.into(), self);
+                        v.extend(self.color_sliders(name, cur));
                         v.push(("SUGGESTED COLORS".into(), Tokens(std::mem::take(&mut tray), false)));
                         if token == TokSel::Caret && edit.caret.is_some() {
                             v.push(("".into(), Choice(vec![("MATCH CURSOR TO TEXT".into(), Hit::TokCaret(None), false)])));
@@ -3616,12 +3647,10 @@ impl App {
                 v.push(("TINT STRENGTH".into(), Slider(self::Slider::Tint, self.slider_value(self::Slider::Tint),
                     if self.surface.base.is_some() {format!("{}% · {}", (self.surface.tint * 100.0).round(), hx(self.paper()))}
                     else {"Choose a tint first".into()})));
-                if self.surface.material == Material::Plain {
-                    v.push(("FRAME GRADIENT".into(), Tokens(stops, true)));
-                    if let TokSel::Stop(i) = token {
-                        picker(&mut v, format!("stop {}", i+1), self);
-                        v.push(("SUGGESTED COLORS".into(), Tokens(std::mem::take(&mut tray), false)));
-                    }
+                v.push(("FRAME GRADIENT".into(), Tokens(self.stop_tiles(token, false), true)));
+                if let TokSel::Stop(i) = token {
+                    v.extend(self.color_sliders(&format!("stop {}", i+1), cur));
+                    v.push(("SUGGESTED COLORS".into(), Tokens(std::mem::take(&mut tray), false)));
                 }
                 v.push(("TERMINAL COLORS".into(), Caption));
                 v.push(("ANSI PALETTE".into(), Choice(Family::ALL.iter().copied().chain([Family::Imported]).map(|f|
@@ -3629,20 +3658,19 @@ impl App {
                 v.push(("ANSI SATURATION".into(), Slider(self::Slider::Saturation, self.slider_value(self::Slider::Saturation), format!("{}%", (self.theme_edit.saturation * 100.0).round()))));
                 v.push(("EDIT ANSI COLOR".into(), Tokens(ansi_tiles, false)));
                 if let TokSel::Ansi(i) = token {
-                    picker(&mut v, format!("ansi {i}"), self);
+                    v.extend(self.color_sliders(&format!("ansi {i}"), cur));
                     v.push(("SUGGESTED COLORS".into(), Tokens(std::mem::take(&mut tray), false)));
                 }
                 v.push(("".into(), Buttons(vec![("RESET THEME & TERMINAL COLORS".into(), icons::WARNING, Hit::TokReset)])));
                 v
             }
                     LOOK_APP_ICON => vec![
-                        ("APP ICON".into(), Info(if crate::mercury::can_claim() {
-                            "Choose an icon for the running app. Claim Mercury before 2027 to keep it, even if you switch icons. The installed app keeps its original icon."
-                        } else {
-                            "Choose an icon for the running app. Automatic uses Mercury if you claimed it. The installed app keeps its original icon."
-                        }.into())),
-                        ("".into(),AppIcons),
-                    ].into_iter().chain(crate::mercury::earned().then(|| ("MERCURY".into(), Mercury))).collect(),
+                        ("APP ICON".into(), Info("Choose how nus looks while it’s running. The installed icon stays the same.".into())),
+                        ("".into(), AppIcons),
+                        ("DESIGN AN ICON".into(), Section),
+                        ("".into(), Info("Draw your own n and submit it on GitHub for a chance to see it in nus.".into())),
+                        ("".into(), Buttons(vec![("ICON KIT & SUBMISSION GUIDE".into(), icons::PENCIL, Hit::IconKit)])),
+                    ],
                     LOOK_FONTS => self.fonts_settings(),
                     LOOK_MOTION => vec![
                 (
@@ -3662,113 +3690,15 @@ impl App {
                     ]),
                 ),
             ],
-                    LOOK_CURSOR => {
-                let c = &self.cursor;
-                vec![
-                    ("".into(), Info("Choose how the cursor looks and moves. Text fields always use a vertical bar.".into())),
-                    (
-                        "TERMINAL SHAPE".into(),
-                        Choice(vec![
-                            ("AUTOMATIC".into(), Hit::CurShape(CursorShapePref::Shell), c.shape == CursorShapePref::Shell),
-                            ("BLOCK".into(), Hit::CurShape(CursorShapePref::Block), c.shape == CursorShapePref::Block),
-                            ("BAR".into(), Hit::CurShape(CursorShapePref::Beam), c.shape == CursorShapePref::Beam),
-                            ("UNDERLINE".into(), Hit::CurShape(CursorShapePref::Underline), c.shape == CursorShapePref::Underline),
-                        ]),
-                    ),
-                    ("".into(), Info("Automatic lets the running program choose a shape and uses a block at the shell prompt.".into())),
-                    (
-                        "INACTIVE TERMINAL".into(),
-                        Choice(vec![("HOLLOW".into(), Hit::CurHollow(true), c.hollow_unfocused), ("HIDDEN".into(), Hit::CurHollow(false), !c.hollow_unfocused)]),
-                    ),
-                    (
-                        "BLINK".into(),
-                        Choice(vec![
-                            ("NEVER".into(), Hit::CurBlink(Blink::Never), c.blink == Blink::Never),
-                            ("AFTER TYPING".into(), Hit::CurBlink(Blink::AfterIdle), c.blink == Blink::AfterIdle),
-                            ("ALWAYS".into(), Hit::CurBlink(Blink::Always), c.blink == Blink::Always),
-                        ]),
-                    ),
-                    ("BLINK CYCLE".into(), Slider(self::Slider::BlinkPeriod, self.slider_value(self::Slider::BlinkPeriod), format!("{} ms", c.period))),
-                    ("".into(), Info("The caret appears immediately when you type, holds, then fades out and back in. After typing adds a brief pause before the rhythm begins. Reduced motion keeps it steady.".into())),
-                    (
-                        "COLOR".into(),
-                        Choice(vec![
-                            ("THEME CURSOR".into(), Hit::CurColor(CursorColor::Theme), c.color == CursorColor::Theme),
-                            ("ACCENT".into(), Hit::CurColor(CursorColor::Signal), c.color == CursorColor::Signal),
-                            ("TAB COLOR".into(), Hit::CurColor(CursorColor::Tab), c.color == CursorColor::Tab),
-                        ]),
-                    ),
-                    ("".into(), Info("Edit the cursor and selection in Look → Colors. HDR brightness applies on supported displays.".into())),
-                    ("GLOW".into(), Slider(self::Slider::CurGlow, self.slider_value(self::Slider::CurGlow), format!("{:.0}%", c.glow * 100.0))),
-                    ("HDR BRIGHTNESS".into(), Slider(self::Slider::CurHdrGain, self.slider_value(self::Slider::CurHdrGain), format!("{:.2}×", c.hdr_gain))),
-                    (
-                        "TERMINAL MOTION".into(),
-                        Choice(vec![
-                            ("JUMP".into(), Hit::CurMotion(CursorMotion::Jump), c.motion == CursorMotion::Jump),
-                            ("GLIDE".into(), Hit::CurMotion(CursorMotion::Glide), c.motion == CursorMotion::Glide),
-                            ("COMET".into(), Hit::CurMotion(CursorMotion::Comet), c.motion == CursorMotion::Comet),
-                            ("SMEAR".into(), Hit::CurMotion(CursorMotion::Smear), c.motion == CursorMotion::Smear),
-                        ]),
-                    ),
-                    ("".into(), Info("Glide moves smoothly between cells. Comet leaves a trail. Smear stretches the cursor as it moves.".into())),
-                    ("SMEAR TRAIL LENGTH".into(), Slider(self::Slider::Smear, self.slider_value(self::Slider::Smear), format!("{:.0}%", c.smear * 100.0))),
-                    ("CURSOR WEIGHT".into(), Slider(self::Slider::CurWeight, self.slider_value(self::Slider::CurWeight), format!("{} px · bar or underline", c.weight))),
-                    (
-                        "WHILE TYPING".into(),
-                        Choice(vec![("HIDE THE POINTER".into(), Hit::CurHide(true), c.hide_while_typing), ("KEEP VISIBLE".into(), Hit::CurHide(false), !c.hide_while_typing)]),
-                    ),
-                ]
-            }
+                    LOOK_CURSOR => self.cursor_settings(),
                     _ => unreachable!("look tab index is clamped above"),
                 };
                 v.extend(rest);
                 v
             }
-            1 => {
-                let on = self.sound.prefs.enabled;
-                let mut rows: Vec<(String, Control)> = vec![
-                    (
-                        "APP SOUNDS".into(),
-                        Choice(vec![("ON".into(), Hit::SoundOn(true), on), ("OFF".into(), Hit::SoundOn(false), !on)]),
-                    ),
-                    (
-                        "VOLUME".into(),
-                        Slider(self::Slider::Volume, self.slider_value(self::Slider::Volume), format!("{}%", (self.sound.prefs.volume * 100.0).round())),
-                    ),
-                    (
-                        "".into(),
-                        Info(if self.sound.player.is_some() { "Seventeen short sounds, made on this device. Click any name below to hear it.".into() } else { "No audio output device found, so nothing will play.".into() }),
-                    ),
-                ];
-                // The palette, in rows of six.
-                for chunk in (0..crate::sound::NAMES.len()).collect::<Vec<_>>().chunks(6) {
-                    rows.push((
-                        if chunk[0] == 0 { "HEAR THEM".into() } else { "".into() },
-                        Choice(chunk.iter().map(|&i| (crate::sound::NAMES[i].caps(), Hit::Play(i), false)).collect()),
-                    ));
-                }
-                rows.push(("WHAT PLAYS WHEN".into(), Section));
-                rows.push(("".into(), Info("For each moment: the speaker button silences it, the sound's name plays it, and ▸ tries the next sound.".into())));
-                for (e, (ev, _, note)) in crate::sound::EVENTS.iter().enumerate() {
-                    let cur = self.sound.prefs.cue_for(ev);
-                    let ci = cur.as_deref().and_then(|c| crate::sound::NAMES.iter().position(|n| *n == c));
-                    rows.push((ev.replace('.', " · ").caps(), Cue(e, ci, note.to_string())));
-                }
-                rows.push(("".into(), Info("Rules can change any of these with on_event. Sounds by Daniel Belyi (cuelume, MIT).".into())));
-                rows
-            }
+            SEC_SOUND => self.sound_settings(),
             2 => {
                 let b = &self.behavior;
-                let launch_cue = self.sound.prefs.cue_for("launch");
-                let sound_chips: Vec<(String, Hit, bool)> = {
-                    let ev = crate::sound::EVENTS.iter().position(|(e, _, _)| *e == "launch").unwrap_or(0);
-                    let mut v = vec![("OFF".into(), Hit::EventCue(ev, usize::MAX), launch_cue.is_none() || !b.startup_sound)];
-                    for name in ["arrival", "chime", "bloom", "ready"] {
-                        let ci = crate::sound::NAMES.iter().position(|n| *n == name).unwrap_or(0);
-                        v.push((name.caps(), Hit::EventCue(ev, ci), b.startup_sound && launch_cue.as_deref() == Some(name)));
-                    }
-                    v
-                };
                 let layouts: Vec<String> = crate::layout_file::saved().into_iter().map(|(n, _)| n).collect();
                 let new_tab = key("T", !cfg!(target_os = "macos"));
                 let home_host = crate::links::host(&b.home_url);
@@ -3794,7 +3724,6 @@ impl App {
                         "ANIMATION DURATION".into(),
                         Slider(self::Slider::SplashHold, self.slider_value(self::Slider::SplashHold), format!("{:.1} seconds", b.splash_hold)),
                     ),
-                    ("LAUNCH SOUND".into(), Choice(sound_chips)),
                     (
                         "ON QUIT, KEEP".into(),
                         Choice(vec![
@@ -3942,10 +3871,10 @@ impl App {
                     ("COMPACT · ICONS ONLY".into(), Hit::Compact(true), self.sidebar_rules.compact),
                 ])),
                 ("TAB ROWS".into(), Choice(vec![
-                    ("TWO LINES · WHERE, AND WHAT'S HAPPENING".into(), Hit::TabState(true), self.behavior.tab_state),
+                    ("ADAPTIVE · LOCATION AND ACTIVITY".into(), Hit::TabState(true), self.behavior.tab_state),
                     ("ONE LINE".into(), Hit::TabState(false), !self.behavior.tab_state),
                 ])),
-                ("".into(), Info("Under each title, where the tab is: its folder and branch, its host or its site. At the row's end, what it's doing: how long a command has run, a port it listens on, a failure or a finish you haven't seen yet, or that it waits for you. Only waiting fills with colour.".into())),
+                ("".into(), Info("Adaptive rows show the folder, branch or site below the title. When space runs short, the rows tighten to one line and keep activity indicators visible. More space brings the details back.".into())),
                 ("ASSISTANTS IN TAB ROWS".into(), Choice(vec![
                     ("STATUS, QUESTION & ANSWERS".into(), Hit::Ledger(true), self.behavior.ledger),
                     ("A DOT".into(), Hit::Ledger(false), !self.behavior.ledger),
@@ -4384,7 +4313,12 @@ impl App {
                 ("".into(), Info("Global Privacy Control (Sec-GPC: 1) and Do Not Track on every request · sites that honour it stop selling what they see; the rest ignore it".into())),
                 ("CLEAR".into(), Buttons(vec![("COOKIES · ALL SITES".into(), icons::WARNING, Hit::ClearBrowsing(0)), ("THE CACHE".into(), icons::RELOAD, Hit::ClearBrowsing(1))])),
                 ("".into(), Info("cookies: every site signs you out, the containers included · the cache: pages fetch fresh; nothing of yours is touched".into())),
-                ("AUTOFILL".into(), Info("When you sign in, pay or give an address on a page, nus offers to keep it; back in a field that asks for it, nus lists what it kept under the field, and a new account's password field offers a strong one. Kept in this profile, encrypted with its keychain key: sign-ins go only to the site they were saved for, cards only to secure pages, and a card's security code is never kept. Never in incognito.".into())),
+                ("AUTOFILL".into(), Info("Choose a saved sign-in, card or address under a field on a secure page. nus offers a strong password for new accounts and asks before saving. This profile encrypts saved details with its keychain key. Sign-ins stay on the site where you saved them. nus never saves card security codes. Autofill is off in incognito.".into())),
+                ("".into(), if crate::passwords::has_passwords_app() && !crate::private::enabled() {
+                    Buttons(vec![("OPEN APPLE PASSWORDS".into(), icons::OPEN_EXTERNAL, Hit::OpenPasswords)])
+                } else {
+                    Info("The list shows sign-ins saved in this profile.".into())
+                }),
                 ("".into(), Info("payments: Google Pay opens its own window · Apple Pay is Safari's, so on a Mac a card field offers the page in Safari".into())),
                 ("".into(), Buttons(vec![("FORGET SAVED PASSWORDS".into(), icons::WARNING, Hit::ForgetPasswords), ("FORGET CARDS AND ADDRESSES".into(), icons::WARNING, Hit::ForgetWallet)])),
                 ("ENGINE".into(), Info(format!("Chromium {}", crate::chromium_version()))),
@@ -4515,50 +4449,71 @@ impl App {
                 let has_key = crate::syncui::key().is_some();
                 let notes = crate::syncui::notes_enabled();
                 let ready = has_key && (!b.sync_folder.is_empty() || !b.sync_git.is_empty());
-                vec![
-                    ("".into(), Info("Keep your settings, rules and layouts the same on every device you use. Everything is encrypted on this device before it goes anywhere; without your key, the files are unreadable.".into())),
-                    ("STATUS".into(), Info(if ready { self.sync_status() } else if !has_key { "Not set up · start with step 1".into() } else { "Almost there · choose where to sync in step 2".into() })),
-                    ("STEP 1 · YOUR KEY".into(), Section),
-                    ("ENCRYPTION KEY".into(), Buttons({
-                        let mut v = vec![(if has_key { "SHOW & COPY MY KEY".into() } else { "CREATE A KEY".into() }, icons::SHIELD, Hit::SyncKey), ("I HAVE A KEY FROM ANOTHER DEVICE".into(), icons::ENTER, Hit::SyncEdit(2))];
-                        if has_key { v.push(("FORGET THIS KEY".into(), icons::CLOSE, Hit::SyncForget)); }
-                        v
+                let connected=!b.sync_folder.is_empty()||!b.sync_git.is_empty();
+                let account = crate::forge::load();
+                let account_action = git_account_action(account.is_some(), crate::forge::client_id().is_some());
+                let mut rows=vec![
+                    ("STATUS".into(), Info(self.sync_status_with(account.as_ref()))),
+                    ("PROFILE SYNC".into(), Buttons({
+                        let mut actions=vec![(if connected {"MANAGE".into()}else{"CREATE OR JOIN".into()},icons::USER,Hit::MeWalk(0))];
+                        if ready {actions.push(("SYNC NOW".into(),icons::RELOAD,Hit::SyncNow));}
+                        if connected {actions.push(("THIS DEVICE ONLY".into(),icons::EYE_SLASH,Hit::SyncTool(SyncTool::Local)));}
+                        actions
                     })),
-                    ("".into(), Info("First device: create a key. Every other device: paste that same key. Keep a copy somewhere safe; nus can't recover it for you.".into())),
-                    ("STEP 2 · WHERE TO SYNC".into(), Section),
-                    ("A SYNCED FOLDER".into(), Buttons(vec![(if b.sync_folder.is_empty() { "CHOOSE A FOLDER".into() } else { format!("FOLDER · {}", crate::app::fit_cmd(&b.sync_folder, 36)) }, icons::FOLDER, Hit::SyncEdit(0))])),
-                    ("".into(), Info("A folder your system already syncs, such as iCloud Drive, Dropbox or Syncthing.".into())),
-                    ("A PRIVATE GIT REPOSITORY".into(), Buttons({
-                        let mut v = vec![(if b.sync_git.is_empty() { "SET A REPOSITORY".into() } else { format!("GIT · {}", crate::app::fit_cmd(&b.sync_git, 36)) }, icons::GITHUB, Hit::SyncEdit(1)), ("SIGN IN TO GITHUB, GITLAB…".into(), icons::USER, Hit::MeWalk(1))];
-                        if crate::forge::load().is_some() { v.push(("SIGN OUT".into(), icons::CLOSE, Hit::ForgeForget)); }
-                        v
+                    ("".into(),Info("Sync keeps encrypted copies of your profile, appearance, layouts and folders. You can connect a folder, a private repository or both.".into())),
+                    ("DESTINATIONS".into(),Section),
+                    ("FOLDER".into(),Buttons({
+                        let mut actions=vec![("CHOOSE FOLDER".into(),icons::FOLDER,Hit::SyncEdit(0))];
+                        if !b.sync_folder.is_empty(){actions.push(("DISCONNECT".into(),icons::CLOSE,Hit::SyncTool(SyncTool::DisconnectFolder)));}
+                        actions
                     })),
-                    ("".into(), Info(match crate::forge::load() {
-                        Some(f) => format!("Signed in to {}. The token stays on this device and is only sent to that service.", f.word()),
-                        None => "GitHub, GitLab, Forgejo or Gitea. Use one or both destinations.".into(),
+                    ("PRIVATE GIT".into(),Buttons({
+                        let mut actions=vec![(account_action.to_ascii_uppercase(),icons::GITHUB,Hit::SyncEdit(1)),("GIT REMOTE".into(),icons::NETWORK,Hit::SyncTool(SyncTool::Remote))];
+                        if !b.sync_git.is_empty(){actions.push(("DISCONNECT".into(),icons::CLOSE,Hit::SyncTool(SyncTool::DisconnectGit)));}
+                        actions
                     })),
-                    ("GIT IN YOUR SHELLS".into(), Choice(if crate::forge::load().is_some() {
-                        vec![("USES THIS SIGN-IN".into(), Hit::ForgeGit(!b.forge_git), b.forge_git)]
-                    } else {
-                        vec![("SIGN IN FIRST".into(), Hit::ForgeGit(false), false)]
-                    })),
-                    ("".into(), Info(match crate::forge::load() {
-                        Some(f) => format!("git push and pull over https to {} sign in as {} without asking: nus becomes git's credential helper for that host (in ~/.gitconfig), answering only while nus runs. Off takes the line out again.", crate::forge::host_name(&f.host), f.user),
-                        None => "After you sign in above, git in every shell can use that sign-in too.".into(),
-                    })),
-                    ("STEP 3 · WHAT & WHEN".into(), Section),
-                    ("PERSONAL NOTES & HISTORY".into(), Choice(vec![("ON".into(), Hit::SyncNotes(true), notes), ("OFF".into(), Hit::SyncNotes(false), !notes)])),
-                    ("".into(), Info("Includes saved revisions, sources and trash. Enable on each device. Turning it off leaves existing copies in place. Drafts and project notes stay local.".into())),
-                    ("ALSO SYNC OPEN TABS".into(), Choice(vec![("YES".into(), Hit::SyncSession(true), b.sync_session), ("NO".into(), Hit::SyncSession(false), !b.sync_session)])),
-                    ("".into(), Info("Settings, rules, layouts, folders, port labels, assistant memory and site preferences always sync. Cookies, caches, downloads and shell history never do.".into())),
-                    ("HOW OFTEN".into(), Choice(vec![
-                        ("ONLY WHEN I ASK".into(), Hit::SyncEvery(0), b.sync_every_min == 0),
-                        ("EVERY 5 MIN".into(), Hit::SyncEvery(5), b.sync_every_min == 5),
-                        ("EVERY 10 MIN".into(), Hit::SyncEvery(10), b.sync_every_min == 10),
-                        ("EVERY 30 MIN".into(), Hit::SyncEvery(30), b.sync_every_min == 30),
-                    ])),
-                    ("WHEN QUITTING".into(), Choice(vec![("SYNC ONE LAST TIME".into(), Hit::SyncAtQuit(true), b.sync_at_quit), ("DON'T".into(), Hit::SyncAtQuit(false), !b.sync_at_quit)])),
-                    ("".into(), Buttons(vec![("SYNC NOW".into(), icons::RELOAD, Hit::SyncNow), ("HOW SYNC WORKS".into(), icons::BOOK, Hit::MeWalk(0))])),
+                ];
+                if let Some(f)=account{
+                    rows.push(("".into(),Buttons(vec![(format!("SIGN OUT · {}",f.word()),icons::CLOSE,Hit::ForgeForget)])));
+                    rows.push(("GIT IN YOUR SHELLS".into(),Choice(vec![("USE SIGN-IN".into(),Hit::ForgeGit(true),b.forge_git),("OFF".into(),Hit::ForgeGit(false),!b.forge_git)])));
+                    rows.push(("".into(),Info("Optional. This updates the Git credential helper for this host in your global Git configuration.".into())));
+                }
+                if has_key{
+                    rows.push(("DEVICES & RECOVERY".into(),Section));
+                    if ready{rows.push(("PAIRING".into(),Buttons(vec![("ADD A DEVICE".into(),icons::BROADCAST,Hit::SyncTool(SyncTool::Offer)),("SHOW DEVICES".into(),icons::USER,Hit::SyncTool(SyncTool::Devices))])));}
+                    let mut tools=vec![("RECOVERY WORDS".into(),icons::SHIELD,Hit::SyncKey)];
+                    if ready{tools.push(("REPLACE KEY".into(),icons::RELOAD,Hit::SyncTool(SyncTool::Rotate)));}
+                    tools.push(("FORGET".into(),icons::CLOSE,Hit::SyncForget));
+                    rows.push(("ENCRYPTION".into(),Buttons(tools)));
+                    rows.push(("REVIEW".into(), Buttons(vec![("SAVED VERSIONS".into(),icons::RELOAD,Hit::SyncTool(SyncTool::Versions))])));
+                }
+                rows.extend(vec![
+                    ("WHAT TRAVELS".into(),Section),
+                    ("PERSONAL DATA & RULES".into(),Choice(vec![("ON".into(),Hit::SyncPersonal(true),b.sync_personal),("OFF".into(),Hit::SyncPersonal(false),!b.sync_personal)])),
+                    ("".into(),Info("Includes assistant memory, saved reading, legacy notes, site preferences, port labels and executable rules. Enable only for a profile you trust.".into())),
+                    ("OPEN TABS".into(),Choice(vec![("ON".into(),Hit::SyncSession(true),b.sync_session),("OFF".into(),Hit::SyncSession(false),!b.sync_session)])),
+                    ("".into(),Info("Cookies, passwords, downloads and running shells stay here. Turning a category off leaves existing copies in place.".into())),
+                ]);
+                if has_key {
+                    rows.push(("PERSONAL NOTES & HISTORY".into(),Choice(vec![("ON".into(),Hit::SyncNotes(true),notes),("OFF".into(),Hit::SyncNotes(false),!notes)])));
+                    rows.push(("".into(),Info("Includes saved revisions, sources and trash. Enable on each device. Drafts and project notes stay local.".into())));
+                }
+                rows.push(("CHECK FOR CHANGES".into(),Choice(vec![
+                    ("MANUAL".into(),Hit::SyncEvery(0),b.sync_every_min==0),
+                    ("5 MIN".into(),Hit::SyncEvery(5),b.sync_every_min==5),
+                    ("10 MIN".into(),Hit::SyncEvery(10),b.sync_every_min==10),
+                    ("30 MIN".into(),Hit::SyncEvery(30),b.sync_every_min==30)])));
+                if b.sync_every_min>0{
+                    rows.push(("".into(),Info("Edits are grouped for a few seconds. NUS also checks when you return and at the interval above.".into())));
+                    rows.push(("SYNC WHEN QUITTING".into(),Choice(vec![("ON".into(),Hit::SyncAtQuit(true),b.sync_at_quit),("OFF".into(),Hit::SyncAtQuit(false),!b.sync_at_quit)])));
+                }
+                rows.extend(vec![
+                    ("LOCAL RECOVERY".into(),Section),
+                    ("AUTOMATIC SNAPSHOTS".into(),Choice(vec![("ON".into(),Hit::SyncSnapshots(true),b.sync_snapshots),("OFF".into(),Hit::SyncSnapshots(false),!b.sync_snapshots)])),
+                    ("".into(),Info("Keep up to ten encrypted versions on this device. NUS checks for changes every 15 minutes while running.".into())),
+                    ("SNAPSHOTS".into(),Buttons(vec![("SAVE SNAPSHOT".into(),icons::HISTORY,Hit::SyncTool(SyncTool::Snapshot)),("BROWSE".into(),icons::FOLDER,Hit::SyncTool(SyncTool::Snapshots))])),
+                    ("PORTABLE BACKUP".into(),Buttons(vec![("EXPORT".into(),icons::DOWNLOAD,Hit::SyncTool(SyncTool::Export)),("RESTORE AS COPY".into(),icons::HISTORY,Hit::SyncTool(SyncTool::Import))])),
+                    ("".into(),Info("Includes profile, appearance, folders, reading, memory and saved personal Notes. Store the separate backup words away from the file.".into())),
                     ("YOUR PHONE".into(), Section),
                     ("PHONE PAGE".into(), Choice(vec![("ON".into(), Hit::Phone(true), b.phone), ("OFF".into(), Hit::Phone(false), !b.phone)])),
                     ("".into(), match crate::phone::current() {
@@ -4569,7 +4524,8 @@ impl App {
                         Some(p) if b.phone => Info(format!("Your phone will ask once whether to trust this page. Its fingerprint should be sha-256 {}.", p.fingerprint.to_lowercase())),
                         _ => Info("".into()),
                     }),
-                ]
+                ]);
+                rows
             }
             11 => {
                 let mac = cfg!(target_os = "macos");
@@ -4627,12 +4583,24 @@ impl App {
                     let others=crate::install::other_profiles().len();
                     rows.push(("PROFILE".into(),Caption));
                     rows.push(("THIS COPY USES".into(),Choice(vec![("SHARED PROFILE".into(),Hit::ProfileSeparate(false),!own),("OWN PROFILE".into(),Hit::ProfileSeparate(true),own)])));
-                    let mut says=if place.separate {"This copy keeps its own profile. ".to_string()} else {"Every copy of nus on this channel shares one profile: settings, sessions, sign-ins and pages. One copy uses it at a time; a newer version saves a recoverable copy before upgrading it. ".to_string()};
+                    let channel = match place.channel_root.file_name().and_then(|n| n.to_str()) {
+                        Some("release") => "Stable",
+                        Some("preview") => "Preview",
+                        _ => "Development",
+                    };
+                    let mut says = if place.separate {
+                        format!("This {channel} copy has its own local profile. In-app updates keep it. ")
+                    } else {
+                        format!("{channel} updates and reinstalls on this computer keep your name, shells, settings, sessions and sign-ins. Only one copy can use this profile at a time. ")
+                    };
                     if own!=place.separate {says.push_str("Your change applies when this copy restarts. ");}
                     says.push_str(&format!("In {}", place.root.display()));
                     if others>0 {says.push_str(&format!(" · {others} other profile{} in this channel", if others==1 {""} else {"s"}));}
                     says.push('.');
                     rows.push(("".into(),Info(says)));
+                    if channel == "Preview" && !place.separate {
+                        rows.push(("MOVING TO STABLE".into(),Info("To install Stable alongside Preview, run nus channel stable --carry from Preview. This copies missing files once, including your name, shells and settings. Sign-ins and sessions stay here.".into())));
+                    }
                     rows.push(("".into(),Buttons(vec![("SHOW PROFILES".into(),icons::FOLDER,Hit::ProfileFolder)])));
                 }
                 rows.push(("PROFILE COMPATIBILITY".into(),Info(crate::compatibility::summary())));
@@ -4655,7 +4623,7 @@ impl App {
     fn tile_hint(&self, k: usize) -> String {
         match k {
             0 => format!("{} · {} · {}", self.preset_name.to_lowercase(), if self.theme.mode == nus_render::Mode::Ink { "light text" } else { "dark text" }, self.surface.shell.name()),
-            1 => if self.sound.prefs.enabled { format!("on · {}%", (self.sound.prefs.volume * 100.0).round()) } else { "off".into() },
+            SEC_SOUND => if self.sound.prefs.enabled { format!("Resonance · {}%", (self.sound.prefs.volume * 100.0).round()) } else { "Agent sounds off".into() },
             2 => format!("start page: {}", match self.behavior.then {
                 Then::Palette => "command palette", Then::Prompt => "home prompt", Then::HomePage => "home page", Then::Layout => "custom layout",
                 Then::LastPage => "the last page", Then::Restore => "saved session", Then::Shell => "shell",
@@ -4848,7 +4816,10 @@ impl App {
         }
 
         // Content, scrolling within its column.
+        let startup = p.section == SEC_STARTUP;
+        let terminal = p.section == SEC_TERMINAL;
         let studio = p.section==SEC_LOOK;
+        let frame = studio && self.look_tab == LOOK_SURFACE;
         let control_label=if studio {Style {color:surface::mix(t.paper,t.ink,0.83),..strong}} else {dim};
         let mut content = Rect::new(r.x + nav_w, top, r.w - nav_w, (r.bottom() - top).max(1.0));
         let pad = self.px(if tiles {18.0} else if studio {32.0} else {40.0});
@@ -4858,23 +4829,69 @@ impl App {
             scene.layer(Some(content));
             let area=Rect::new(cx,top,maxw,content.h);
             top=self.studio_header(scene,area).min(r.bottom());
+            if self.look_tab == LOOK_CURSOR && self.studio.gallery.slot.is_none() {
+                top = self.draw_cursor_sample(scene, Rect::new(cx,top,maxw,r.bottom()-top));
+            } else {
+                self.studio.cursor = Default::default();
+            }
             content.y=top;
             content.h=(r.bottom()-top).max(0.0);
         } else {
             self.studio=Default::default();
         }
+        if startup {
+            content = self.start_header(scene, p, content);
+            top = content.y;
+        } else if terminal {
+            content = self.terminal_header(scene, p, content);
+            top = content.y;
+        }
+        // Read the on-disk catalog once so the shortcut strip and the gallery
+        // agree on IDs, even if a theme is being imported while we draw.
+        let gallery = (studio && self.look_tab == LOOK_PRESETS && self.studio.gallery.slot.is_none())
+            .then(|| self.rows_for(SEC_LOOK));
+        if let Some(rows) = gallery.as_ref().filter(|_| content.h >= self.px(228.0)) {
+            if let Some(cards) = rows.iter().find_map(|(_, c)| match c {
+                Control::Cards(cards) => Some(cards),
+                _ => None,
+            }) {
+                let h = self.px(46.0);
+                content.h -= h;
+                self.theme_shortcuts(scene, Rect::new(cx, content.bottom(), maxw, h), cards);
+            }
+        }
         self.studio.viewport=content.h;
+        let resizing_frame = self.studio.resizing_frame.take();
         let scroll = p.scroll.max(0.0);
         let content_hit_start = self.settings_hits.len();
         scene.layer(Some(content));
-        let mut y = top + self.px(if studio {18.0} else {28.0}) - scroll;
+        let mut y = top + self.px(if studio && self.look_tab == LOOK_PRESETS { 2.0 } else if studio {18.0} else {28.0}) - scroll;
         let wm = Style { font: self.f.wordmark, px: self.px(34.0), color: ink, tracking: 0.0 };
-        if p.section != 14 && !studio {
+        if p.section != 14 && !studio && !startup && !terminal {
             self.fonts.draw(scene, wm, cx, y + self.px(30.0), &SECTIONS[p.section].0.to_lowercase());
             y += self.px(58.0);
         }
         let label_w = if tiles { self.px(140.0) } else { self.px(200.0) };
-        let rows = self.rows_for(p.section);
+        let rows = if startup {
+            y = self.draw_start_fields(scene, content, scroll);
+            Vec::new()
+        } else if terminal {
+            y = self.draw_terminal_fields(scene, content, scroll);
+            Vec::new()
+        } else if let Some(rows) = gallery {
+            rows
+        } else if let Some(dark) = self.studio.gallery.slot.filter(|_| studio) {
+            y = self.theme_slot_picker(scene, Rect::new(cx, y, maxw, content.h), dark);
+            Vec::new()
+        } else if studio && self.look_tab == LOOK_CURSOR {
+            y = self.draw_cursor_settings(scene, p, Rect::new(cx,y,maxw,content.h));
+            Vec::new()
+        } else if studio && self.look_tab == LOOK_FONTS {
+            y = self.draw_font_studio(scene, p, Rect::new(cx,y,maxw,content.h));
+            Vec::new()
+        } else {
+            self.rows_for(p.section)
+        };
         let helped: Vec<bool> = (0..rows.len()).map(|i| matches!(rows.get(i + 1), Some((_, Control::Help(_) | Control::Caption | Control::Section)))).collect();
         let mut collapsed=false;
         let mut after_grid=false;
@@ -4890,23 +4907,28 @@ impl App {
             let dim = if connections { Style { tracking: 0.0, ..dim } } else { dim };
             // Keep the catalogue row and its search index. Navigation is pinned above the scroll clip.
             if studio && matches!(&control,Control::Strip(items) if items.iter().any(|(_,h,_)|matches!(h,Hit::LookTab(_)))) { continue; }
-            let specimens=studio && matches!(&control,Control::Choice(items) if matches!(items.first(),Some((_,Hit::Material(_) | Hit::CurShape(_),_))));
-            let targets=matches!(&control,Control::Choice(items) if items.iter().any(|(_,h,_)|matches!(h,Hit::ThemeTarget(_))));
+            let (cx, maxw, last_cell) = match &control {
+                Control::Slider(kind, ..) if frame => self.frame_slider_cell(*kind, cx, maxw),
+                _ => (cx, maxw, true),
+            };
+            let frame_slider = frame && matches!(control, Control::Slider(..));
+            let specimens=studio && matches!(&control,Control::Choice(items) if matches!(items.first(),Some((_,Hit::Material(_),_))));
+            if studio && look::header_control(&control).is_some() { continue; }
             if let Control::Disclosure(_,on)=&control {collapsed=!*on;}
             else if collapsed {continue;}
             // A grid ends on its own gap; help under it closes that up.
             if after_grid && matches!(control, Control::Help(_)) { y -= self.px(14.0); }
             after_grid = matches!(control, Control::Pics(_) | Control::Cards(_) | Control::Art(_) | Control::Actions(_) | Control::Tokens(..));
             // Full-width controls: caption above, the control across the column.
-            let stacked = specimens || matches!(control, Control::Choice(_) | Control::Buttons(_) | Control::Slider(..) | Control::Keys(..) | Control::Stepper(..))
+            let stacked = specimens || frame_slider || matches!(control, Control::Choice(_) | Control::Buttons(_) | Control::Slider(..) | Control::Keys(..) | Control::Stepper(..))
                 && (tiles || p.section==14 || (studio && (k.is_empty() || maxw<self.px(580.0))) || self.fonts.measure(label, &k) > label_w - self.px(14.0));
-            let full = stacked || matches!(control, Control::AppIcons | Control::Intelligence | Control::Mercury | Control::DrawerPreview | Control::ProfileOrbit | Control::ShellList | Control::FontProof | Control::Strip(_) | Control::Cards(_) | Control::Tokens(..) | Control::Art(_) | Control::Pics(_) | Control::Actions(_) | Control::Sources(_))
+            let full = stacked || matches!(control, Control::AppIcons | Control::Intelligence | Control::DrawerPreview | Control::ProfileOrbit | Control::ShellList | Control::Strip(_) | Control::Cards(_) | Control::Tokens(..) | Control::Art(_) | Control::Pics(_) | Control::Actions(_) | Control::Sources(_))
                 || matches!(control, Control::Info(_) | Control::Help(_) | Control::SavedCommand(_) | Control::UpdateStatus(_) | Control::Disclosure(..));
             let cap_h = if full && !k.is_empty() && !matches!(control,Control::Disclosure(..)) { self.px(26.0) } else { 0.0 };
             let report_actions = matches!(&control, Control::Actions(items) if items.iter().any(|(_,_,_,h)| matches!(h, Hit::Report(_))));
             let mut card_w = self.px(if report_actions {220.0} else {168.0}).min((maxw - self.px(6.0)).max(self.px(60.0)));
             let samples=matches!(control,Control::Cards(_));
-            let card_h = self.px(if samples {108.0} else {104.0});
+            let card_h = self.px(if samples && maxw < self.px(510.0) {176.0} else if samples {190.0} else {104.0});
             let gap = self.px(if samples {16.0} else {14.0});
             let per_row = if samples {
                 let (per,width)=self.studio_samples_grid(maxw);
@@ -4914,22 +4936,28 @@ impl App {
                 per
             } else { ((maxw + gap) / (card_w + gap)).floor().max(1.0) as usize };
             let text_w = if full { maxw } else { maxw - label_w };
+            let cue = match &control {
+                Control::Cue(_, _, note) => Some(self.cue_layout(maxw, note)),
+                _ => None,
+            };
             let rh = match &control {
+                Control::Cue(..) => cue.as_ref().unwrap().height,
                 Control::UpdateStatus(view)=>self.update_status_height(view,maxw),
                 Control::Disclosure(..)=>self.px(46.0),
                 Control::SavedCommand(i) => self.saved_card_height(*i,maxw),
                 Control::AppIcons=>self.icon_choices_height(maxw)+cap_h+self.px(18.0),
-                Control::Mercury => self.mercury_settings_height(maxw) + cap_h + self.px(18.0),
                 Control::DrawerPreview => self.drawer_preview_height() + cap_h,
                 Control::ProfileOrbit => self.profile_orbit_height(maxw) + cap_h,
                 Control::ShellList => self.shell_list_height() + cap_h,
                 Control::Intelligence => cap_h + self.px(124.0),
-                Control::FontProof => self.px(226.0) + cap_h,
                 Control::Pics(cards) => cap_h + cards.len().div_ceil(per_row) as f32 * (card_h + self.px(50.0) + gap) + self.px(10.0),
                 Control::Actions(items) => cap_h + items.len().div_ceil(per_row) as f32 * (self.px(94.0) + gap) + self.px(10.0),
-                Control::Strip(items) if studio && items.first().is_some_and(|(_,h,_)|workspace::is_studio_font(*h)) => cap_h + self.studio_fonts_height(items,maxw),
-                Control::Choice(items) if targets => self.studio_targets_height(maxw,items),
                 Control::Choice(items) if specimens => self.studio_options_height(items,maxw),
+                Control::Choice(items) if frame => {
+                    let widths: Vec<_> = items.iter().map(|(name, hit, _)| self.frame_choice_width(name, *hit)).collect();
+                    self.px(42.0) * wrap_count(&widths, self.px(8.0), text_w) as f32
+                }
+                Control::Slider(..) if frame => self.px(38.0),
                 Control::Slider(kind,..) if studio => self.px(if *kind==Slider::Motion {86.0}else{43.0}),
                 Control::Strip(items) => cap_h + self.px(10.0) + wrap_count(&items.iter().map(|(text,_,_)|(self.fonts.measure(strong,text)+self.px(28.0)+1.0).ceil().min(maxw)).collect::<Vec<_>>(),self.px(10.0),maxw) as f32*self.px(44.0),
                 Control::Cards(cards) => {
@@ -4939,6 +4967,10 @@ impl App {
                 Control::Art(cards) => {
                     let rows = (cards.len() + per_row - 1) / per_row;
                     cap_h + rows as f32 * (card_h + self.px(50.0) + gap) + self.px(10.0)
+                }
+                Control::Tokens(items, true) if frame => {
+                    let (cols, _, stride) = self.frame_token_grid(maxw, items.len());
+                    cap_h + items.len().div_ceil(cols) as f32 * stride + self.px(6.0)
                 }
                 Control::Tokens(items, big) => {
                     let (tw, th) = if *big { (self.px(84.0), self.px(64.0) + self.px(34.0)) } else { (self.px(34.0), self.px(34.0)) };
@@ -4978,6 +5010,15 @@ impl App {
             let rh = rh + if stacked || matches!(control, Control::Info(_) | Control::Help(_)) { cap_h } else { 0.0 };
             // Help sits close under its setting.
             let rh = if matches!(control, Control::Help(_)) { rh - self.px(8.0) } else { rh };
+            // Expanding the transparent margin can wrap rows above the
+            // active slider. Keep its value and track inside the viewport.
+            if frame && matches!(control, Control::Slider(kind, ..) if Some(kind) == resizing_frame) {
+                let offset = y - y.clamp(top, (content.bottom() - rh).max(top));
+                if offset != 0.0 {
+                    p.scroll = (scroll + offset).max(0.0);
+                    self.dirty = true;
+                }
+            }
             if self.settings_target == Some((p.section,self.look_tab,row_index)) {
                 p.scroll=(y+scroll-top-self.px(16.0)).max(0.0);
                 self.settings_target=None;
@@ -5015,8 +5056,19 @@ impl App {
                 if !k.is_empty() && !matches!(control,Control::Disclosure(..)) {
                     let heading = self.fit(control_label, &k, maxw);
                     self.fonts.draw(scene, control_label, cx, y + self.px(12.0), &heading);
+                    if frame {
+                        let note = match &control {
+                            Control::Choice(_) if specimens => "Hover to preview · Click to apply",
+                            Control::Tokens(_, true) => "Shared with Colors",
+                            _ => "",
+                        };
+                        let x = cx + maxw - self.fonts.measure(dim, note);
+                        if !note.is_empty() && x > cx + self.fonts.measure(control_label, &heading) + self.px(12.0) {
+                            self.fonts.draw(scene, dim, x, y + self.px(12.0), note);
+                        }
+                    }
                 }
-            } else {
+            } else if cue.is_none() {
                 self.fonts.draw(scene, control_label, cx, base, &k);
             }
             // In the studio, unlabelled rows run the full column.
@@ -5035,8 +5087,17 @@ impl App {
                 Control::SavedCommand(i) => {
                     self.draw_saved_card(scene,Rect::new(cx,y,maxw,rh),i);
                 }
-                Control::AppIcons=>self.draw_icon_choices(scene,Rect::new(cx,y+cap_h,maxw,self.icon_choices_height(maxw))),
-                Control::Mercury => self.draw_mercury_settings(scene, Rect::new(cx, y+cap_h, maxw, self.mercury_settings_height(maxw))),
+                Control::AppIcons => {
+                    let area = Rect::new(cx, y + cap_h, maxw, self.icon_choices_height(maxw));
+                    self.draw_icon_choices(scene, area);
+                    if std::mem::take(&mut self.studio.reveal_icon_menu) {
+                        let delta = self.icon_menu_scroll_delta(area, content);
+                        if delta != 0.0 {
+                            p.scroll = (scroll + delta).max(0.0);
+                            self.dirty = true;
+                        }
+                    }
+                }
                 Control::DrawerPreview => self.draw_drawer_preview(scene, Rect::new(cx, y+cap_h, maxw, self.drawer_preview_height())),
                 Control::ProfileOrbit => self.draw_profile_orbit(scene, Rect::new(cx, y+cap_h, maxw, self.profile_orbit_height(maxw))),
                 Control::ShellList => self.draw_shell_list(scene, Rect::new(cx, y+cap_h, maxw, self.shell_list_height())),
@@ -5046,7 +5107,6 @@ impl App {
                     let line = self.fit(dim, self.intel_sends(), maxw);
                     self.fonts.draw(scene, dim, cx, y + cap_h + self.px(98.0), &line);
                 }
-                Control::FontProof => {self.draw_type_proof(scene,Rect::new(cx,y+cap_h,maxw,self.px(206.0)));}
                 Control::Caption | Control::Section => {}
                 Control::Pics(cards) => {
                     for (i, (name, caption, pic, hit, on)) in cards.into_iter().enumerate() {
@@ -5154,14 +5214,11 @@ impl App {
                     let w = self.fonts.measure(strong, &value);
                     self.fonts.draw(scene, strong, r1.right() + (vw - w) * 0.5, base, &value);
                 }
-                Control::Strip(items) if studio && items.first().is_some_and(|(_,h,_)|workspace::is_studio_font(*h)) => {
-                    self.draw_studio_fonts(scene,Rect::new(cx,y+cap_h,maxw,rh-cap_h),items);
-                }
                 Control::Choice(items) if specimens => {
                     self.studio_options(scene,Rect::new(cx,y+cap_h,maxw,rh-cap_h),items);
                 }
-                Control::Choice(items) if targets => {
-                    self.studio_targets(scene,Rect::new(cx,y+cap_h,maxw,rh-cap_h),items);
+                Control::Choice(items) if frame => {
+                    self.draw_frame_choices(scene, Rect::new(vx, y + cap_h, text_w, rh - cap_h), items);
                 }
                 Control::Slider(kind,v,text) if studio => {
                     self.studio_slider(scene,Rect::new(vx,y+cap_h+self.px(4.0),text_w,rh-cap_h),kind,v,&text);
@@ -5198,7 +5255,8 @@ impl App {
                         let cy=y+cap_h+self.px(7.0)+(n/per_row) as f32*(card_h+gap);
                         let card=Rect::new(x,cy,card_w,card_h);
                         if card.bottom()>=content.y && card.y<content.bottom() {
-                            self.studio_sample(scene,card,sample);
+                            let trial = self.studio.gallery.trial.as_ref().is_some_and(|t| t.name == sample.theme.name);
+                            self.workspace_theme_card(scene, card, sample.index, &sample.theme, sample.selected, trial, sample.pinned);
                         }
                     }
                 }
@@ -5219,6 +5277,9 @@ impl App {
                         x += card_w + gap;
                         n += 1;
                     }
+                }
+                Control::Tokens(items, true) if frame => {
+                    self.draw_frame_tokens(scene, Rect::new(cx, y + cap_h, maxw, rh - cap_h), items);
                 }
                 Control::Tokens(items, big) => {
                     let (tw, th) = if big { (self.px(84.0), self.px(64.0)) } else { (self.px(34.0), self.px(34.0)) };
@@ -5297,38 +5358,8 @@ impl App {
                         ly += self.px(m::UI_PX * 1.5);
                     }
                 }
-                Control::Cue(e, ci, note) => {
-                    // The speaker: on, or slashed for quiet. Click toggles;
-                    // quiet remembers nothing, so back on is the event's default cue.
-                    let quiet = ci.is_none();
-                    let isz = self.px(15.0);
-                    let hit_r = Rect::new(vx - self.px(6.0), base - self.px(m::LABEL_PX) - self.px(8.0), isz + self.px(12.0), self.px(m::LABEL_PX) + self.px(16.0));
-                    let default_ci = crate::sound::NAMES.iter().position(|n| *n == crate::sound::EVENTS[e].1).unwrap_or(0);
-                    self.fonts.draw_icon(scene, if quiet { icons::SPEAKER_OFF } else { icons::SPEAKER }, isz, vx, base - isz + self.px(2.0), if quiet { t.dim } else { ink });
-                    self.settings_hits.push((hit_r, if quiet { Hit::EventCue(e, default_ci) } else { Hit::EventCue(e, usize::MAX) }));
-                    let mut x = vx + isz + self.px(16.0);
-                    // The cue's name, a chip that plays it; a caret walks the palette.
-                    let name = ci.map(|i| crate::sound::NAMES[i].caps()).unwrap_or_else(|| "QUIET".to_string());
-                    let w = self.fonts.measure(label, &name) + self.px(20.0);
-                    let chip = Rect::new(x, base - self.px(m::LABEL_PX) - self.px(6.0), w, self.px(m::LABEL_PX) + self.px(12.0));
-                    if quiet {
-                        scene.outline(chip, self.px(m::HAIRLINE), t.dim);
-                        self.fonts.draw(scene, dim, x + self.px(10.0), base - self.px(1.0), &name);
-                    } else {
-                        scene.rect(chip, ink);
-                        self.fonts.draw(scene, Style { color: self.on_fill(ink), ..label }, x + self.px(10.0), base - self.px(1.0), &name);
-                        self.settings_hits.push((chip, Hit::Play(ci.unwrap_or(0))));
-                    }
-                    x += w + self.px(6.0);
-                    let csz = self.px(12.0);
-                    let next = Rect::new(x, chip.y, csz + self.px(12.0), chip.h);
-                    self.fonts.draw_icon(scene, icons::CARET_RIGHT, csz, x + self.px(6.0), base - csz + self.px(1.0), if quiet { t.dim } else { ink });
-                    self.settings_hits.push((next, Hit::EventNext(e)));
-                    x += next.w + self.px(10.0);
-                    if !note.is_empty() {
-                        let ns = self.fit(dim, &note, (cx + maxw - x).max(self.px(40.0)));
-                        self.fonts.draw(scene, dim, x, base, &ns);
-                    }
+                Control::Cue(i, enabled, _) => {
+                    self.draw_sound_cue(scene, Rect::new(cx, y, maxw, rh), cue.unwrap(), i, &k, enabled);
                 }
                 Control::Tabs(rows) => {
                     // A 248px sidebar in miniature, one row per result.
@@ -5436,13 +5467,18 @@ impl App {
                     }
                 }
             }
-            if !matches!(control_kind, 0) && !helped[row_index] {
+            if !frame && !matches!(control_kind, 0) && !helped[row_index] {
                 scene.hline(cx, y + rh - self.px(m::HAIRLINE), maxw, self.px(m::HAIRLINE), t.tint);
             }
-            y += rh;
+            if last_cell { y += rh; }
         }
         // Remember the reach so the wheel can clamp.
         self.settings_scroll_max = (y + scroll - content.bottom() + self.px(32.0)).max(0.0);
+        if startup {
+            if let Some(pos) = self.start_workspace.scroll_to.take() { p.scroll = pos; }
+        } else if terminal {
+            if let Some(pos) = self.terminal_workspace.scroll_to.take() { p.scroll = pos; }
+        }
         if p.scroll > self.settings_scroll_max {
             p.scroll = self.settings_scroll_max;
             self.dirty = true;
@@ -5458,8 +5494,16 @@ impl App {
             *hr = hr.intersect(&content);
         }
         self.settings_hits.retain(|(hr, _)| hr.w > 0.0 && hr.h > 0.0);
-        if studio {
-            self.settings_focus=prior_focus.and_then(|hit|self.settings_hits.iter().position(|(_,h)|*h==hit));
+        // A preview shortcut may also appear in the inspector. Preserve
+        // its exact position so Tab can advance past the second instance.
+        let still_focused = self.settings_focus.and_then(|i| self.settings_hits.get(i)).map(|(_, h)| *h) == prior_focus;
+        if studio || ((startup || terminal) && !still_focused) {
+            self.settings_focus = prior_focus.and_then(|hit| self.settings_hits.iter().position(|(_, h)| {
+                match (hit, *h) {
+                    (Hit::Slider(a, ..), Hit::Slider(b, ..)) if startup || frame || matches!(self.look_tab, LOOK_FONTS | LOOK_CURSOR) => a == b,
+                    _ => *h == hit,
+                }
+            }));
         }
         // Scrolling or resizing can hide the recorder without a click.
         if self.hotkey_recording && !self.settings_hits.iter().any(|(_, h)| *h == Hit::HatchRecord) {
@@ -5592,6 +5636,15 @@ mod catalog;
 mod search;
 
 fn default_pip_skip() -> u16 { 10 }
+
+#[test]
+fn sync_account_action_distinguishes_signed_in_and_unconfigured_builds() {
+    assert_eq!(git_account_action(false, true), "Sign in");
+    assert_eq!(git_account_action(false, false), "Git account");
+    for browser_sign_in in [true, false] {
+        assert_eq!(git_account_action(true, browser_sign_in), "Change account");
+    }
+}
 
 #[cfg(test)]
 mod sky_view_identity_tests {

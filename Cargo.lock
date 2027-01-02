@@ -2306,7 +2306,7 @@ dependencies = [
 
 [[package]]
 name = "nus"
-version = "0.0.4"
+version = "0.0.5"
 dependencies = [
  "anyhow",
  "nus-browser",
@@ -2322,7 +2322,7 @@ dependencies = [
 
 [[package]]
 name = "nus-astro"
-version = "0.0.4"
+version = "0.0.5"
 dependencies = [
  "libc",
  "windows-sys 0.61.2",
@@ -2330,7 +2330,7 @@ dependencies = [
 
 [[package]]
 name = "nus-browser"
-version = "0.0.4"
+version = "0.0.5"
 dependencies = [
  "adblock",
  "anyhow",
@@ -2342,7 +2342,7 @@ dependencies = [
 
 [[package]]
 name = "nus-cli"
-version = "0.0.4"
+version = "0.0.5"
 dependencies = [
  "ctrlc",
  "nus-astro",
@@ -2356,7 +2356,7 @@ dependencies = [
 
 [[package]]
 name = "nus-compat"
-version = "0.0.4"
+version = "0.0.5"
 dependencies = [
  "libc",
  "semver",
@@ -2367,7 +2367,7 @@ dependencies = [
 
 [[package]]
 name = "nus-config"
-version = "0.0.4"
+version = "0.0.5"
 dependencies = [
  "anyhow",
  "mlua",
@@ -2377,7 +2377,7 @@ dependencies = [
 
 [[package]]
 name = "nus-hold"
-version = "0.0.4"
+version = "0.0.5"
 dependencies = [
  "anyhow",
  "getrandom 0.4.3",
@@ -2389,7 +2389,7 @@ dependencies = [
 
 [[package]]
 name = "nus-lsp"
-version = "0.0.4"
+version = "0.0.5"
 dependencies = [
  "anyhow",
  "lsp-types",
@@ -2402,7 +2402,7 @@ dependencies = [
 
 [[package]]
 name = "nus-pty"
-version = "0.0.4"
+version = "0.0.5"
 dependencies = [
  "anyhow",
  "codspeed-criterion-compat",
@@ -2420,7 +2420,7 @@ dependencies = [
 
 [[package]]
 name = "nus-render"
-version = "0.0.4"
+version = "0.0.5"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -2441,7 +2441,7 @@ dependencies = [
 
 [[package]]
 name = "nus-sync"
-version = "0.0.4"
+version = "0.0.5"
 dependencies = [
  "anyhow",
  "bip39",
@@ -2462,7 +2462,7 @@ dependencies = [
 
 [[package]]
 name = "nus-ui"
-version = "0.0.4"
+version = "0.0.5"
 dependencies = [
  "anyhow",
  "nus-render",
@@ -2471,7 +2471,7 @@ dependencies = [
 
 [[package]]
 name = "nus-vault"
-version = "0.0.4"
+version = "0.0.5"
 dependencies = [
  "chacha20poly1305",
  "getrandom 0.4.3",
@@ -2483,7 +2483,7 @@ dependencies = [
 
 [[package]]
 name = "nus-vt"
-version = "0.0.4"
+version = "0.0.5"
 dependencies = [
  "bitflags 2.13.2",
  "codspeed-criterion-compat",

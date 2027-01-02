@@ -1,5 +1,5 @@
 //! Surface: what the window is made of. The Broadsheet tokens are fixed; the
-//! surface is the user's — a base colour, how much of it, texture, opacity,
+//! surface is the user's — a base colour, how much of it, opacity,
 //! the carapace — plus Luau rules that colour new tabs and Spaces.
 //!
 //! Rules live in `profile/rules.luau` (v1: `~/.config/nus/rules.luau`) and
@@ -45,42 +45,71 @@ impl Shell {
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
 pub enum Material {
     #[default]
+    #[serde(alias = "Overprint", alias = "Braid", alias = "SingleSeam",
+            alias = "Marquetry", alias = "Interference")]
     Plain,
-    InkPool,
+    #[serde(alias = "InkPool")]
+    Dither,
     Enamel,
-    Interference,
-    SingleSeam,
     OpenCorners,
-    Overprint,
-    EdgeLight,
+    #[serde(alias = "EdgeLight", alias = "Fluted")]
+    Glass,
 }
 
 impl Material {
-    pub const ALL: [Self; 8] = [Self::Plain, Self::InkPool, Self::Enamel, Self::Interference, Self::SingleSeam, Self::OpenCorners, Self::Overprint, Self::EdgeLight];
+    pub const ALL: [Self; 5] = [
+        Self::Plain, Self::OpenCorners, Self::Enamel, Self::Dither, Self::Glass,
+    ];
     pub fn name(self) -> &'static str {
         match self {
-            Self::Plain => "plain", Self::InkPool => "ink pool", Self::Enamel => "enamel",
-            Self::Interference => "interference", Self::SingleSeam => "single seam",
-            Self::OpenCorners => "open corners", Self::Overprint => "overprint", Self::EdgeLight => "edge light",
+            Self::Plain => "plain", Self::OpenCorners => "open corners",
+            Self::Enamel => "enamel", Self::Dither => "dither", Self::Glass => "glass",
         }
     }
     pub fn description(self) -> &'static str {
         match self {
-            Self::Plain => "The original solid, gradient or aurora carapace. Grain remains available below.",
-            Self::InkPool => "Dense, matte ink with irregular pooled edges: a continuous body ending in a few small floating blots.",
-            Self::Enamel => "Deep, smooth color with a rounded glaze and a fine highlight along its edge.",
-            Self::Interference => "A restrained play of color, like light crossing a thin film.",
-            Self::SingleSeam => "A precise join running through the surface. Activity gathers along the seam.",
-            Self::OpenCorners => "Four substantial corner pieces with open stretches between them.",
-            Self::Overprint => "Two impressions of the signal color, slightly offset, with a darker overlap.",
-            Self::EdgeLight => "A close pool of light travelling along a fine edge.",
+            Self::Plain => "Choose a solid color, a gradient or a drifting aurora.",
+            Self::OpenCorners => "Short corner marks leave the edges open.",
+            Self::Enamel => "A glossy highlight follows the curve of a deep, colored glaze.",
+            Self::Dither => "Accent pixels thin out from the window toward the desktop.",
+            Self::Glass => "Start with smooth glass or add fluting for a ribbed reflection.",
         }
+    }
+    /// Glass shares the first two stops with Gradient and Aurora.
+    pub fn uses_pair(self) -> bool {
+        self == Self::Glass
+    }
+    /// Leave the ground behind these frames clear for desktop compositing.
+    pub fn has_transmission(self) -> bool {
+        matches!(self, Self::Dither | Self::Glass)
     }
     /// Stable ids shared with the renderer; saved profiles use the enum names.
     pub fn render_id(self) -> u32 {
         match self {
-            Self::Plain => 0, Self::InkPool => 1, Self::Enamel => 2, Self::Interference => 3,
-            Self::SingleSeam => 4, Self::OpenCorners => 5, Self::Overprint => 6, Self::EdgeLight => 7,
+            Self::Plain => 0, Self::Dither => 1, Self::Enamel => 2,
+            Self::OpenCorners => 5, Self::Glass => 7,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
+pub enum DitherPattern {
+    #[default]
+    Ordered,
+    Dots,
+    Scatter,
+}
+
+impl DitherPattern {
+    pub const ALL: [Self; 3] = [Self::Ordered, Self::Dots, Self::Scatter];
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Ordered => "ordered", Self::Dots => "dots", Self::Scatter => "scatter",
+        }
+    }
+    pub fn render_id(self) -> u32 {
+        match self {
+            Self::Ordered => 0, Self::Dots => 1, Self::Scatter => 2,
         }
     }
 }
@@ -217,59 +246,12 @@ pub enum OpacityOn {
     Window,
 }
 
-/// The texture family. Grain is speckle; the rest are patterns.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
-pub enum TextureKind {
-    None,
-    Grain,
-    Stipple,
-    Stitch,
-    Linen,
-    Halftone,
-}
-
-impl TextureKind {
-    pub const ALL: [TextureKind; 6] = [TextureKind::None, TextureKind::Grain, TextureKind::Stipple, TextureKind::Stitch, TextureKind::Linen, TextureKind::Halftone];
-    /// Repeating patterns still decode and render in saved looks, but new
-    /// choices offer only the texture that works across every material.
-    pub const OFFERED: [TextureKind; 2] = [TextureKind::None, TextureKind::Grain];
-    pub fn name(self) -> &'static str {
-        match self {
-            TextureKind::None => "none",
-            TextureKind::Grain => "grain",
-            TextureKind::Stipple => "stipple",
-            TextureKind::Stitch => "stitch",
-            TextureKind::Linen => "linen",
-            TextureKind::Halftone => "halftone",
-        }
-    }
-    /// The quad-shader kind, or None for no texture.
-    pub fn shader_kind(self) -> Option<u32> {
-        match self {
-            TextureKind::None => None,
-            TextureKind::Grain => Some(6),
-            TextureKind::Stipple => Some(7),
-            TextureKind::Stitch => Some(8),
-            TextureKind::Linen => Some(9),
-            TextureKind::Halftone => Some(10),
-        }
-    }
-}
-
-/// Where a texture is laid.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
-pub enum TextureOn {
-    Carapace,
-    Chrome,
-    Panes,
-}
-
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Surface {
     /// The signal colour: carapace, Space square, ticks, progress.
     pub signal: Color,
-    /// Ordered stops the gradient and aurora carapaces run through. Empty
-    /// means "signal → ink" as before.
+    /// Shared frame colors. Glass uses the first pair.
+    /// An empty ramp follows the signal and ink.
     #[serde(default)]
     pub stops: Vec<Color>,
     /// Optional base the paper is tinted toward, and how far (0 = pure paper).
@@ -279,18 +261,6 @@ pub struct Surface {
     /// its tag. None gives every host a hue of its own.
     #[serde(default)]
     pub tunnel: Option<Color>,
-    /// Texture strength 0..0.3; 0 = none.
-    pub texture: f32,
-    #[serde(default = "default_texture_kind")]
-    pub texture_kind: TextureKind,
-    /// Pattern pitch in logical px.
-    #[serde(default = "default_texture_scale")]
-    pub texture_scale: f32,
-    #[serde(default = "default_texture_on")]
-    pub texture_on: TextureOn,
-    /// Animated: grain flickers like film, patterns drift.
-    #[serde(default)]
-    pub texture_motion: bool,
     /// Window opacity 0.5..1. Below 1 the panes show the desktop through.
     pub opacity: f32,
     #[serde(default = "default_opacity_on")]
@@ -298,6 +268,20 @@ pub struct Surface {
     pub shell: Shell,
     #[serde(default)]
     pub material: Material,
+    #[serde(default)]
+    pub dither_pattern: DitherPattern,
+    /// Dither cell size in logical pixels.
+    #[serde(default = "default_dither_size", deserialize_with = "load_dither_size")]
+    pub dither_size: f32,
+    /// Fraction of cells filled in the core next to the window content.
+    #[serde(default = "default_dither_density", deserialize_with = "load_dither_density")]
+    pub dither_density: f32,
+    /// Logical pixels from the core to the transparent outside edge.
+    #[serde(default = "default_dither_spread", deserialize_with = "load_dither_spread")]
+    pub dither_spread: f32,
+    /// Smooth at zero, fully fluted at one.
+    #[serde(default, deserialize_with = "load_glass_fluting")]
+    pub glass_fluting: f32,
     #[serde(default)]
     pub reaction: Reaction,
     #[serde(default)]
@@ -315,14 +299,27 @@ pub struct Surface {
     pub breath: f32,
 }
 
-fn default_texture_kind() -> TextureKind {
-    TextureKind::Grain
-}
-fn default_texture_scale() -> f32 {
+fn default_dither_size() -> f32 {
     1.0
 }
-fn default_texture_on() -> TextureOn {
-    TextureOn::Carapace
+fn default_dither_density() -> f32 {
+    0.5
+}
+fn default_dither_spread() -> f32 {
+    6.0
+}
+fn load_dither_size<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f32, D::Error> {
+    Ok(<f32 as serde::Deserialize>::deserialize(d)?.clamp(0.5, 6.0))
+}
+fn load_dither_density<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f32, D::Error> {
+    Ok(<f32 as serde::Deserialize>::deserialize(d)?.clamp(0.05, 0.95))
+}
+fn load_dither_spread<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f32, D::Error> {
+    let spread = <f32 as serde::Deserialize>::deserialize(d)?.clamp(0.0, 24.0);
+    Ok((spread * 2.0).round() / 2.0)
+}
+fn load_glass_fluting<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f32, D::Error> {
+    Ok(<f32 as serde::Deserialize>::deserialize(d)?.clamp(0.0, 1.0))
 }
 fn default_opacity_on() -> OpacityOn {
     OpacityOn::Panes
@@ -342,15 +339,15 @@ impl Default for Surface {
             base: None,
             tint: 0.0,
             tunnel: None,
-            texture: 0.08,
-            texture_kind: TextureKind::Grain,
-            texture_scale: 1.0,
-            texture_on: TextureOn::Carapace,
-            texture_motion: false,
             opacity: 1.0,
             opacity_on: OpacityOn::Panes,
             shell: Shell::Band,
             material: Material::default(),
+            dither_pattern: DitherPattern::default(),
+            dither_size: default_dither_size(),
+            dither_density: default_dither_density(),
+            dither_spread: default_dither_spread(),
+            glass_fluting: 0.0,
             reaction: Reaction::default(),
             react_to: ReactTo::default(),
             shell_width: nus_render::theme::metric::BAND,
@@ -388,9 +385,6 @@ pub fn presets() -> Vec<Preset> {
                 shell: Shell::Aurora,
                 shell_width: 4.0,
                 shell_radius: 12.0,
-                texture: 0.05,
-                texture_kind: TextureKind::Linen,
-                texture_on: TextureOn::Carapace,
                 ..Surface::default()
             },
         },
@@ -401,10 +395,6 @@ pub fn presets() -> Vec<Preset> {
                 stops: vec![signal::GREEN, signal::GOLD],
                 shell: Shell::Stroke,
                 shell_width: 3.0,
-                texture: 0.12,
-                texture_kind: TextureKind::Stitch,
-                texture_scale: 6.0,
-                texture_on: TextureOn::Carapace,
                 ..Surface::default()
             },
         },
@@ -416,11 +406,6 @@ pub fn presets() -> Vec<Preset> {
                 shell: Shell::Gradient,
                 shell_width: 8.0,
                 angle: 90.0,
-                texture: 0.16,
-                texture_kind: TextureKind::Halftone,
-                texture_scale: 4.0,
-                texture_on: TextureOn::Carapace,
-                texture_motion: true,
                 ..Surface::default()
             },
         },
@@ -647,13 +632,11 @@ function new_space(ctx)
   return { signal = hue("#c8102e", (ctx.index - 1) * 0.17) }
 end
 
--- on_event(ev) picks a sound: ev.name is one of launch, tab.switch,
+-- on_event(ev) observes app activity. ev.name is one of launch, tab.switch,
 -- tab.close, sidebar.reveal, palette.open, palette.move, control.press,
 -- control.release, toggle, page.ready, copied, bell, onboarding.tick,
--- hover. Return a cue name ("droplet"), false for quiet, or nil to keep
--- the setting.
+-- hover. Return values are ignored. Agent sounds are set in Settings.
 function on_event(ev)
-  if ev.name == "hover" then return false end
 end
 
 -- on_page(ctx) runs whenever a page's address changes: ctx has url and
@@ -1324,17 +1307,12 @@ impl Rules {
         }
     }
 
-    /// What the rules say an event should sound like: Some(Some(cue)) to
-    /// pick one, Some(None) for quiet (`return false`), None to leave it.
-    pub fn on_event(&self, event: &str) -> Option<Option<String>> {
-        let f = self.lua.globals().get::<mlua::Function>("on_event").ok()?;
-        let t = self.lua.create_table().ok()?;
+    /// Keep callbacks for profiles that use events to update other rules.
+    pub fn on_event(&self, event: &str) {
+        let Ok(f) = self.lua.globals().get::<mlua::Function>("on_event") else { return };
+        let Ok(t) = self.lua.create_table() else { return };
         let _ = t.set("name", event);
-        match f.call::<mlua::Value>(t) {
-            Ok(mlua::Value::String(s)) => Some(Some(s.to_str().map(|s| s.to_string()).unwrap_or_default())),
-            Ok(mlua::Value::Boolean(false)) => Some(None),
-            _ => None,
-        }
+        let _ = f.call::<()>(t);
     }
 
     pub fn new_space(&self, index: usize, name: &str) -> Overrides {
@@ -1358,28 +1336,74 @@ mod tests {
     use super::*;
 
     #[test]
-    fn carapace_migration_preserves_saved_surface_and_grain() {
-        for kind in TextureKind::ALL {
-            let original = Surface { texture_kind: kind, shell: Shell::Aurora, texture: 0.17, texture_scale: 6.0, texture_motion: true, ..Surface::default() };
-            let mut legacy = serde_json::to_value(&original).unwrap();
-            for key in ["material", "reaction", "react_to"] { legacy.as_object_mut().unwrap().remove(key); }
-            let restored: Surface = serde_json::from_value(legacy.clone()).unwrap();
-            assert_eq!(restored.material, Material::Plain);
-            assert_eq!(restored.reaction, Reaction::Subtle);
-            assert_eq!(restored.react_to, ReactTo::default());
-            assert_eq!(restored.texture_kind, kind);
-            let mut stored = serde_json::to_value(&restored).unwrap();
-            for key in ["material", "reaction", "react_to"] { stored.as_object_mut().unwrap().remove(key); }
-            assert_eq!(stored, legacy, "migration changed a saved surface");
+    fn old_profiles_drop_texture_settings_and_keep_the_saved_frame() {
+        let expected = serde_json::to_value(Surface { shell: Shell::Aurora, ..Surface::default() }).unwrap();
+        for kind in ["None", "Grain", "Stipple", "Stitch", "Linen", "Halftone"] {
+            let mut legacy = expected.clone();
+            for key in ["material", "reaction", "react_to", "dither_pattern", "dither_size",
+                        "dither_density", "dither_spread", "glass_fluting"] {
+                legacy.as_object_mut().unwrap().remove(key);
+            }
+            legacy["texture_kind"] = kind.into();
+            legacy["texture"] = 0.17.into();
+            legacy["texture_scale"] = 6.0.into();
+            legacy["texture_motion"] = true.into();
+            legacy["texture_on"] = "Panes".into();
+            let restored: Surface = serde_json::from_value(legacy).unwrap();
+            assert_eq!(restored.dither_spread, 6.0);
+            assert_eq!(serde_json::to_value(restored).unwrap(), expected);
         }
     }
 
     #[test]
-    fn carapace_material_reaction_and_sources_roundtrip_with_grain() {
+    fn retired_materials_migrate_without_changing_the_rest_of_the_look() {
+        for (legacy, replacement) in [
+            ("InkPool", Material::Dither),
+            ("SingleSeam", Material::Plain),
+            ("Marquetry", Material::Plain),
+            ("Interference", Material::Plain),
+            ("Overprint", Material::Plain),
+            ("Braid", Material::Plain),
+            ("EdgeLight", Material::Glass),
+            ("Fluted", Material::Glass),
+        ] {
+            let expected = Surface {
+                material: replacement, shell: Shell::Aurora, shell_width: 2.5,
+                stops: nus_render::theme::signal::ALL[..4].to_vec(),
+                reaction: Reaction::Still, ..Surface::default()
+            };
+            let mut saved = serde_json::to_value(&expected).unwrap();
+            saved["material"] = legacy.into();
+            for key in ["dither_pattern", "dither_size", "dither_density", "dither_spread", "glass_fluting"] {
+                saved.as_object_mut().unwrap().remove(key);
+            }
+            let restored: Surface = serde_json::from_value(saved).unwrap();
+            assert_eq!(serde_json::to_value(restored).unwrap(), serde_json::to_value(expected).unwrap());
+        }
+    }
+
+    #[test]
+    fn imported_material_values_stay_within_the_slider_ranges() {
+        for (size, density, spread, fluting, expected) in [
+            (0.0, -0.1, -2.0, -0.5, (0.5, 0.05, 0.0, 0.0)),
+            (9.0, 2.0, 50.0, 1.5, (6.0, 0.95, 24.0, 1.0)),
+            (1.5, 0.27, 12.7, 0.7, (1.5, 0.27, 12.5, 0.7)),
+        ] {
+            let surface = Surface {
+                dither_size: size, dither_density: density, dither_spread: spread, glass_fluting: fluting,
+                ..Surface::default()
+            };
+            let restored: Surface = serde_json::from_value(serde_json::to_value(surface).unwrap()).unwrap();
+            assert_eq!((restored.dither_size, restored.dither_density, restored.dither_spread, restored.glass_fluting), expected);
+        }
+    }
+
+    #[test]
+    fn carapace_material_reaction_and_sources_roundtrip() {
         for material in Material::ALL {
             for reaction in Reaction::ALL {
                 let surface = Surface {
-                    material, reaction, texture_kind: TextureKind::Grain, texture: 0.12,
+                    material, reaction, dither_spread: 2.5,
                     react_to: ReactTo { work: false, loading: true, completion: false, attention: true, typing: true, media: true },
                     ..Surface::default()
                 };

@@ -1,128 +1,284 @@
-//! One theme gallery. The destination changes the action and checkmarks,
-//! never the order or IDs of saved themes.
+//! The gallery always previews. System assignments, pins and the committed
+//! appearance are independent of the candidate being inspected.
 use super::*;
+use crate::themes::StockTheme;
+use nus_render::Mode;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ThemeTarget {
-    Current,
-    Light,
-    Dark,
-    Footer,
+#[derive(Default)]
+pub(crate) struct Gallery {
+    pub(crate) trial: Option<StockTheme>,
+    // Only set while a candidate is being painted, so the Look header can
+    // continue to identify the committed appearance and palette.
+    pub(super) committed: Option<(Mode, [Color; 6])>,
+    pub(crate) expanded: bool,
+    pub(crate) slot: Option<bool>,
+    pub(super) footer_start: usize,
+    pub(super) footer_next: usize,
+    pub(super) undo: Option<Box<trial::ThemeUndo>>,
+    return_scroll: f32,
 }
 
-impl ThemeTarget {
-    pub(super) fn label(self) -> &'static str {
-        match self {
-            Self::Current => "APPLY NOW",
-            Self::Light => "SYSTEM LIGHT",
-            Self::Dark => "SYSTEM DARK",
-            Self::Footer => "FOOTER",
-        }
+impl Gallery {
+    pub(crate) fn clear_trial(&mut self) {
+        self.trial = None;
+        self.undo = None;
     }
 }
 
+impl Hit {
+    // These actions either affect the view only or persist their own complete
+    // change. A trial must never push a preferences revision to another window.
+    pub(crate) fn saves_setting(self) -> bool {
+        !matches!(
+            self,
+            Self::Appearance
+                | Self::ThemeSlot(_)
+                | Self::Preset(_)
+                | Self::ThemeShortcut(_)
+                | Self::MoreShortcuts
+                | Self::CancelTheme
+                | Self::UseTheme
+                | Self::UndoTheme
+                | Self::Theme(_)
+                | Self::SystemTheme(..)
+                | Self::ThemeVariant(_)
+                | Self::Start(_)
+                | Self::Terminal(_)
+                | Self::Play(_)
+                | Self::CursorSample
+                | Self::CursorFocus(_)
+        )
+    }
+}
+
+// Header controls stay in the catalogue for search, keyboard and AccessKit.
+// The settings column renders them once, above the scrolling content.
+pub(super) fn header_control(control: &Control) -> Option<Hit> {
+    match control {
+        Control::Choice(v) => v
+            .first()
+            .map(|item| item.1)
+            .filter(|hit| matches!(hit, Hit::Theme(_) | Hit::ThemeSlot(_))),
+        _ => None,
+    }
+}
+
+pub(super) fn slot_themes(dark: bool) -> impl Iterator<Item = (usize, StockTheme)> {
+    crate::themes::all()
+        .into_iter()
+        .enumerate()
+        .filter_map(move |(i, mut t)| {
+            if t.port {
+                t.prefers_ink = dark;
+            }
+            ((t.resolved().mode == Mode::Ink) == dark).then_some((i, t))
+        })
+}
+
 impl App {
+    pub(super) fn appearance_mode(&self) -> Option<bool> {
+        let mode = self
+            .studio
+            .gallery
+            .committed
+            .map_or(self.theme.mode, |c| c.0);
+        (!self.behavior.follow_os_theme).then_some(mode == Mode::Ink)
+    }
+
+    pub(super) fn appearance_states(&self, states: &mut Vec<(Hit, bool)>) {
+        if self.look_tab != LOOK_PRESETS {
+            states.extend(
+                [Some(false), Some(true), None]
+                    .map(|m| (Hit::Theme(m), m == self.appearance_mode())),
+            );
+        }
+        if let Some(dark) = self.studio.gallery.slot {
+            let selected = self.system_themes.choice(dark).name;
+            states.extend(
+                slot_themes(dark).map(|(i, t)| (Hit::SystemTheme(dark, i), t.name == selected)),
+            );
+        }
+        if let Some(t) = self.studio.gallery.trial.as_ref().filter(|t| t.port) {
+            states.extend([false, true].map(|ink| (Hit::ThemeVariant(ink), t.prefers_ink == ink)));
+        }
+    }
+
+    fn edit_theme_slot(&mut self, slot: Option<bool>) {
+        if self.studio.gallery.slot == slot {
+            return;
+        }
+        self.glide_stop(crate::scrolling::Glider::Settings(0));
+        if self.studio.gallery.slot.is_none() {
+            self.studio.gallery.return_scroll = self.settings_pane().map_or(0.0, |s| s.scroll);
+        }
+        self.studio.gallery.slot = slot;
+        let scroll = if slot.is_some() {
+            0.0
+        } else {
+            self.studio.gallery.return_scroll
+        };
+        if let Some(p) = self.settings_pane_mut() {
+            p.scroll = scroll;
+        }
+        self.settings_focus = None;
+    }
+
+    pub(crate) fn open_appearance_row(&mut self, row: usize) -> bool {
+        let Some(hit) = self
+            .rows_for(SEC_LOOK)
+            .get(row)
+            .and_then(|(_, c)| header_control(c))
+        else {
+            return false;
+        };
+        self.studio.gallery.expanded = true;
+        if let Hit::ThemeSlot(dark) = hit {
+            self.edit_theme_slot(Some(dark));
+        }
+        true
+    }
+
+    pub(crate) fn dismiss_appearance(&mut self) -> bool {
+        if self.studio.gallery.slot.is_some() {
+            self.edit_theme_slot(None);
+        } else if self.studio.gallery.expanded {
+            self.studio.gallery.expanded = false;
+        } else if self.studio.gallery.trial.take().is_none() {
+            return false;
+        }
+        self.dirty = true;
+        true
+    }
+
+    pub(super) fn gallery_action(&mut self, hit: Hit) {
+        match hit {
+            Hit::Appearance => {
+                self.leave_font_picker();
+                self.edit_theme_slot(None);
+                self.studio.gallery.trial = None;
+                self.studio.gallery.expanded = !self.studio.gallery.expanded;
+            }
+            Hit::ThemeSlot(dark) => {
+                let next = (self.studio.gallery.slot != Some(dark)).then_some(dark);
+                self.edit_theme_slot(next);
+            }
+            Hit::SystemTheme(dark, i) => {
+                let before = self.snapshot_look();
+                self.choose_system_theme(dark, i);
+                self.edit_theme_slot(None);
+                self.studio.gallery.undo = Some(Box::new(before));
+            }
+            Hit::Theme(mode) => {
+                self.edit_theme_slot(None);
+                self.studio.gallery.expanded = false;
+                self.studio.gallery.trial = None;
+                if mode != self.appearance_mode()
+                    || mode.is_some_and(|dark| {
+                        self.system_themes.choice(dark).name != self.preset_name
+                    })
+                {
+                    let before = self.snapshot_look();
+                    let dark = mode
+                        .unwrap_or_else(|| self.window.theme() == Some(winit::window::Theme::Dark));
+                    self.select_appearance(dark, mode.is_none());
+                    self.studio.gallery.undo = Some(Box::new(before));
+                }
+            }
+            Hit::Preset(i) | Hit::ThemeShortcut(i) => {
+                if let Some(mut t) = crate::themes::all().into_iter().nth(i) {
+                    self.studio.gallery.expanded = false;
+                    if t.port && t.name == self.preset_name {
+                        t.prefers_ink = self.theme_edit.source_mode(self.theme.mode) == Mode::Ink;
+                    }
+                    self.studio.gallery.trial = Some(t);
+                }
+            }
+            Hit::MoreShortcuts => {
+                self.studio.gallery.footer_start = self.studio.gallery.footer_next
+            }
+            Hit::ThemeVariant(dark) => {
+                if let Some(t) = self.studio.gallery.trial.as_mut().filter(|t| t.port) {
+                    t.prefers_ink = dark;
+                }
+            }
+            Hit::CancelTheme => self.studio.gallery.trial = None,
+            Hit::UseTheme => {
+                if let Some(t) = self.studio.gallery.trial.take() {
+                    let before = self.snapshot_look();
+                    self.apply_theme(&t);
+                    self.studio.gallery.undo = Some(Box::new(before));
+                }
+            }
+            Hit::UndoTheme => {
+                if let Some(undo) = self.studio.gallery.undo.take() {
+                    self.studio.gallery.trial = None;
+                    self.restore_look(*undo);
+                }
+            }
+            _ => unreachable!("not a theme action"),
+        }
+    }
+
     pub(super) fn theme_settings(&self) -> Vec<(String, Control)> {
         use Control::*;
-        use ThemeTarget::*;
-        let target = self.theme_target;
-        let follow = self.behavior.follow_os_theme;
-        let light = self.system_themes.choice(false).name;
-        let dark = self.system_themes.choice(true).name;
-        let themes = crate::themes::all();
-        let footer = if target == Footer {
-            self.footer_theme_names()
-        } else {
-            Vec::new()
-        };
-        let mut rows = vec![
-            (
-                "APPEARANCE".into(),
-                Choice(vec![
-                    ("FIXED".into(), Hit::ThemePinned, !follow),
-                    ("FOLLOW SYSTEM".into(), Hit::Theme(None), follow),
-                ]),
-            ),
-            (
-                "".into(),
-                Info(if follow {
-                    format!("Light uses {light} and dark uses {dark}.")
-                } else {
-                    format!("Keep this theme when the system changes appearance.")
-                }),
-            ),
-            (
-                "".into(),
-                Choice(
-                    [Current, Light, Dark, Footer]
-                        .map(|t| (t.label().into(), Hit::ThemeTarget(t), target == t))
-                        .to_vec(),
-                ),
-            ),
-        ];
-        let hint = match target {
-            Current => "Select a theme to apply its colors, fonts, frame and motion in Fixed mode.".into(),
-            Light | Dark => {
-                let (mode, name) = if target == Dark { ("dark", &dark) } else { ("light", &light) };
-                if follow { format!("Choose the theme for {mode} mode. Currently set to {name}.") } else { format!("System {mode} is set to {name}. Enable Follow system to use this choice.") }
-            }
-            Footer => "Select the themes you want in the footer. This leaves your current theme unchanged.".into(),
-        };
-        rows.push(("".into(), Info(hint)));
-        let mut cards = Vec::new();
-        for (index, mut theme) in themes.into_iter().enumerate() {
-            let (hit, selected) = match target {
-                Current => {
-                    let selected = theme.name == self.preset_name;
-                    if theme.port && selected {
-                        let ink =
-                            self.theme_edit.source_mode(self.theme.mode) == nus_render::Mode::Ink;
-                        theme.prefers_ink = ink;
-                        rows.push((
-                            "COLOR VARIANT".into(),
-                            Choice(vec![
-                                ("LIGHT".into(), Hit::ThemeVariant(false), !ink),
-                                ("DARK".into(), Hit::ThemeVariant(true), ink),
-                            ]),
-                        ));
-                    }
-                    (Hit::Preset(index), selected)
-                }
-                Light | Dark => {
-                    let ink = target == Dark;
-                    if theme.port {
-                        theme.prefers_ink = ink;
-                    }
-                    if (theme.resolved().mode == nus_render::Mode::Ink) != ink {
-                        continue;
-                    }
-                    let assigned = if ink { &dark } else { &light };
-                    (Hit::SystemTheme(ink, index), &theme.name == assigned)
-                }
-                Footer => (Hit::FooterTheme(index), footer.contains(&theme.name)),
-            };
-            let t = theme.resolved();
-            cards.push(studio::Sample {
-                name: theme.name,
-                paper: t.paper,
-                ink: t.ink,
-                accent: theme.surface.signal,
-                palette: studio::palette(&t),
-                hit,
-                selected,
-            });
-        }
-        if target == Footer {
+        let mode = self.appearance_mode();
+        let mut rows = vec![(
+            "APPEARANCE".into(),
+            Choice(vec![
+                ("LIGHT".into(), Hit::Theme(Some(false)), mode == Some(false)),
+                ("DARK".into(), Hit::Theme(Some(true)), mode == Some(true)),
+                ("SYSTEM".into(), Hit::Theme(None), mode.is_none()),
+            ]),
+        )];
+        for (dark, title) in [(false, "SYSTEM LIGHT THEME"), (true, "SYSTEM DARK THEME")] {
             rows.push((
-                "".into(),
-                Buttons(vec![(
-                    "RESET FOOTER SHORTCUTS".into(),
-                    icons::UNDO,
-                    Hit::FooterDefaults,
+                title.into(),
+                Choice(vec![(
+                    self.system_themes.choice(dark).name,
+                    Hit::ThemeSlot(dark),
+                    self.studio.gallery.slot == Some(dark),
                 )]),
             ));
         }
+        let pins = self.behavior.footer_themes.as_ref();
+        let cards = crate::themes::all()
+            .into_iter()
+            .enumerate()
+            .map(|(index, mut theme)| {
+                let selected = theme.name == self.preset_name;
+                if theme.port {
+                    if let Some(t) = self
+                        .studio
+                        .gallery
+                        .trial
+                        .as_ref()
+                        .filter(|t| t.name == theme.name)
+                    {
+                        theme.prefers_ink = t.prefers_ink;
+                    } else if selected {
+                        theme.prefers_ink =
+                            self.theme_edit.source_mode(self.theme.mode) == Mode::Ink;
+                    }
+                }
+                let pinned = pins.map_or(theme.authored, |v| v.contains(&theme.name));
+                studio::Sample {
+                    theme,
+                    index,
+                    selected,
+                    pinned,
+                }
+            })
+            .collect();
         rows.push(("".into(), Cards(cards)));
+        rows.push((
+            "PINNED THEMES".into(),
+            Buttons(vec![(
+                "RESET PINNED THEMES".into(),
+                icons::UNDO,
+                Hit::FooterDefaults,
+            )]),
+        ));
+        rows.push(("".into(), Info("Pinned themes appear in the Look menu at the bottom of the sidebar. Reset restores the default pins.".into())));
         let imports = crate::theme_edit::imports();
         rows.push((
             "THEME FILES".into(),

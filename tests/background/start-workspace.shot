@@ -1,0 +1,110 @@
+# Real Start / New Tab hits and an isolated, initially empty profile.
+wait 250
+theme folio
+homelook art space
+settingsat 2
+wait 250
+assertpane settings
+assertchoice Start(Route(Launch))
+settingsbounds
+shot launch
+settingclick Start(Menu(Destination))
+wait 200
+settingseek Then(HomePage)
+settingclick Then(HomePage)
+wait 150
+assertchoice Then(HomePage)
+settingclick Start(Route(Tab))
+wait 180
+assertchoice Start(Route(Tab))
+settingclick Start(Play)
+wait 1200
+asserttabs 1
+assertnoshells
+shot new-tab
+settingclick Start(Route(Window))
+wait 200
+settingclick Start(Menu(Window))
+wait 150
+settingseek NewWindow(Shell)
+settingclick NewWindow(Shell)
+wait 250
+assertchoice NewWindow(Shell)
+settingclick Start(Play)
+wait 1200
+assertnoshells
+asserttabs 1
+settingsbounds
+shot shell
+settingclick Start(Menu(Window))
+wait 200
+settingseek NewWindow(Launch)
+settingclick NewWindow(Launch)
+wait 180
+assertchoice NewWindow(Launch)
+assertchoice Then(HomePage)
+shot follow
+settingclick Start(Route(Home))
+wait 180
+settingclick Start(Menu(Background))
+wait 160
+settingseek HomeArt(3)
+settingclick HomeArt(3)
+wait 450
+assertplace unset
+assertchoice HomeArt(3)
+shot sky
+settingseek Lead(Browser)
+settingclick Lead(Browser)
+wait 240
+assertchoice Outside(NewTab)
+settingsbounds
+shot recent-items
+settingclick Start(Route(Link))
+wait 150
+assertchoice Start(Route(Link))
+settingclick Outside(Little)
+wait 200
+assertchoice Outside(Little)
+shot outside
+settingclick Start(Route(Launch))
+wait 150
+settingclick Start(Menu(Destination))
+wait 150
+settingseek Then(Palette)
+settingclick Then(Palette)
+wait 180
+settingseek Splash(Draw)
+settingclick Splash(Draw)
+wait 160
+settingseek Slider(SplashHold
+sliderdrag SplashHold 0.5
+wait 200
+settingseek Start(Menu(Picker))
+settingclick Start(Menu(Picker))
+wait 180
+settingseek Atlas(Persistent)
+settingclick Atlas(Persistent)
+wait 200
+assertchoice Atlas(Persistent)
+settingclick Start(Play)
+wait 350
+shot intro
+wait 3000
+settingsbounds
+shot picker
+settingclick Start(Pick)
+wait 200
+assertpane settings
+asserttabs 1
+assertnoshells
+searchcheck
+palette settings locatoin
+assertsearch location
+enter
+wait 250
+assertrevealed
+assertchoice Start(Route(Home))
+assertplace unset
+settingsbounds
+shot location

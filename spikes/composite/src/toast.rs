@@ -154,6 +154,12 @@ impl App {
     }
 
     /// `notice`, for something that went wrong.
+    pub(crate) fn dismiss_sync_error(&mut self) {
+        if self.toast.as_ref().is_some_and(|t| t.problem && t.words.eq_ignore_ascii_case("Could not sync")) {
+            self.toast = self.toast_held.take();
+        }
+    }
+
     pub(crate) fn notice_problem(&mut self, words: impl Into<String>, detail: impl Into<String>) {
         let (words, detail) = (words.into(), detail.into());
         if let Some(e) = self.focused_editor() {

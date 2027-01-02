@@ -1,0 +1,135 @@
+# Preview changes stay in the picker, even when opened from a search result.
+looktab 3
+wait 280
+assertchoice Font(Role(1))
+settingsbounds
+shot workspace
+settingseek Workspace(TypeSize(1, 1))
+settingclick Workspace(TypeSize(1, 1))
+wait 130
+settingseek Slider(Font(Size(1)),
+sliderdrag Font(Size(1)) 0.60
+wait 160
+settingsscroll 0
+wait 130
+settingclick Font(Undo)
+wait 130
+settingsscroll 0
+wait 120
+settingseek Font(Picker(1, 0))
+settingclick Font(Picker(1, 0))
+wait 180
+settingclick Font(Compare)
+wait 170
+settingseek Font(Candidate(Victor))
+settingclick Font(Candidate(Victor))
+settingsscroll 0
+wait 200
+assertchoice Font(Candidate(Victor))
+assertchoice Font(Compare)
+assertchoice Font(Role(1))
+assertchoice TermFont(Plex)
+settingsbounds
+shot compare
+settingseek Font(Glyphs)
+settingclick Font(Glyphs)
+wait 140
+assertchoice Font(Glyphs)
+shot glyphs
+settingseek Font(Custom)
+settingclick Font(Custom)
+assertpalette open
+text Studio 01 / 1lI 0O
+enter
+wait 180
+assertpalette closed
+assertchoice Font(Custom)
+shot custom
+key esc
+wait 160
+assertchoice LookTab(3)
+assertchoice Font(Role(1))
+assertchoice TermFont(Plex)
+settingseek Font(Picker(1, 0))
+settingclick Font(Picker(1, 0))
+wait 180
+settingseek Font(Candidate(JetBrains))
+settingclick Font(Candidate(JetBrains))
+settingsscroll 0
+wait 170
+settingclick Font(Apply)
+wait 200
+assertchoice TermFont(JetBrains)
+assertchoice Font(Role(1))
+settingclick Font(Pairings)
+wait 150
+shot pairs
+settingseek Workspace(Pairing(3))
+settingclick Workspace(Pairing(3))
+wait 180
+assertchoice TermFont(Victor)
+settingclick Font(Undo)
+wait 180
+assertchoice TermFont(JetBrains)
+settingseek Font(Role(3))
+settingclick Font(Role(3))
+wait 150
+assertchoice Font(Role(3))
+shot notes
+settingseek Workspace(NotesTracking(1))
+settingclick Workspace(NotesTracking(1))
+wait 170
+settingseek Workspace(NotesMeasure(-1))
+settingclick Workspace(NotesMeasure(-1))
+wait 140
+settingsbounds
+shot notes-adjusted
+palette settings editor weight
+enter
+wait 180
+assertrevealed
+assertchoice Font(Role(2))
+settingseek Workspace(EditorWeight(Medium))
+settingclick Workspace(EditorWeight(Medium))
+wait 150
+assertchoice Workspace(EditorWeight(Medium))
+shot editor
+palette settings web serif font
+enter
+wait 180
+assertrevealed
+assertchoice Font(Role(4))
+settingclick Font(Compare)
+wait 150
+settingseek Font(Suggested(0))
+settingclick Font(Suggested(0))
+settingsscroll 0
+wait 170
+settingsbounds
+shot web-compare
+settingclick Font(Back)
+wait 150
+assertchoice Font(Role(4))
+shot web
+settingsbounds
+
+# Settings search lands in the same staged picker as the workspace.
+palette settings interface font
+enter
+wait 180
+assertrevealed
+assertchoice Font(Role(0))
+settingseek Font(Candidate(Areal))
+settingclick Font(Candidate(Areal))
+wait 150
+settingclick Font(Apply)
+wait 180
+assertchoice UiFont(Areal)
+settingseek UiWeight(Medium)
+settingclick UiWeight(Medium)
+wait 150
+assertchoice UiWeight(Medium)
+settingsscroll 0
+wait 150
+shot interface
+settingsbounds

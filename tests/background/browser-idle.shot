@@ -29,10 +29,14 @@ eval location.search
 awaitreply ?active
 activatetab 1
 wait 400
+assertnotranscript
+awaitpaint
 eval draft.value
 awaitreply x
 activatetab 2
 wait 400
+assertnotranscript
+awaitpaint
 eval location.hash
 awaitreply #next
 
@@ -46,6 +50,8 @@ assertsleep 2 false
 assertsleep 4 true
 activatetab 4
 wait 1800
+assertnotranscript
+awaitpaint
 eval location.search
 awaitreply ?child
 wheel 0.5 0.5 1000 0 start

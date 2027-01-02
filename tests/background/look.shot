@@ -1,39 +1,144 @@
-# All destinations share one gallery. Changing the footer must not apply a theme.
-looktab 0
+# Start from a customized workspace so Undo cannot just reload a stock theme.
+theme blueprint
+looktab 1
+wait 250
+settingseek Material(Dither)
+settingclick Material(Dither)
+wait 180
+settingclick LookTab(0)
 wait 250
 settingsbounds
 assertlookcatalog
-settingseek Preset(0)
-settingclick Preset(0)
-wait 300
+asserttheme blueprint
 assertchoice Preset(0)
-assertchoice ThemePinned
+assertchoice FooterTheme(1)
 shot themes
+
+# Trying a card and dismissing it must leave the entire profile intact.
+marklook
+settingseek Preset(1)
+settingclick Preset(1)
+wait 240
+asserttheme blueprint canopy
+assertlookunchanged
+settingsbounds
+shot trial
+workspacepreview keydown
+wait 220
+assertlookunchanged
+shot trial-workspace
+workspacepreview keyup
+wait 200
+asserttheme blueprint canopy
+assertlookunchanged
 settingsscroll 0
 wait 150
-settingseek ThemeTarget(Footer)
-settingclick ThemeTarget(Footer)
+settingseek CancelTheme
+settingclick CancelTheme
 wait 200
-assertchoice ThemeTarget(Footer)
+asserttheme blueprint
+assertlookunchanged
+
+# Pin clicks save just the shortcut, even when a different card is on trial.
+settingseek Preset(2)
+settingclick Preset(2)
+wait 200
+asserttheme blueprint carbon
+settingsscroll 0
+wait 150
 settingseek FooterTheme(1)
 settingclick FooterTheme(1)
-settingclick FooterTheme(1)
-assertchoice FooterTheme(1)
+wait 150
+assertunselected FooterTheme(1)
+assertchoice FooterTheme(0)
+asserttheme blueprint carbon
+assertlookrestored
 shot footer
 settingsscroll 0
 wait 150
-settingseek ThemeTarget(Dark)
-settingclick ThemeTarget(Dark)
+settingseek UseTheme
+settingclick UseTheme
+wait 250
+asserttheme carbon
+assertchoice Preset(2)
+assertframe Plain Plain
+shot applied
+settingsscroll 0
+wait 150
+settingseek UndoTheme
+settingclick UndoTheme
+wait 250
+asserttheme blueprint
+assertlookrestored
+assertframe Dither Dither
+assertunselected FooterTheme(1)
+settingseek FooterDefaults
+settingclick FooterDefaults
+wait 180
+assertchoice FooterTheme(1)
+asserttheme blueprint
+
+# Assigning slots in fixed mode leaves the current look alone.
+settingsscroll 0
+wait 150
+settingclick Appearance
+wait 200
+settingsbounds
+shot appearance
+settingclick ThemeSlot(true)
 wait 200
 settingseek SystemTheme(true, 2)
+settingsbounds
+shot dark-choices
 settingclick SystemTheme(true, 2)
-assertchoice SystemTheme(true, 2)
-settingsscroll 0
 wait 200
-settingseek ThemeTarget(Current)
-settingclick ThemeTarget(Current)
+asserttheme blueprint
+settingclick ThemeSlot(false)
 wait 200
-assertchoice Preset(0)
+settingseek SystemTheme(false, 3)
+settingclick SystemTheme(false, 3)
+wait 200
+asserttheme blueprint
+assertlookrestored
+settingclick Theme(Some(false))
+wait 250
+asserttheme citron
+assertchoice Theme(Some(false))
+settingclick Appearance
+wait 170
+settingclick Theme(Some(true))
+wait 250
+asserttheme carbon
+assertchoice Theme(Some(true))
+settingclick Appearance
+wait 170
+settingclick Theme(None)
+wait 250
+asserttheme system
+assertchoice Theme(None)
+marklook
+settingseek Preset(1)
+settingclick Preset(1)
+wait 200
+asserttheme system canopy
+assertlookunchanged
+key esc
+wait 200
+asserttheme system
+assertlookunchanged
+
+# A deliberate commit stops following System. Undo must restore that policy too.
+settingseek Preset(1)
+settingclick Preset(1)
+wait 170
+settingclick UseTheme
+wait 200
+asserttheme canopy
+settingclick UndoTheme
+wait 200
+asserttheme system
+assertlookrestored
+assertchoice Theme(None)
 looktab 1
 wait 200
 settingsbounds
@@ -67,3 +172,28 @@ enter
 wait 200
 assertrevealed
 shot search
+
+# A search from another Look tab must reveal the actual picker or pinned themes row.
+palette settings system dark theme
+assertsearch system dark theme
+enter
+wait 230
+assertchoice LookTab(0)
+settingsbounds
+settingseek SystemTheme(true, 2)
+assertchoice SystemTheme(true, 2)
+shot search-dark
+key esc
+wait 160
+settingseek ThemeSlot(false)
+key esc
+wait 160
+palette settings theme favorites
+assertsearch pinned themes
+enter
+wait 230
+assertrevealed
+assertchoice LookTab(0)
+settingseek FooterDefaults
+settingsbounds
+shot search-footer

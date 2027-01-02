@@ -297,14 +297,14 @@ now count toward the existing 128 MiB retained replay budget; live recordings
 are never deleted and can exceed it while their per-window limit applies.
 
 The Dock uses 84 compressed construction frames, decodes one at a time, and
-settles on static Mercury artwork with its timer invalidated. The claim scene
-and Settings preview keep their GPU material motion.
+settles on static Mercury artwork with its timer invalidated. The reveal
+keeps its GPU material motion while the modal is open.
 
 `python3 scripts/check-lightweight.py --app /path/to/nus.app --out /new/evidence`
 checks native suspension, cookie/scroll restoration, guarded pages and repeated
 wake-up. `--mode idle` and `--mode mercury-idle` measure ten-second loop activity
 and RSS. These are UI loop turns, not kernel wakeups; process-tree RSS counts
-shared pages more than once. `scripts/check-mercury.py` verifies the claim scene
+shared pages more than once. `scripts/check-mercury.py` verifies the reveal
 still flows while the Dock construction resolves to identical still artwork.
 
 ### Heap regression checks

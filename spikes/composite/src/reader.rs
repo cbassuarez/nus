@@ -185,7 +185,7 @@ pub fn column_width(width: f32, scale: f32) -> f32 {
 
 /// Break overlong URLs/CJK runs inside the article only. The generic `wrap`
 /// used by existing settings/welcome chrome is deliberately left unchanged.
-fn wrap_article(fonts: &nus_render::FontSystem, style: Style, text: &str, width: f32) -> Vec<String> {
+pub(crate) fn wrap_article(fonts: &nus_render::FontSystem, style: Style, text: &str, width: f32) -> Vec<String> {
     let mut out = Vec::new();
     for line in wrap(fonts, style, text, width) {
         let mut rest = line.as_str();

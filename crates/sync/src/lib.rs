@@ -14,14 +14,15 @@
 //! Each carrier holds, per device, an encrypted manifest and the sealed
 //! files. Both can be on.
 //!
-//! **The merge.** Last writer wins, per file, by the writer's clock; the
-//! losing version is kept beside the winner as `<file>.<device>.lost` so
-//! nothing is ever silently gone. No cross-device locks or prompts; the newest
-//! edit stands. Library exchange shares the local writer's OS lock.
+//! **The merge.** Settings merge against each device's last verified
+//! publication. Ordinary files use a deterministic writer clock. Conflicting
+//! copies remain beside the winner as `<file>.<device>.lost`. Deleting a
+//! theme, surface or layout retires its published revision across devices.
+//! Library exchange shares the local writer's OS lock.
 //!
-//! **What syncs.** The profile's own files: settings, me, rules, layouts, folders,
-//! ports names, memory, site rules — and the session (open tabs) when
-//! the setting says so. Never cookies, caches, downloads or history.
+//! **What syncs.** Profile identity, appearance and portable settings.
+//! The personal-content and open-tabs choices are local to each device.
+//! No cookies, caches, downloads or shell replay.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -29,10 +30,15 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
+use nus_compat::profile::mercury::Receipt;
 use serde::{Deserialize, Serialize};
 
+pub mod backup;
 mod fresh;
 mod legacy_notes;
+mod merge;
+pub use merge::{cancel_preference, prefer_incoming};
+pub mod enrollment;
 pub mod notes;
 pub mod pair;
 
@@ -381,12 +387,39 @@ pub struct Entry {
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct Manifest {
     pub device: String,
+    /// Human-readable alias. Older devices used their name for the ID.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub label: String,
+    /// Last retired revisions of user-managed themes, surfaces and layouts.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub removed: BTreeMap<String, Entry>,
     /// When this manifest was written.
     pub at: u64,
     pub files: BTreeMap<String, Entry>,
     /// The nus that wrote it (`nus sync devices`); empty from older builds.
     #[serde(default)]
     pub nus: String,
+}
+
+impl Manifest {
+    pub fn display_name(&self) -> &str {
+        if self.label.is_empty() {
+            &self.device
+        } else {
+            &self.label
+        }
+    }
+}
+
+fn device_label(profile: &Path, device: &str) -> String {
+    if !device.starts_with("nus-id-") {
+        return device.to_owned();
+    }
+    std::fs::read_to_string(profile.join("sync/device"))
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(device_name)
 }
 
 static BUILD: std::sync::OnceLock<String> = std::sync::OnceLock::new();
@@ -423,7 +456,12 @@ fn travels(rel: &str, session: bool) -> bool {
 
 /// The files to sync under `profile`, relative paths, sorted.
 pub fn files_to_sync(profile: &Path, session: bool) -> Vec<String> {
-    local_paths(profile, session, true)
+    let Ok(personal) = merge::personal_enabled(profile) else {
+        return Vec::new();
+    };
+    let mut paths = local_paths(profile, session, personal);
+    paths.retain(|rel| personal || !merge::personal(rel));
+    paths
 }
 
 fn local_paths(profile: &Path, session: bool, library: bool) -> Vec<String> {
@@ -474,7 +512,27 @@ fn entry(bytes: &[u8], written: u64) -> Entry {
 // A peer's folder path, carrier and session opt-in belong to that
 // machine. Strip these fields on the wire, then restore this profile's
 // choices on receipt. Older manifests still contain the full settings.
-const DEVICE_PREFS: [&str; 5] = [
+const DEVICE_PREFS: &[&str] = &[
+    // Device permissions and local integrations cannot be granted by a peer.
+    "ask_ctx",
+    "download_dir",
+    "download_ask",
+    "download_done",
+    "hands",
+    "hands_hosts",
+    "hands_confirm_submit",
+    "osc52",
+    "phone",
+    "place",
+    "ports_hidden",
+    "ports_kill_confirm",
+    "ports_probe",
+    "ports_tunnel",
+    "start_on_launch",
+    "ssh_integration",
+    "forge_git",
+    "sync_snapshots",
+    "sync_personal",
     "sync_folder",
     "sync_git",
     "sync_session",
@@ -493,7 +551,7 @@ fn settings_for(bytes: Vec<u8>, local: Option<&[u8]>) -> std::io::Result<Vec<u8>
     {
         return Err(std::io::Error::other("Invalid synchronized settings"));
     }
-    for field in DEVICE_PREFS {
+    for &field in DEVICE_PREFS {
         let value = previous
             .as_ref()
             .and_then(|old| old.get("behavior")?.get(field));
@@ -503,6 +561,7 @@ fn settings_for(bytes: Vec<u8>, local: Option<&[u8]>) -> std::io::Result<Vec<u8>
             b.remove(field);
         }
     }
+    merge::local_paths_and_permissions(&mut settings, previous.as_ref())?;
     // Make the shared bytes stable whether this device has sync fields or not.
     if settings.get("behavior").is_some_and(Value::is_object) {
         Ok(serde_json::to_vec_pretty(&settings)?)
@@ -569,6 +628,18 @@ fn snapshot(profile: &Path, rel: &str) -> std::io::Result<(Entry, Vec<u8>)> {
         .unwrap_or_default()
         .as_secs();
     let bytes = payload(profile, rel)?;
+    // A new 0.x installation only records eligibility. Give that observation
+    // the lowest logical clock so a real manual claim always wins, even if
+    // the new device opened the profile more recently.
+    let written = if rel == "mercury.json" {
+        if Receipt::decode(&bytes).is_some_and(|r| r.legacy_claimed()) {
+            written.max(1)
+        } else {
+            0
+        }
+    } else {
+        written
+    };
     Ok((entry(&bytes, written), bytes))
 }
 
@@ -580,6 +651,8 @@ pub fn local_manifest(profile: &Path, device: &str, session: bool) -> Manifest {
         .collect();
     Manifest {
         device: device.into(),
+        label: device_label(profile, device),
+        removed: BTreeMap::new(),
         at: now(),
         files,
         nus: BUILD.get().cloned().unwrap_or_default(),
@@ -608,6 +681,32 @@ pub trait Carrier {
         plain: &[u8],
     ) -> anyhow::Result<()>;
     fn write_manifest(&self, key: &[u8; KEY_LEN], m: &Manifest) -> anyhow::Result<()>;
+    /// The exact storage location for sealed rotation receipts.
+    fn rotation_root(&self) -> Option<&Path> {
+        None
+    }
+    /// Reject a destination which already holds an unrelated encrypted profile.
+    fn check_key(&self, _key: &[u8; KEY_LEN]) -> anyhow::Result<()> {
+        Ok(())
+    }
+    /// Read the same device list that passed the destination check. An
+    /// interrupted writer can resume its own unpublished slot during exchange.
+    fn checked_manifests(
+        &self,
+        key: &[u8; KEY_LEN],
+        device: &str,
+    ) -> anyhow::Result<Vec<Manifest>> {
+        self.checked_manifests_with_notes(key, device, None)
+    }
+    fn checked_manifests_with_notes(
+        &self,
+        key: &[u8; KEY_LEN],
+        _device: &str,
+        _verify: Option<&VerifyNotes<'_>>,
+    ) -> anyhow::Result<Vec<Manifest>> {
+        self.check_key(key)?;
+        Ok(self.manifests(key))
+    }
     /// Before reading (a pull) and after writing (a push); the folder does nothing.
     fn before(&self) -> anyhow::Result<()> {
         Ok(())
@@ -641,6 +740,27 @@ fn enc_name(key: &[u8; KEY_LEN], rel: &str) -> String {
 }
 
 impl Carrier for Folder {
+    fn rotation_root(&self) -> Option<&Path> {
+        Some(&self.root)
+    }
+    fn check_key(&self, key: &[u8; KEY_LEN]) -> anyhow::Result<()> {
+        if self.root.try_exists()? {
+            enrollment::inspect(&self.root, key)?;
+        }
+        Ok(())
+    }
+    fn checked_manifests_with_notes(
+        &self,
+        key: &[u8; KEY_LEN],
+        device: &str,
+        verify: Option<&VerifyNotes<'_>>,
+    ) -> anyhow::Result<Vec<Manifest>> {
+        if self.root.try_exists()? {
+            enrollment::checked_manifests(&self.root, key, device, verify)
+        } else {
+            Ok(Vec::new())
+        }
+    }
     fn concurrent_io(&self) -> Option<&(dyn Carrier + Sync)> {
         Some(self)
     }
@@ -651,12 +771,18 @@ impl Carrier for Folder {
         let mut v = Vec::new();
         if let Ok(rd) = std::fs::read_dir(&self.root) {
             for e in rd.flatten() {
+                if !e.file_type().is_ok_and(|t| t.is_dir()) {
+                    continue;
+                }
                 let p = e.path().join("manifest.enc");
+                if !p.symlink_metadata().is_ok_and(|m| m.is_file()) {
+                    continue;
+                }
                 if let Ok(bytes) = std::fs::read(&p) {
-                    if let Some(plain) = open(key, "manifest", &bytes) {
-                        if let Ok(m) = serde_json::from_slice::<Manifest>(&plain) {
-                            v.push(m);
-                        }
+                    if let Some(m) =
+                        enrollment::manifest(key, &e.file_name().to_string_lossy(), &bytes)
+                    {
+                        v.push(m);
                     }
                 }
             }
@@ -712,142 +838,8 @@ impl Carrier for Folder {
     }
 }
 
-/// A git remote: a clone under `work`, pulled before and pushed after.
-/// With `auth`, an `Authorization` header value goes on every fetch and
-/// push (a forge's token, kept off the URL and out of git's config).
-pub struct Git {
-    pub remote: String,
-    pub work: PathBuf,
-    pub folder: Folder,
-    pub auth: Option<String>,
-}
-
-impl Git {
-    pub fn new(remote: &str, work: &Path) -> Git {
-        Git {
-            remote: remote.into(),
-            work: work.to_path_buf(),
-            folder: Folder {
-                root: work.to_path_buf(),
-            },
-            auth: None,
-        }
-    }
-    pub fn with_auth(remote: &str, work: &Path, auth: Option<String>) -> Git {
-        let mut g = Git::new(remote, work);
-        g.auth = auth;
-        g
-    }
-    /// The header, as a `-c` pair for the command line.
-    fn header_args(&self) -> Vec<String> {
-        match &self.auth {
-            Some(h) => vec!["-c".into(), format!("http.extraheader=Authorization: {h}")],
-            None => Vec::new(),
-        }
-    }
-    fn git(&self, args: &[&str]) -> anyhow::Result<String> {
-        let out = nus_compat::command("git")
-            .args(self.header_args())
-            .args(args)
-            .current_dir(&self.work)
-            .output()
-            .map_err(|e| anyhow::anyhow!("git: {e}"))?;
-        if !out.status.success() {
-            anyhow::bail!(
-                "git {}: {}",
-                args.join(" "),
-                String::from_utf8_lossy(&out.stderr).trim()
-            );
-        }
-        Ok(String::from_utf8_lossy(&out.stdout).to_string())
-    }
-}
-
-impl Carrier for Git {
-    fn concurrent_io(&self) -> Option<&(dyn Carrier + Sync)> {
-        Some(self)
-    }
-    fn name(&self) -> String {
-        format!("git {}", self.remote)
-    }
-    fn manifests(&self, key: &[u8; KEY_LEN]) -> Vec<Manifest> {
-        self.folder.manifests(key)
-    }
-    fn read(&self, key: &[u8; KEY_LEN], device: &str, rel: &str) -> Option<Vec<u8>> {
-        self.folder.read(key, device, rel)
-    }
-    fn write(
-        &self,
-        key: &[u8; KEY_LEN],
-        device: &str,
-        rel: &str,
-        plain: &[u8],
-    ) -> anyhow::Result<()> {
-        self.folder.write(key, device, rel, plain)
-    }
-    fn write_manifest(&self, key: &[u8; KEY_LEN], m: &Manifest) -> anyhow::Result<()> {
-        self.folder.write_manifest(key, m)
-    }
-    fn before(&self) -> anyhow::Result<()> {
-        if !self.work.join(".git").exists() {
-            std::fs::create_dir_all(&self.work)?;
-            // Cloning an empty remote succeeds. An actual clone failure
-            // must not be treated as an empty, writable carrier.
-            self.git(&["clone", "--quiet", "--", &self.remote, "."])?;
-        } else {
-            // A rotation may already have removed the old device slots.
-            // A failed first push can leave an empty remote with no HEAD.
-            if let Err(error) = self.git(&[
-                "pull",
-                "--quiet",
-                "--rebase",
-                "--autostash",
-                "origin",
-                "HEAD",
-            ]) {
-                if !self
-                    .git(&["ls-remote", "--heads", "origin"])?
-                    .trim()
-                    .is_empty()
-                {
-                    return Err(error);
-                }
-            }
-        }
-        Ok(())
-    }
-    fn after(&self) -> anyhow::Result<()> {
-        let status = self.git(&["status", "--porcelain=v2", "--branch"])?;
-        if status.lines().any(|line| !line.starts_with("# ")) {
-            self.git(&["add", "-A"])?;
-            self.git(&[
-                "-c",
-                "user.name=nus",
-                "-c",
-                "user.email=nus@localhost",
-                "commit",
-                "--quiet",
-                "-m",
-                "nus sync",
-            ])?;
-        } else if status.lines().any(|s| s.starts_with("# branch.ab +0 ")) {
-            return Ok(());
-        }
-        // A clean work tree alone doesn't establish that a previous push
-        // succeeded. Retry an unpublished commit without re-sealing files.
-        let branch = self
-            .git(&["rev-parse", "--abbrev-ref", "HEAD"])
-            .map(|s| s.trim().to_string())
-            .unwrap_or_else(|_| "main".into());
-        let branch = if branch == "HEAD" {
-            "main".to_string()
-        } else {
-            branch
-        };
-        self.git(&["push", "--quiet", "-u", "origin", &branch])?;
-        Ok(())
-    }
-}
+mod git;
+pub use git::{validate_git_remote, Git};
 
 // --- the exchange ---
 
@@ -869,6 +861,7 @@ struct Remote {
     source: usize,
     device: String,
     entry: Entry,
+    settings_base: Option<Vec<u8>>,
 }
 
 impl Remote {
@@ -900,6 +893,15 @@ fn newer(a: &Entry, b: &Entry) -> bool {
 /// bound to their relative path, so a byte copy of one cannot be reopened
 /// as a .lost file. Seal the plaintext at its new path instead.
 pub fn keep_conflict(profile: &Path, rel: &str, device: &str) -> std::io::Result<()> {
+    let lost = conflict_path(profile, rel, device)?;
+    if private_local(rel) {
+        nus_vault::write_at(profile, &lost, &read_local(profile, rel)?)
+    } else {
+        std::fs::copy(profile.join(rel), lost).map(|_| ())
+    }
+}
+
+fn conflict_path(profile: &Path, rel: &str, device: &str) -> std::io::Result<PathBuf> {
     let device = device.replace(['/', '\\', ':', '.'], "_");
     // A purely numeric suffix is otherwise mistaken for a backup number.
     let device = if device.bytes().all(|c| c.is_ascii_digit()) {
@@ -913,11 +915,7 @@ pub fn keep_conflict(profile: &Path, rel: &str, device: &str) -> std::io::Result
         lost = profile.join(format!("{rel}.{device}.{n}.lost"));
         n += 1;
     }
-    if private_local(rel) {
-        nus_vault::write_at(profile, &lost, &read_local(profile, rel)?)
-    } else {
-        std::fs::copy(profile.join(rel), lost).map(|_| ())
-    }
+    Ok(lost)
 }
 
 fn pull(
@@ -939,20 +937,34 @@ fn pull(
     if matches!(rel, "settings.json" | SESSION) {
         bytes = shared_bytes(rel, bytes)?;
         incoming = entry(&bytes, incoming.written);
-        if let Some((old, ours)) = mine {
-            if bytes == *ours {
-                return Ok((old.clone(), bytes));
-            }
-        }
     }
+    let mercury = if rel == "mercury.json" {
+        Some(Receipt::decode(&bytes).ok_or_else(|| anyhow::anyhow!("Invalid Mercury receipt"))?)
+    } else {
+        None
+    };
     if let Some((old, ours)) = mine {
+        if bytes == *ours {
+            return Ok((old.clone(), bytes));
+        }
         // The carrier may have been slow. Do not overwrite an edit made
         // while reading it, even if its size and whole-second clock match.
         anyhow::ensure!(
             payload(profile, rel)? == *ours,
             "edited during sync; try again"
         );
-        if union {
+        if let Some(receipt) = &mercury {
+            // Older peers can republish a generated receipt with a real
+            // mtime. Keep the original claim even against one of those.
+            if !receipt.legacy_claimed()
+                && Receipt::decode(ours).is_some_and(|r| r.legacy_claimed())
+            {
+                return Ok((
+                    entry(ours, incoming.written.saturating_add(1)),
+                    ours.clone(),
+                ));
+            }
+        } else if union {
             bytes =
                 union_lines(std::str::from_utf8(&bytes)?, std::str::from_utf8(ours)?).into_bytes();
             if bytes != *ours && blake3::hash(&bytes).to_hex().as_str() != incoming.hash {
@@ -960,6 +972,19 @@ fn pull(
             } else if bytes == *ours {
                 return Ok((old.clone(), bytes));
             }
+        } else if let Some(base) = &remote.settings_base {
+            let incoming_wins = newer(&incoming, old);
+            let (merged, conflict) = merge::settings(base, ours, &bytes, incoming_wins)?;
+            if conflict {
+                if incoming_wins {
+                    keep_conflict(profile, rel, device)?;
+                } else {
+                    merge::keep_remote(profile, &remote.device, &bytes)?;
+                }
+                report.kept.push(rel.into());
+            }
+            bytes = merged;
+            incoming = entry(&bytes, old.written.max(incoming.written).saturating_add(1));
         } else {
             keep_conflict(profile, rel, device)?;
             report.kept.push(rel.into());
@@ -993,7 +1018,8 @@ fn pull(
             let saved = settings_for(bytes.clone(), Some(&local))?;
             replace_file(&dest, &saved, Some(time), flush)?;
         } else {
-            replace_file(&dest, &bytes, Some(time), flush)?;
+            let generated = mercury.is_some() && incoming.written == 0;
+            replace_file(&dest, &bytes, (!generated).then_some(time), flush)?;
         }
     }
     report.pulled.push((rel.into(), remote.device.clone()));
@@ -1009,23 +1035,75 @@ pub fn exchange(
     session: bool,
     carriers: &[&dyn Carrier],
 ) -> Report {
+    exchange_with_notes(profile, device, key, session, carriers, None)
+}
+
+/// The Notes layer owns the catalog and revision graph format. Only it can
+/// confirm a complete standalone archive before the first profile publication.
+pub type VerifyNotes<'a> = dyn Fn(&notes::Store<'_>) -> Result<(), String> + 'a;
+
+pub fn exchange_with_notes(
+    profile: &Path,
+    device: &str,
+    key: &[u8; KEY_LEN],
+    session: bool,
+    carriers: &[&dyn Carrier],
+    verify: Option<&VerifyNotes<'_>>,
+) -> Report {
     let mut rep = Report::default();
     let mut targets = Vec::new();
+    let mut join = match merge::Join::load(profile, key) {
+        Ok(join) => join,
+        Err(e) => {
+            rep.errors.push(format!("Cannot verify pending join: {e}"));
+            return rep;
+        }
+    };
+    let personal = match merge::personal_enabled(profile) {
+        Ok(enabled) => enabled,
+        Err(e) => {
+            rep.errors
+                .push(format!("Cannot read sync preferences: {e}"));
+            return rep;
+        }
+    };
+    let allowed = |rel: &str| personal || !merge::personal(rel);
+    let label = device_label(profile, device);
+    let mut retired = merge::Retired::new(profile, key);
     let mut paths: BTreeMap<String, Option<Remote>> = BTreeMap::new();
     let build = BUILD.get().cloned().unwrap_or_default();
     for &carrier in carriers {
-        if let Err(e) = carrier.before() {
-            rep.errors.push(format!("{}: {e}", carrier.name()));
+        let manifests = match carrier
+            .before()
+            .and_then(|()| carrier.checked_manifests_with_notes(key, device, verify))
+        {
+            Ok(manifests) => manifests,
+            Err(e) => {
+                rep.errors.push(format!("{}: {e}", carrier.name()));
+                continue;
+            }
+        };
+        if let Err(e) = rotation::resume(profile, device, key, carrier) {
+            rep.errors
+                .push(format!("{}: rotation cleanup: {e}", carrier.name()));
+            continue;
+        }
+        if join.active() && !manifests.iter().any(|m| m.device != device) {
+            rep.errors.push(format!(
+                "{}: no other device found. Wait for the original profile before joining.",
+                carrier.name()
+            ));
             continue;
         }
         let mut previous = None;
-        for m in carrier.manifests(key) {
+        for m in manifests {
+            retired.observe(&m);
             if m.device == device {
                 previous = Some(m);
                 continue;
             }
             for (rel, entry) in m.files {
-                if !travels(&rel, session) {
+                if !travels(&rel, session) || !allowed(&rel) {
                     continue;
                 }
                 let best = paths.entry(rel).or_default();
@@ -1033,14 +1111,18 @@ pub fn exchange(
                     *best = Some(Remote {
                         source: targets.len(),
                         device: m.device.clone(),
+                        settings_base: None,
                         entry,
                     });
                 }
             }
         }
-        let changed = previous.as_ref().is_none_or(|m| m.nus != build);
+        let changed = previous
+            .as_ref()
+            .is_none_or(|m| m.nus != build || m.label != label);
         let mut manifest = previous.unwrap_or_default();
         manifest.device = device.into();
+        manifest.label = label.clone();
         manifest.nus = build.clone();
         targets.push(Publication {
             carrier,
@@ -1048,14 +1130,19 @@ pub fn exchange(
             changed,
         });
     }
-    if targets.is_empty() {
+    if targets.is_empty() || (join.active() && !rep.errors.is_empty()) {
+        return rep;
+    }
+    if let Err(e) = join.select(&paths) {
+        rep.errors.push(format!("Cannot save pending join: {e}"));
         return rep;
     }
 
     // Don't make local readers wait for a git fetch, push or carrier listing.
-    let guard = match lock_library(profile) {
-        Ok(lock) => Some(lock),
-        Err(e) => {
+    let guard = match personal.then(|| lock_library(profile)) {
+        None => None,
+        Some(Ok(lock)) => Some(lock),
+        Some(Err(e)) => {
             rep.errors.push(format!("Reading library deferred: {e}"));
             None
         }
@@ -1064,15 +1151,19 @@ pub fn exchange(
     if !library {
         paths.retain(|rel, _| !library_path(rel));
     }
-    let locals = local_paths(profile, session, library);
+    let mut locals = local_paths(profile, session, library);
+    locals.retain(|rel| allowed(rel));
     let local_count = locals.len();
     for rel in locals {
         paths.entry(rel).or_default();
     }
+    retired.include_prior_paths(&targets, &mut paths);
     for t in &mut targets {
         let files = &mut t.manifest.files;
         let total = files.len();
-        files.retain(|rel, _| paths.contains_key(rel) || (!library && library_payload(rel)));
+        files.retain(|rel, _| {
+            paths.contains_key(rel) || (personal && !library && library_payload(rel))
+        });
         t.changed |= files.len() != total;
     }
     let io = if paths.len().saturating_sub(local_count) >= fresh::MIN_FILES
@@ -1089,8 +1180,12 @@ pub fn exchange(
     // Prepare a destination directory just once, including for a new
     // device receiving many files. Never write through a linked directory.
     let mut prepared = std::collections::BTreeSet::new();
-    for (rel, remote) in paths {
+    let unavailable = retired.unavailable(&targets, &mut rep);
+    for (rel, mut remote) in paths {
         if let Some((dir, _)) = rel.rsplit_once('/') {
+            if unavailable.contains(dir) {
+                continue;
+            }
             if !prepared.contains(dir) {
                 let parent = profile.join(dir);
                 if let Err(e) = std::fs::create_dir_all(&parent).and_then(|_| {
@@ -1132,23 +1227,61 @@ pub fn exchange(
             if let Some(old) = targets
                 .iter()
                 .filter_map(|t| t.manifest.files.get(&rel))
+                .filter(|_| rel != "mercury.json" || mine.written != 0)
                 .max_by_key(|e| e.written)
             {
-                if rel == "settings.json" && mine.hash == old.hash {
-                    // Changing just the local carrier must not win a conflict
-                    // against another device's edit to the shared settings.
+                if (rel == "settings.json" || merge::asset(&rel)) && mine.hash == old.hash {
+                    // Changing a local carrier or touching the same asset's
+                    // mtime must not win against an edit or deletion.
                     mine.written = old.written;
                 } else if mine.written <= old.written {
                     mine.written = old.written.saturating_add(u64::from(mine.hash != old.hash));
                 }
             }
         }
+        if merge::asset(&rel) {
+            match retired.reconcile(
+                &rel,
+                local.as_mut().map(|(e, _)| e),
+                &mut remote,
+                &mut targets,
+                &mut rep,
+            ) {
+                Ok(true) => continue,
+                Ok(false) => {}
+                Err(e) => {
+                    rep.errors.push(format!("{rel}: {e}"));
+                    continue;
+                }
+            }
+        }
+        let prefer = join.prefers(&rel);
+        if !prefer && rel == "settings.json" {
+            if let (Some((mine, _)), Some(r)) = (&local, &mut remote) {
+                match merge::settings_base(profile, &targets, key, mine, &r.entry) {
+                    Ok(base) => r.settings_base = base,
+                    Err(e) => {
+                        rep.errors.push(format!("{rel}: {e}"));
+                        continue;
+                    }
+                }
+            }
+        }
         if let Some(remote) = remote.filter(|r| {
-            local
-                .as_ref()
-                .is_none_or(|(e, _)| e.hash != r.entry.hash && newer(&r.entry, e))
+            prefer
+                || r.settings_base.is_some()
+                || local
+                    .as_ref()
+                    .is_none_or(|(e, _)| e.hash != r.entry.hash && newer(&r.entry, e))
         }) {
-            if io.is_some() && local.is_none() && fresh::eligible(&rel, &remote, &targets) {
+            if !prefer
+                && io.is_some()
+                && local.is_none()
+                && fresh::eligible(&rel, &remote, &targets)
+                && !targets
+                    .iter()
+                    .any(|t| t.manifest.removed.contains_key(&rel))
+            {
                 fresh.push(fresh::Job {
                     rel,
                     remote,
@@ -1184,7 +1317,14 @@ pub fn exchange(
                 plain,
                 &mut rep,
             ) {
-                Ok(pair) => local = Some(pair),
+                Ok(pair) => {
+                    if let Err(e) = join.applied(&rel) {
+                        rep.errors
+                            .push(format!("{rel}: could not save join progress: {e}"));
+                        return rep;
+                    }
+                    local = Some(pair);
+                }
                 Err(e) => {
                     rep.errors.push(format!("{rel}: {e}"));
                     continue;
@@ -1192,6 +1332,12 @@ pub fn exchange(
             }
         }
         let Some((e, bytes)) = local else { continue };
+        if rel == "settings.json" {
+            if let Err(err) = merge::checkpoint(profile, &targets, key, &e) {
+                rep.errors.push(format!("{rel}: {err}"));
+                continue;
+            }
+        }
         let mut pushed = false;
         for t in &mut targets {
             let old = t.manifest.files.get(&rel);
@@ -1208,6 +1354,7 @@ pub fn exchange(
                 }
                 pushed = true;
             }
+            t.manifest.removed.remove(&rel);
             t.manifest.files.insert(rel.clone(), e.clone());
             t.changed = true;
         }
@@ -1274,18 +1421,12 @@ pub fn carrier_path(key: &[u8; KEY_LEN], device: &str, rel: &str) -> String {
     format!("{}/{}", device_dir(key, device), enc_name(key, rel))
 }
 
-/// A new key, everything re-sealed under it. First one round with the old
-/// key, so nothing another device left is missed; then every device's
-/// folder sealed with the old key comes off the carriers (a device still
-/// holding it can read nothing new there), and this device's files go out
-/// sealed with the new one. Other devices take part again by joining with
-/// the new key. A git carrier's history keeps the old blobs, sealed with the
-/// old key.
-///
-/// The flag says whether the new key is now the one in use: false only when
-/// the first round failed and nothing changed. Once old folders start coming
-/// off, the new key must be kept even if a later step fails (the next sync
-/// finishes the job); the old one may already read nothing.
+mod rotation;
+pub use rotation::{rotate_checked, KeyState};
+
+/// Exchange with the old key, publish and verify each replacement, persist
+/// the new key, then retire the unchanged old slots. The flag tells callers
+/// whether persistence succeeded, even when a later cleanup failed.
 pub fn rotate(
     profile: &Path,
     device: &str,
@@ -1308,29 +1449,8 @@ pub fn rotate_with_save(
     roots: &[(PathBuf, &dyn Carrier)],
     save: impl FnOnce() -> Result<(), String>,
 ) -> (Report, bool) {
-    let carriers: Vec<&dyn Carrier> = roots.iter().map(|(_, c)| *c).collect();
-    let mut rep = exchange(profile, device, old, session, &carriers);
-    if !rep.errors.is_empty() {
-        return (rep, false);
-    }
-    if let Err(e) = save() {
-        rep.errors.push(e);
-        return (rep, false);
-    }
-    for (root, c) in roots {
-        let gone = c.manifests(old);
-        for m in gone {
-            let dir = root.join(device_dir(old, &m.device));
-            if let Err(e) = std::fs::remove_dir_all(&dir) {
-                rep.errors
-                    .push(format!("{}: {}: {e}", c.name(), dir.display()));
-            }
-        }
-    }
-    let fresh = exchange(profile, device, new, session, &carriers);
-    rep.pushed = fresh.pushed;
-    rep.errors.extend(fresh.errors);
-    (rep, true)
+    let (report, state) = rotate_checked(profile, device, old, new, session, roots, save);
+    (report, state == KeyState::Replacement)
 }
 
 /// One past version of a file on the git carrier.

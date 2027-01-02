@@ -64,6 +64,49 @@ pub(crate) struct PipSource {
     native_document: Option<String>,
 }
 
+/// Keep the document (not a moving tab index) while WebKit animates its view
+/// out of a fullscreen window. Only an app departure should discard the Space.
+pub(crate) struct PipRequest {
+    source: PipSource,
+    trigger: PipTrigger,
+    waiting_since: Option<Instant>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct ReadyPip {
+    pub tab: usize,
+    pub right: bool,
+    pub exit_fullscreen: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PipTrigger {
+    Manual,
+    LeaveTab,
+    LeaveApp { fullscreen: bool },
+}
+
+impl PipTrigger {
+    fn applies(self, policy: &crate::pip_policy::Policy, source_active: bool, regained_focus: bool) -> bool {
+        match self {
+            Self::Manual => true,
+            Self::LeaveTab => policy.leave_tab && !source_active,
+            Self::LeaveApp { .. } => policy.leave_app && source_active && !regained_focus,
+        }
+    }
+}
+
+impl PipRequest {
+    fn locate(&self, app: &App, regained_focus: bool) -> Option<(usize, bool)> {
+        let at = self.source.locate(app)?;
+        self.trigger.applies(&app.behavior.pip_policy, at.0 == app.active, regained_focus).then_some(at)
+    }
+}
+
+fn eligible_video(v: &Video, fullscreen: bool) -> bool {
+    !v.paused && !v.ended && (v.audible || fullscreen)
+}
+
 impl PipSource {
     fn new(page: &SharedRef) -> Self {
         let s = page.borrow();
@@ -374,6 +417,22 @@ impl App {
             self.pip_away_pending=Some(crate::clock::now());
         }
         self.pip_was_minimized=minimized;
+        // A fullscreen WKWebView owns a separate key window. winit saw the
+        // blur when WebKit took over and sees no second blur on Cmd-Tab.
+        #[cfg(target_os = "macos")]
+        {
+            let fullscreen = self.window_focused && (self.fullscreen || self.is_page_fullscreen())
+                || [false, true].into_iter().any(|right| {
+                    self.web_tab(self.active, right).is_some_and(|t| {
+                        t.shared.borrow().native.as_ref().is_some_and(|n| n.owns_fullscreen_key_window())
+                    })
+                });
+            let active = fullscreen && native::app_active();
+            if self.pip_fullscreen_active && !active && self.behavior.pip_policy.leave_app {
+                self.pip_away_pending.get_or_insert_with(crate::clock::now);
+            }
+            self.pip_fullscreen_active = active;
+        }
         let Some(since)=self.pip_away_pending else{return;};
         let elapsed=crate::clock::since(since).as_secs_f32();
         // Focus moves through native child windows too. Let it settle, and let
@@ -383,13 +442,38 @@ impl App {
             ||self.hatch.as_ref().is_some_and(|p|p.window.has_focus())
             ||self.little.as_ref().is_some_and(|p|p.window.has_focus())
             ||self.menu_drawer.window.as_ref().is_some_and(|p|p.window.has_focus());
-        if !self.behavior.pip_policy.leave_app || child_focused || self.pip.is_some()
-            || (!minimized && (self.window_focused || !native::left_app())) {
+        if !self.behavior.pip_policy.leave_app || child_focused || self.pip.is_some() || self.pip_request.is_some() {
             self.pip_away_pending=None;return;
         }
-        if let Some(right)=self.playing_video(self.active) {
-            self.request_pip(self.active,right);self.pip_away_pending=None;
-        } else if elapsed>3.0 {self.pip_away_pending=None;}
+        let departed = minimized || native::left_app(self.window_focused);
+        self.resolve_pip_departure(departed, elapsed);
+    }
+
+    fn resolve_pip_departure(&mut self, departed: bool, elapsed: f32) {
+        let fullscreen = self.fullscreen || self.fullscreen_side(self.active).is_some();
+        if !departed {
+            // The destination can be unknown until the Spaces slide finishes.
+            // A timeout only cancels the attempt. It never counts as a switch.
+            if !fullscreen || elapsed >= 1.5 { self.pip_away_pending = None; }
+            return;
+        }
+        if let Some(right) = self.playing_video(self.active) {
+            self.queue_pip(self.active, right, PipTrigger::LeaveApp { fullscreen });
+            self.pip_away_pending = None;
+        } else if elapsed >= 3.0 { self.pip_away_pending = None; }
+    }
+
+    /// Background replay supplies the OS decision without activating a real
+    /// window or switching Spaces. All media and fullscreen state is live.
+    pub(crate) fn check_fullscreen_departure(&mut self, departed: bool) {
+        assert!(crate::background_check::enabled() && self.is_page_fullscreen());
+        assert!(self.pip_request.is_none() && self.pip.is_none());
+        self.pip_away_pending = Some(crate::clock::now());
+        self.resolve_pip_departure(false, 0.2);
+        assert!(self.pip_away_pending.is_some() && self.pip_request.is_none());
+        self.resolve_pip_departure(departed, if departed { 0.55 } else { 1.6 });
+        assert!(self.pip_away_pending.is_none());
+        assert_eq!(self.pip_request.is_some(), departed);
     }
 
     /// WebKit's pages (webkit.rs): what their trackers say, and a page that
@@ -462,10 +546,66 @@ impl App {
     }
 
     pub fn request_pip(&mut self, tab: usize, right: bool) {
-        if self.pip_request.is_none() {
+        self.queue_pip(tab, right, PipTrigger::Manual);
+    }
+
+    pub(crate) fn request_tab_departure_pip(&mut self, tab: usize, right: bool) {
+        self.queue_pip(tab, right, PipTrigger::LeaveTab);
+    }
+
+    fn queue_pip(&mut self, tab: usize, right: bool, trigger: PipTrigger) {
+        if self.pip_request.is_none() || trigger == PipTrigger::Manual {
             self.pip_request = self.web_tab(tab, right).filter(|t| t.video().is_some())
-                .map(|t| PipSource::new(&t.shared));
+                .map(|t| PipRequest {
+                    source: PipSource::new(&t.shared), trigger, waiting_since: None,
+                });
         }
+    }
+
+    /// Reclaiming the main window after a WebKit fullscreen exit isn't a
+    /// return to the old tab. Keep its independent leave-tab request alive.
+    pub(crate) fn cancel_departure_on_focus(&mut self) {
+        self.pip_away_pending = None;
+        if self.pip_request.as_ref().is_some_and(|r| r.locate(self, true).is_none()) {
+            self.pip_request = None;
+        }
+        if self.behavior.pip_policy.focus_app { self.retire_pip(); }
+    }
+
+    /// Never transfer a view while WebKit still owns it in another window.
+    /// Recheck the source, policy and playback after that asynchronous exit.
+    pub(crate) fn take_ready_pip(&mut self) -> Option<ReadyPip> {
+        let mut request = self.pip_request.take()?;
+        #[cfg(target_os = "macos")]
+        let regained_focus = request.waiting_since.is_some() && native::app_active()
+            && !self.window.is_minimized().unwrap_or(false);
+        #[cfg(not(target_os = "macos"))]
+        let regained_focus = false;
+        let (tab, right) = request.locate(self, regained_focus)?;
+        if request.waiting_since.is_some_and(|start| crate::clock::since(start) >= Duration::from_secs(3)) {
+            return None;
+        }
+        let ready = {
+            let shared = self.web_tab(tab, right)?.shared.borrow();
+            shared.native.as_ref().is_none_or(|n| {
+                if n.ready_for_pip() { return true; }
+                // Tab changes already ended the presentation in activate_impl.
+                if request.waiting_since.is_none() && request.trigger != PipTrigger::LeaveTab {
+                    n.leave_fullscreen();
+                }
+                false
+            })
+        };
+        let video = self.pane_video(tab, right);
+        if !ready || (request.waiting_since.is_some() && video.is_none()) {
+            request.waiting_since.get_or_insert_with(crate::clock::now);
+            self.pip_request = Some(request);
+            return None;
+        }
+        let video = video?;
+        if request.trigger != PipTrigger::Manual && (video.paused || video.ended) { return None; }
+        let exit_fullscreen = matches!(request.trigger, PipTrigger::LeaveApp { fullscreen: true });
+        Some(ReadyPip { tab, right, exit_fullscreen })
     }
 
     /// Keep the native window and GPU surface warm when changing the source.
@@ -559,12 +699,26 @@ impl App {
         }
     }
 
-    /// A playing video in `tab`, if any: (pane is right, video).
+    fn fullscreen_side(&self, tab: usize) -> Option<bool> {
+        if tab == self.active && self.is_page_fullscreen() {
+            return Some(self.tabs.get(tab)?.focus_right);
+        }
+        [false, true].into_iter().find(|&right| {
+            self.web_tab(tab, right).is_some_and(|t| {
+                t.shared.borrow().native.as_ref().is_some_and(|n| n.fullscreen())
+            })
+        })
+    }
+
+    /// Muted previews stay put. Explicit element fullscreen identifies the
+    /// player even when muted and excludes the hidden half of a split.
     pub fn playing_video(&self, tab: usize) -> Option<bool> {
         let focused = self.tabs.get(tab)?.focus_right;
+        let owner = self.fullscreen_side(tab);
         for right in [focused, !focused] {
+            if owner.is_some_and(|side| side != right) { continue; }
             if let Some(v) = self.pane_video(tab, right) {
-                if !v.paused && !v.ended && v.audible {
+                if eligible_video(&v, owner.is_some()) {
                     return Some(right);
                 }
             }
@@ -1145,6 +1299,32 @@ impl App {
 #[cfg(test)]
 mod control_tests {
     use super::*;
+
+    #[test]
+    fn pending_fullscreen_transfers_follow_the_original_departure() {
+        let mut policy = crate::pip_policy::Policy::default();
+        let app = PipTrigger::LeaveApp { fullscreen: true };
+        assert!(app.applies(&policy, true, false));
+        assert!(!app.applies(&policy, true, true));
+        assert!(!app.applies(&policy, false, false));
+        assert!(PipTrigger::LeaveTab.applies(&policy, false, true));
+        assert!(!PipTrigger::LeaveTab.applies(&policy, true, false));
+        policy.leave_tab = false;
+        assert!(!PipTrigger::LeaveTab.applies(&policy, false, false));
+        assert!(PipTrigger::Manual.applies(&policy, true, true));
+    }
+
+    #[test]
+    fn fullscreen_can_float_muted_movies_but_never_paused_or_ended_video() {
+        let mut video = Video { paused: false, ended: false, audible: false, muted: true, ..Video::default() };
+        assert!(!eligible_video(&video, false));
+        assert!(eligible_video(&video, true));
+        video.paused = true;
+        assert!(!eligible_video(&video, true));
+        video.paused = false;
+        video.ended = true;
+        assert!(!eligible_video(&video, true));
+    }
 
     #[test]
     fn source_tracks_a_document_without_keeping_its_browser_alive() {

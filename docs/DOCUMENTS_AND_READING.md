@@ -89,7 +89,15 @@ Automatic PiP waits briefly for focus to settle. On macOS, moving the key
 window within nus, using a menu extra, or activating Finder (including a click
 on the desktop) leaves the video in place. Switching to another regular app,
 hiding nus or minimizing the source window can open PiP for eligible playback.
-Manual close cancels pending automatic requests.
+Switching apps during fullscreen playback also releases the fullscreen desktop.
+When a page puts its player in fullscreen, even a muted movie can follow you.
+Ordinary muted previews stay on the page. For protected video, nus waits for
+WebKit to return the player before moving it into PiP. Manual close cancels
+pending automatic requests.
+
+New Tab from a fullscreen player leaves the page presentation and opens
+your chosen start destination. With the default prompt you get a fresh tab,
+even when Home shares a split with the video.
 
 While PiP has keyboard focus, playback keys and close still work. Browser
 shortcuts such as Reload cannot reach the source. The return button sits over

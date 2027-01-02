@@ -4,19 +4,22 @@
 //! whole account: no server behind it, nothing counted, nothing sent.
 //!
 //! The card rises from the avatar in the footer. The first time it walks
-//! you through — hello, name, face, device, and how the profile lives —
-//! and says, in so many words, that this stays here. After that it is the
+//! you through creating a profile, joining one, or staying local. A join
+//! asks for the device name and restores the profile. After that it is the
 //! profile at a glance: the face, the name, a day-count badge, the rows,
 //! and MORE for the full page under settings.
 //!
 //! How it lives, three ways: here, a folder on this machine and nothing
 //! leaves; carried by a folder your OS already syncs; or carried by a
 //! private repo on a forge — GitHub signed into from the card or with a
-//! token, Forgejo, Gitea or GitLab with a token — that nus makes for you.
+//! token, Forgejo, Gitea or GitLab with a token.
 //! The last two share a key you copy; only ciphertext goes anywhere.
 
 pub(crate) mod emoji_picker;
 
+#[path = "sync_panel.rs"]
+pub(crate) mod sync_panel;
+use sync_panel::{Page, Tool};
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -278,6 +281,28 @@ pub enum Step {
     Done,
 }
 
+/// What the user wants to do, independent of where the files live.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Intent {
+    Create,
+    Join,
+    Local,
+    /// An existing profile or a direct destination shortcut from Settings.
+    #[default]
+    Manage,
+}
+
+impl Intent {
+    fn first_step(self, existing: bool) -> Step {
+        match self {
+            Self::Local if existing => Step::Done,
+            _ if existing => Step::Sync,
+            Self::Join => Step::Device,
+            _ => Step::Name,
+        }
+    }
+}
+
 /// The three ways the profile can live.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum Way {
@@ -307,10 +332,11 @@ pub enum CardHit {
     /// Browse for a picture for the face.
     PickPicture,
     SetupSync,
+    Intent(Intent),
     Edit(Step),
     Folder,
     Badge,
-    /// One of the three ways.
+    /// Local, a folder, Git, or an iCloud Drive folder.
     Way(u8),
     /// One of the forges.
     ForgeKind(u8),
@@ -321,9 +347,9 @@ pub enum CardHit {
     /// The page the device code goes on, in a tab.
     OpenCodePage,
     CopyCode,
-    /// The key: 0 make one here, 1 join with the word.
-    KeyMode(u8),
-    CopyKey,
+    ForgeNewRepo,
+    ForgeGrant,
+    Sync(Tool),
     /// Undo the forge: the token and the repo's name forgotten.
     ForgeForget,
     /// A sign-in this machine already has (forge::found_here), by index.
@@ -354,6 +380,12 @@ pub struct MeCard {
     draft_emoji: String,
     pub(crate) picker: Option<emoji_picker::Picker>,
     draft_folder: Option<String>,
+    icloud_draft: Option<String>,
+    icloud_error: String,
+    pub icloud: bool,
+    pub intent: Intent,
+    /// A joined profile without an identity needs a name only after receipt.
+    needs_identity: bool,
     draft_git: Option<String>,
     pub(crate) staged_avatar: Option<tempfile::TempPath>,
     /// Tab may focus a new photo without opening a system dialog.
@@ -366,12 +398,13 @@ pub struct MeCard {
     /// The way picked, the forge picked, the key's mode (0 make, 1 join).
     pub way: Way,
     pub forge: crate::forge::Kind,
-    pub key_mode: u8,
+    /// Primary action on GitHub's repository access error.
+    forge_focus: CardHit,
+    pub sync_page: Page,
     /// The forge worker, while it runs; the word the key was made as.
     pub flow: Option<crate::forge::Flow>,
     /// The look for sign-ins already here, for the forge on screen.
     pub found: Option<crate::forge::Probe>,
-    pub made_key: String,
     /// The host typed for a forge that is not GitHub.
     pub host: String,
     /// The first walk, on a fresh install: the big card in the middle, no
@@ -414,6 +447,11 @@ impl Default for MeCard {
             draft_emoji: String::new(),
             picker: None,
             draft_folder: None,
+            icloud_draft: None,
+            icloud_error: String::new(),
+            icloud: false,
+            intent: Intent::Manage,
+            needs_identity: false,
             draft_git: None,
             staged_avatar: None,
             photo_focus: false,
@@ -423,10 +461,10 @@ impl Default for MeCard {
             hits: Vec::new(),
             way: Way::Here,
             forge: crate::forge::Kind::GitHub,
-            key_mode: 0,
+            forge_focus: CardHit::Next,
+            sync_page: Page::Setup,
             flow: None,
             found: None,
-            made_key: String::new(),
             host: String::new(),
             first: false,
             leaving: false,
@@ -458,12 +496,119 @@ impl MeCard {
         self.field = None;
         self.selecting = false;
         self.photo_focus = false;
+        self.forge_focus = CardHit::Next;
+    }
+
+    fn cycle_access_actions(&mut self, back: bool) {
+        use CardHit::{Back, ForgeGrant, ForgeNewRepo, Next};
+        let actions: &[CardHit] = if self.intent == Intent::Create {
+            &[Next, ForgeNewRepo, ForgeGrant, Back]
+        } else {
+            &[Next, ForgeGrant, Back]
+        };
+        let at = actions.iter().position(|h| *h == self.forge_focus).unwrap_or(0);
+        let delta = if back { actions.len() - 1 } else { 1 };
+        self.forge_focus = actions[(at + delta) % actions.len()];
+    }
+
+    fn choose_local(&mut self) {
+        self.intent = Intent::Local;
+        self.way = Way::Here;
+        if self.icloud { std::mem::swap(&mut self.draft_folder, &mut self.icloud_draft); }
+        self.icloud = false;
+        self.icloud_error.clear();
+        self.needs_identity = false;
+        self.sync_page = Page::Setup;
     }
 
     pub(crate) fn can_revisit_sync(&self) -> bool {
         // An unfinished local setup can be edited. Do not replay a remote
         // sign-in, or an import, when reviewing terms on an existing profile.
-        self.first && self.draft_device.is_some() && self.way == Way::Here
+        self.first && self.draft_device.is_some() && self.intent == Intent::Local
+    }
+
+    fn destinations(&self) -> &'static [u8] {
+        match (cfg!(target_os = "macos"), self.intent == Intent::Manage) {
+            (true, true) => &[3, 2, 1, 0],
+            (true, false) => &[3, 2, 1],
+            (false, true) => &[2, 1, 0],
+            (false, false) => &[2, 1],
+        }
+    }
+
+    pub(crate) fn destination(&self) -> u8 {
+        match self.way {
+            Way::Folder if self.icloud => 3,
+            Way::Folder => 1,
+            Way::Forge => 2,
+            Way::Here => 0,
+        }
+    }
+
+    fn choices(&self) -> Vec<CardHit> {
+        if self.step == Some(Step::Hello) {
+            [Intent::Create, Intent::Join, Intent::Local].into_iter().map(CardHit::Intent).collect()
+        } else {
+            self.destinations().iter().copied().map(CardHit::Way).collect()
+        }
+    }
+
+    pub(crate) fn chosen(&self, hit: CardHit) -> bool {
+        match hit {
+            CardHit::Intent(intent) => intent == self.intent,
+            CardHit::Way(i) => i == self.destination(),
+            _ => false,
+        }
+    }
+
+    pub(crate) fn choice_info(&self, hit: CardHit) -> (&'static str, &str, (&'static str, &'static str)) {
+        let join = self.intent == Intent::Join;
+        match hit {
+            CardHit::Intent(Intent::Create) if self.first => ("Create a profile", "Pick a name and avatar, then choose where to sync.", icons::PLUS),
+            CardHit::Intent(Intent::Create) => ("Set up sync", "Share this profile with your other devices.", icons::PLUS),
+            CardHit::Intent(Intent::Join) => ("Join an existing profile", "Use your other device or your recovery words.", icons::LINK),
+            CardHit::Intent(Intent::Local) => ("Stay local", "Keep your profile here. Turn on sync later in Settings.", icons::DESKTOP),
+            CardHit::Way(3) if !self.icloud_error.is_empty() => ("iCloud Drive", &self.icloud_error, icons::WARNING),
+            CardHit::Way(3) => ("iCloud Drive", if join { "Open the same nus folder as your other Mac." } else { "Use a dedicated nus folder in iCloud Drive." }, icons::BROADCAST),
+            CardHit::Way(2) => ("GitHub or other Git", if join { "Connect to the same private repository." } else { "Use a private repository for your encrypted profile." }, icons::GITHUB),
+            CardHit::Way(1) => ("Choose a folder", if join { "Select the exact folder used on your other device." } else { "Use a shared drive, another cloud service or a local folder." }, icons::FOLDER_SIMPLE),
+            CardHit::Way(0) => ("This device only", "Disconnect storage. Keep your key and remote copies.", icons::EYE_SLASH),
+            _ => unreachable!("not a profile choice"),
+        }
+    }
+
+    fn choose_destination(&mut self, index: u8) {
+        if !self.destinations().contains(&index) { return; }
+        self.icloud_error.clear();
+        let icloud = index == 3;
+        if self.icloud != icloud {
+            std::mem::swap(&mut self.draft_folder, &mut self.icloud_draft);
+        }
+        self.icloud = icloud;
+        self.way = match index { 1 | 3 => Way::Folder, 2 => Way::Forge, _ => Way::Here };
+    }
+
+    fn stages(&self) -> (&'static [&'static str], usize) {
+        const ALL: &[&str] = &["Start", "Your name", "Avatar", "Device", "Sync", "Import", "Privacy & terms"];
+        const JOIN: &[&str] = &["Start", "Device", "Sync", "Import", "Privacy & terms"];
+        const LOCAL: &[&str] = &["Start", "Your name", "Avatar", "Device", "Import", "Privacy & terms"];
+        const ADD_NAME: &[&str] = &["Start", "Device", "Sync", "Your name", "Avatar", "Import", "Privacy & terms"];
+        let stages = match self.intent {
+            Intent::Local => LOCAL,
+            Intent::Join if self.needs_identity => ADD_NAME,
+            Intent::Join => JOIN,
+            _ => ALL,
+        };
+        let active = match self.step {
+            Some(Step::Hello) | None => "Start",
+            Some(Step::Name) => "Your name",
+            Some(Step::Face) => "Avatar",
+            Some(Step::Device) => "Device",
+            Some(Step::Sync | Step::Folder | Step::Forge | Step::ForgeToken | Step::ForgeWait | Step::Key) => "Sync",
+            Some(Step::Import | Step::ImportSources | Step::ImportReview) => "Import",
+            Some(Step::Terms | Step::Done) => "Privacy & terms",
+        };
+        (stages, stages.iter().position(|name| *name == active).unwrap_or(0))
     }
 
     pub(crate) fn typing(&self) -> bool {
@@ -471,7 +616,7 @@ impl MeCard {
             Some(Step::Name | Step::Device | Step::Folder | Step::ForgeToken) => true,
             Some(Step::Face) => self.picker.is_some(),
             Some(Step::Forge) => self.forge != crate::forge::Kind::GitHub,
-            Some(Step::Key) => self.key_mode == 1,
+            Some(Step::Key) => self.sync_page.typing(),
             _ => false,
         }
     }
@@ -480,13 +625,13 @@ impl MeCard {
         match self.step {
             Some(Step::Name | Step::Device | Step::Folder | Step::ForgeToken) => !self.input.trim().is_empty(),
             Some(Step::Face) if matches!(self.face, Face::Emoji(_)) => self.photo_focus || !self.input.trim().is_empty(),
-            Some(Step::Key) if self.key_mode == 1 => nus_sync::decode_key(self.input.trim()).is_some(),
+            Some(Step::Key) if self.sync_page.typing() => !self.input.trim().is_empty(),
             _ => true,
         }
     }
 
     fn display_input(&self) -> String {
-        if self.step == Some(Step::ForgeToken) {
+        if self.step == Some(Step::ForgeToken) || (self.step == Some(Step::Key) && self.sync_page.secret()) {
             "•".repeat(self.input.chars().count())
         } else {
             self.input.clone()
@@ -553,6 +698,8 @@ impl App {
 
     /// The footer's avatar opens either the profile or the setup card.
     pub(crate) fn open_me_card(&mut self) {
+        if self.sync.panel.committing(self.me_card.sync_page){return;}
+        self.sync.panel.clear();
         self.discard_avatar_preview();
         let c = &mut self.me_card;
         c.open = true;
@@ -562,12 +709,17 @@ impl App {
         c.hits.clear();
         c.draft_device = None;
         c.draft_folder = None;
+        c.icloud_draft = None;
+        c.icloud_error.clear();
+        c.icloud = false;
+        c.intent = if self.me.is_some() { Intent::Manage } else { Intent::Create };
+        c.needs_identity = false;
         c.draft_git = None;
+        c.found=None;
         c.draft_emoji.clear();
         c.face = self.me.as_ref().map_or_else(Face::default, |m| m.face.clone());
         c.way = Way::Here;
-        c.key_mode = 0;
-        c.made_key.clear();
+        c.sync_page = Page::Setup;
         c.terms_scroll = 0.0;
         c.terms_tab = 0;
         self.pending_name.clear();
@@ -585,6 +737,7 @@ impl App {
         c.first = true;
         c.leaving = false;
         c.step = Some(if self.me.is_none() { Step::Hello } else { Step::Terms });
+        self.resume_first_sync();
     }
 
     /// The first walk is done: the card falls away and Welcome takes its
@@ -655,9 +808,10 @@ impl App {
         };
         let c = &mut self.me_card;
         c.step = Some(step);
+        c.intent = if step == Step::Hello { Intent::Create } else { Intent::Manage };
         if step == Step::Import { c.import = Default::default(); }
         // The sync steps are a walk of their own, never a one-field edit.
-        c.editing = self.me.is_some() && !matches!(step, Step::Sync | Step::Folder | Step::Forge | Step::ForgeToken | Step::ForgeWait | Step::Key | Step::Import | Step::ImportSources | Step::ImportReview);
+        c.editing = self.me.is_some() && matches!(step, Step::Name | Step::Face | Step::Device);
         if step == Step::Face { c.draft_emoji = seed.clone(); }
         c.seed(seed);
         c.face = self.me.as_ref().map(|m| m.face.clone()).unwrap_or_default();
@@ -676,10 +830,13 @@ impl App {
     }
 
     pub(crate) fn close_me_card(&mut self) {
+        if self.sync.panel.committing(self.me_card.sync_page){return;}
+        self.sync.panel.clear();
         self.discard_avatar_preview();
         self.me_ime_enabled(false);
         self.me_card.seed(String::new());
         self.pointer_reset = true;
+        self.me_card.found=None;
         self.me_card.import.picker=None;
         self.me_card.import.pending=None;
         self.me_card.open = false;
@@ -718,8 +875,27 @@ impl App {
         let input = self.me_card.input.trim().to_string();
         match step {
             Step::Hello => {
-                self.me_card.step = Some(Step::Name);
-                self.me_card.seed(if self.pending_name.is_empty() { os_user() } else { self.pending_name.clone() });
+                let intent = self.me_card.intent;
+                if intent == Intent::Join {
+                    self.pending_name.clear();
+                    self.discard_avatar_preview();
+                    self.me_card.face = self.me.as_ref().map(|m| m.face.clone()).unwrap_or_default();
+                    self.me_card.draft_emoji.clear();
+                }
+                let c = &mut self.me_card;
+                if intent == Intent::Local {
+                    c.choose_local();
+                } else if !c.destinations().contains(&c.destination()) {
+                    c.choose_destination(c.destinations()[0]);
+                }
+                let step = intent.first_step(!c.first && self.me.is_some());
+                c.step = Some(step);
+                c.seed(match step {
+                    Step::Device => c.draft_device.clone().unwrap_or_else(device),
+                    Step::Name if self.pending_name.is_empty() => os_user(),
+                    Step::Name => self.pending_name.clone(),
+                    _ => String::new(),
+                });
             }
             Step::Name => {
                 if editing {
@@ -749,8 +925,12 @@ impl App {
                     self.me_card.editing = false;
                 } else {
                     self.me_card.face = face;
-                    self.me_card.step = Some(Step::Device);
-                    self.me_card.seed(self.me_card.draft_device.clone().unwrap_or_else(device));
+                    if self.me_card.needs_identity {
+                        self.me_finish();
+                    } else {
+                        self.me_card.step = Some(Step::Device);
+                        self.me_card.seed(self.me_card.draft_device.clone().unwrap_or_else(device));
+                    }
                 }
             }
             Step::Device => {
@@ -762,16 +942,36 @@ impl App {
                 if editing {
                     self.me_card.step = None;
                     self.me_card.editing = false;
+                } else if self.me_card.intent == Intent::Local {
+                    self.me_finish();
                 } else {
                     self.me_card.step = Some(Step::Sync);
                     self.me_card.seed(String::new());
                 }
             }
             Step::Sync => match self.me_card.way {
-                Way::Here => self.me_sync_done(),
+                Way::Here => match self.keep_here() {
+                    Ok(()) => self.me_sync_done(),
+                    Err(e) => self.notice_problem("Could not switch to local", e),
+                },
                 Way::Folder => {
+                    let folder = if let Some(path) = &self.me_card.draft_folder {
+                        path.clone()
+                    } else if self.me_card.icloud {
+                        match self.select_icloud() {
+                            Ok(path) => path,
+                            Err(e) => {
+                                self.me_card.icloud_error = e;
+                                self.dirty = true;
+                                return;
+                            }
+                        }
+                    } else {
+                        self.behavior.sync_folder.clone()
+                    };
                     self.me_card.step = Some(Step::Folder);
-                    self.me_card.seed(self.me_card.draft_folder.clone().unwrap_or_else(|| self.behavior.sync_folder.clone()));
+                    self.me_card.icloud_error.clear();
+                    self.me_card.seed(folder);
                 }
                 Way::Forge => {
                     self.me_card.step = Some(Step::Forge);
@@ -784,14 +984,20 @@ impl App {
                 }
                 // Backing out at the key screen must not enable a carrier.
                 self.me_card.draft_folder = Some(input);
+                self.me_card.sync_page = if self.me_card.intent == Intent::Join && crate::syncui::key().is_none() {
+                    Page::Pair
+                } else {
+                    Page::Setup
+                };
                 self.me_card.step = Some(Step::Key);
                 self.me_card.seed(String::new());
             }
             Step::Forge => {
-                // NEXT here means a token; GitHub's sign-in has its own button.
-                self.me_card.host = if input.is_empty() { self.me_card.forge.default_host().to_string() } else { input };
-                self.me_card.step = Some(Step::ForgeToken);
-                self.me_card.seed(String::new());
+                self.me_hit(if self.me_card.forge == crate::forge::Kind::GitHub && crate::forge::client_id().is_some() {
+                    CardHit::ForgeSignIn
+                } else {
+                    CardHit::ForgeToken
+                });
             }
             Step::ForgeToken => {
                 if input.is_empty() {
@@ -799,50 +1005,38 @@ impl App {
                 }
                 let kind = self.me_card.forge;
                 let host = self.me_card.host.clone();
-                self.me_card.flow = Some(crate::forge::start_token(kind, &host, &input));
+                self.me_card.flow = Some(crate::forge::connect_token(kind, &host, &input, self.me_card.intent == Intent::Create));
                 self.me_card.step = Some(Step::ForgeWait);
                 self.me_card.seed(String::new());
             }
             Step::ForgeWait => {
-                // Only on to the key once the worker is done.
-                if let Some(crate::forge::Phase::Done(f)) = self.me_card.flow.as_ref().map(|f| f.phase()) {
-                    self.me_card.draft_git = Some(f.clone_url.clone());
-                    self.me_card.flow = None;
-                    self.me_card.step = Some(Step::Key);
-                    self.me_card.seed(String::new());
-                }
-            }
-            Step::Key => {
-                if self.me_card.key_mode == 1 {
-                    if nus_sync::decode_key(&input).is_none() {
-                        self.notice(nus_render::text::icons::LOCK_KEY, "Not A nus Key", "keys start nus5-");
-                        return;
+                use crate::forge::Phase;
+                match self.me_card.flow.as_ref().map(|f| f.phase()) {
+                    Some(Phase::Code { .. }) => self.me_hit(CardHit::OpenCodePage),
+                    Some(Phase::Failed(_)) => {
+                        if let Some(flow) = &self.me_card.flow {
+                            if flow.github_access().is_some() {
+                                match self.me_card.forge_focus {
+                                    CardHit::Next => flow.retry_access(),
+                                    action => self.me_hit(action),
+                                }
+                            }
+                        }
                     }
-                    if let Err(e) = crate::syncui::write_key(&input) {
-                        self.notice_problem("Could not join sync", e);
-                        return;
+                    Some(Phase::Done(f)) => {
+                        self.me_card.draft_git = Some(f.clone_url);
+                        self.me_card.sync_page = if self.me_card.intent == Intent::Join && crate::syncui::key().is_none() {
+                            Page::Pair
+                        } else {
+                            Page::Setup
+                        };
+                        self.me_card.step = Some(Step::Key);
+                        self.me_card.seed(String::new());
                     }
-                } else if crate::syncui::key().is_none() {
-                    match crate::syncui::make_key() {
-                        Ok(word) => self.me_card.made_key = word,
-                        Err(e) => self.notice_problem("Could not make sync key", e),
-                    }
-                    // Shown first; NEXT again goes on.
-                    return;
-                }
-                match self.me_card.way {
-                    Way::Folder => if let Some(folder) = self.me_card.draft_folder.take() {
-                        self.behavior.sync_folder = folder;
-                    },
-                    Way::Forge => if let Some(git) = self.me_card.draft_git.take() {
-                        self.behavior.sync_git = git;
-                    },
                     _ => {}
                 }
-                self.save_prefs();
-                self.me_sync_done();
-                if self.me_card.step != Some(Step::Key) { self.sync_now(); }
             }
+            Step::Key => self.sync_next(),
             Step::Import => {
                 self.me_card.import.focus = 0;
                 self.me_card.step = Some(if self.me_card.first { Step::Terms } else { Step::Done });
@@ -868,16 +1062,45 @@ impl App {
         self.dirty = true;
     }
 
-    /// The sync walk ends: the profile is saved if it wasn't, and the card
-    /// says how it lives now.
-    fn me_sync_done(&mut self) {
-        if self.me.is_none() || (self.me_card.first && !self.pending_name.is_empty()) {
-            self.me_finish();
-        } else {
-            self.me_card.step = Some(Step::Done);
-            self.me_card.seed(String::new());
+    /// Publish a new identity on the first transfer. A join never writes a
+    /// placeholder identity that could compete with the incoming profile.
+    pub(crate) fn prepare_sync_identity(&mut self) -> Result<(), String> {
+        if self.me_card.intent != Intent::Create || (self.me.is_some() && self.pending_name.is_empty()) {
+            return Ok(());
         }
+        if self.pending_name.trim().is_empty() || !self.save_pending_identity() {
+            return Err("Could not save your profile. Check the name and try again.".into());
+        }
+        Ok(())
+    }
+
+    /// A cancelled join may have delivered nothing. Reuse the local path and
+    /// keep the device label, including one saved before a restart.
+    pub(crate) fn me_continue_locally(&mut self) {
+        self.sync.panel.clear();
+        self.me_card.choose_local();
+        if self.me.is_none() && self.me_card.first {
+            self.me_card.editing = false;
+            self.me_card.draft_device.get_or_insert_with(device);
+            self.me_card.step = Some(Step::Name);
+            self.me_card.seed(os_user());
+        } else {
+            self.me_sync_done();
+        }
+    }
+
+    /// Called after the first exchange has succeeded, or a switch to local.
+    pub(crate) fn me_sync_done(&mut self) {
         self.me_card.editing = false;
+        if self.me.is_none() && self.me_card.intent == Intent::Join {
+            self.me_card.needs_identity = true;
+            self.me_card.step = Some(Step::Name);
+            self.me_card.seed(os_user());
+        } else if self.me_card.first {
+            self.begin_import();
+        } else {
+            self.close_me_card();
+        }
     }
 
     /// Change the in-memory profile only once its new contents are safe.
@@ -902,12 +1125,19 @@ impl App {
         true
     }
 
-    /// The walk's end: the file, day 1 (or the day it really began).
-    fn me_finish(&mut self) {
+    fn save_pending_identity(&mut self) -> bool {
         let created = self.me.as_ref().map_or_else(first_seen, |me| me.created.clone());
         let me = Me { name: self.pending_name.clone(), face: self.me_card.face.clone(), created };
-        if !self.save_profile(me) { return; }
+        if !self.save_profile(me) { return false; }
         self.pending_name.clear();
+        true
+    }
+
+    fn me_finish(&mut self) {
+        if self.save_pending_identity() { self.begin_import(); }
+    }
+
+    fn begin_import(&mut self) {
         self.me_card.step = Some(Step::Import);
         self.me_card.import = Default::default();
         self.me_card.seed(String::new());
@@ -915,6 +1145,7 @@ impl App {
     }
 
     fn me_back(&mut self) {
+        if self.sync_back() { return; }
         if self.me_card.picker.is_some() {
             self.me_card.picker_hit(CardHit::CancelEmoji);
             return;
@@ -948,14 +1179,17 @@ impl App {
                     self.pending_name = me.name.clone();
                     c.face = me.face.clone();
                 }
-                Some(Step::Sync)
+                Some(Step::Device)
             }
             Some(Step::ImportSources) => Some(Step::Import),
             Some(Step::Terms) => Some(Step::Import),
             Some(Step::ImportReview) => Some(Step::ImportSources),
+            Some(Step::Name) if c.needs_identity => Some(Step::Name),
             Some(Step::Name) => Some(Step::Hello),
             Some(Step::Face) => Some(Step::Name),
+            Some(Step::Device) if c.intent == Intent::Join => Some(Step::Hello),
             Some(Step::Device) => Some(Step::Face),
+            Some(Step::Sync) if self.me.is_some() && !c.first && c.intent != Intent::Manage => Some(Step::Hello),
             Some(Step::Sync) if self.me.is_some() && !c.first => None,
             Some(Step::Sync) => Some(Step::Device),
             Some(Step::Folder) | Some(Step::Forge) => Some(Step::Sync),
@@ -985,8 +1219,17 @@ impl App {
         match hit {
             CardHit::ImportOpen | CardHit::ImportSource(_) | CardHit::ImportPick | CardHit::ImportApply => self.import_hit(hit),
             CardHit::MercuryDone => self.mercury_action(hit),
-            CardHit::Next => self.me_next(),
+            CardHit::Next => {
+                self.sync.panel.reset_focus();
+                self.me_card.forge_focus = CardHit::Next;
+                self.me_next();
+            }
             CardHit::Back => self.me_back(),
+            CardHit::Intent(intent) => {
+                if self.me_card.step == Some(Step::Hello) && intent != Intent::Manage {
+                    self.me_card.intent = intent;
+                }
+            }
             CardHit::NotNow if self.me_card.first => {}
             CardHit::NotNow => {
                 if self.me_card.step == Some(Step::Sync) {
@@ -1011,23 +1254,21 @@ impl App {
             CardHit::Face(_) => self.pick_avatar(),
             CardHit::Emoji(_) | CardHit::EmojiGroup(_) | CardHit::EmojiPage(_) | CardHit::CancelEmoji => {}
             CardHit::SetupSync => {
-                if self.me.is_none() {
-                    self.me_finish();
-                }
-                self.open_me_card_at(Step::Sync);
+                let active = !self.behavior.sync_folder.is_empty() || !self.behavior.sync_git.is_empty();
+                self.open_me_card_at(if active { Step::Sync } else { Step::Hello });
             }
-            CardHit::Way(k) => {
-                self.me_card.way = match k { 1 => Way::Folder, 2 => Way::Forge, _ => Way::Here };
-            }
+            CardHit::Way(k) => self.me_card.choose_destination(k),
             CardHit::ForgeKind(k) => {
                 let kind = crate::forge::Kind::ALL[(k as usize).min(3)];
+                self.me_card.found = None;
                 self.me_card.forge = kind;
                 self.me_card.host = kind.default_host().to_string();
                 self.me_card.seed(if kind == crate::forge::Kind::GitHub { String::new() } else { kind.default_host().to_string() });
             }
             CardHit::ForgeSignIn => {
                 if let Some(id) = crate::forge::client_id() {
-                    self.me_card.flow = Some(crate::forge::start_device(&id));
+                    self.me_card.flow = Some(crate::forge::connect_device(&id, self.me_card.intent == Intent::Create));
+                    self.me_card.found = None;
                     self.me_card.step = Some(Step::ForgeWait);
                     self.me_card.seed(String::new());
                 }
@@ -1036,7 +1277,8 @@ impl App {
                 let host = if self.me_card.step == Some(Step::ForgeToken) { self.me_card.host.clone() } else { self.me_card.forge.default_host().to_string() };
                 let hit = self.me_card.found.as_ref().filter(|p| p.host == host).and_then(|p| p.result()).and_then(|v| v.get(i as usize).cloned());
                 if let Some(f) = hit {
-                    self.me_card.flow = Some(crate::forge::start_token(self.me_card.forge, &host, &f.token));
+                    self.me_card.flow = Some(crate::forge::connect_token(self.me_card.forge, &host, &f.token, self.me_card.intent == Intent::Create));
+                    self.me_card.found = None;
                     self.me_card.step = Some(Step::ForgeWait);
                     self.me_card.seed(String::new());
                 }
@@ -1049,36 +1291,32 @@ impl App {
             }
             CardHit::OpenCodePage => {
                 if let Some(crate::forge::Phase::Code { uri, .. }) = self.me_card.flow.as_ref().map(|f| f.phase()) {
-                    self.open_url(&uri, true);
+                    self.me_github_page(&uri);
+                }
+            }
+            CardHit::ForgeNewRepo if self.me_card.intent == Intent::Create => {
+                if let Some(url) = self.me_card.flow.as_ref().and_then(|flow| flow.create_link()) {
+                    self.me_github_page(&url);
+                }
+            }
+            CardHit::ForgeNewRepo => {}
+            CardHit::ForgeGrant => {
+                if let Some(source) = self.me_card.flow.as_ref().and_then(|flow| flow.github_access()) {
+                    self.me_github_page(&crate::forge::github_grant_url(source));
                 }
             }
             CardHit::CopyCode => {
                 if let Some(crate::forge::Phase::Code { user_code, .. }) = self.me_card.flow.as_ref().map(|f| f.phase()) {
-                    if let Ok(mut cb) = arboard::Clipboard::new() {
-                        let _ = cb.set_text(user_code.clone());
+                    if arboard::Clipboard::new().and_then(|mut cb| cb.set_text(user_code)).is_ok() {
+                        self.toast(icons::COPY, "Copied", "GitHub code", None);
+                    } else {
+                        self.notice_problem("Could not copy", "Enter the code shown on this screen.".to_string());
                     }
-                    self.toast(icons::COPY, "Copied", user_code.clone(), None);
                 }
             }
-            CardHit::KeyMode(k) => {
-                self.me_card.key_mode = k;
-                self.me_card.seed(String::new());
-            }
-            CardHit::CopyKey => {
-                let word = match crate::syncui::make_key() {
-                    Ok(word) => word,
-                    Err(e) => { self.notice_problem("Could not copy sync key", e); return; }
-                };
-                if let Ok(mut cb) = arboard::Clipboard::new() {
-                    let _ = cb.set_text(word);
-                }
-                self.toast(icons::COPY, "Copied", "the key · paste it on the other device", None);
-            }
+            CardHit::Sync(tool) => self.sync_tool(tool),
             CardHit::ForgeForget => {
-                if let Some(f) = crate::forge::load() { let _ = crate::forge::set_git_uses(&f.host, false); }
-                self.behavior.forge_git = false;
-                crate::forge::forget();
-                self.behavior.sync_git.clear();
+                if let Err(e) = self.sign_out_sync() { self.notice_problem("Could not sign out", e); return; }
                 self.save_prefs();
                 self.me_card.step = Some(Step::Sync);
                 self.me_card.way = Way::Here;
@@ -1167,6 +1405,30 @@ impl App {
                 return true;
             }
         }
+        let access_actions = self.me_card.step == Some(Step::ForgeWait)
+            && self.me_card.flow.as_ref().and_then(|f| f.github_access()).is_some();
+        // Keep arrow navigation out of text fields.
+        if matches!(self.me_card.step, Some(Step::Hello | Step::Sync)) || access_actions {
+            let back = match ev.logical_key {
+                WKey::Named(NamedKey::Tab) => Some(self.mods.shift_key()),
+                WKey::Named(NamedKey::ArrowLeft | NamedKey::ArrowUp) => Some(true),
+                WKey::Named(NamedKey::ArrowRight | NamedKey::ArrowDown) => Some(false),
+                _ => None,
+            };
+            if let Some(back) = back {
+                if access_actions {
+                    self.me_card.cycle_access_actions(back);
+                    self.dirty = true;
+                    return true;
+                }
+                let choices = self.me_card.choices();
+                if let Some(index) = choices.iter().position(|hit| self.me_card.chosen(*hit)) {
+                    let next = (index + if back { choices.len() - 1 } else { 1 }) % choices.len();
+                    self.me_hit(choices[next]);
+                }
+                return true;
+            }
+        }
         // Tab cycles choices, leaving arrow keys available inside text fields.
         if matches!(ev.logical_key, WKey::Named(NamedKey::Tab)) {
             let delta = if self.mods.shift_key() { 2 } else { 1 };
@@ -1184,11 +1446,7 @@ impl App {
                         self.me_hit(CardHit::Face(next));
                     }
                 }
-                Some(Step::Sync) => {
-                    let index = match self.me_card.way { Way::Here => 0, Way::Folder => 1, Way::Forge => 2 };
-                    self.me_hit(CardHit::Way((index + delta) % 3));
-                }
-                Some(Step::Key) => self.me_hit(CardHit::KeyMode(1 - self.me_card.key_mode)),
+                Some(Step::Key) => self.sync_cycle(delta == 2),
                 Some(Step::Forge) => {
                     let kinds = crate::forge::Kind::ALL;
                     let index = kinds.iter().position(|k| *k == self.me_card.forge).unwrap_or(0);
@@ -1335,7 +1593,44 @@ impl App {
         }
     }
 
-    /// A chip button: ink outline, hard shadow when primary, the word.
+    // A system browser keeps the pending flow alive behind the modal.
+    // If nus owns HTTPS, avoid sending the user back to the blocked tab.
+    fn github_copy_link() -> bool {
+        !cfg!(target_os = "macos") && crate::default_browser::handles_https()
+    }
+
+    fn me_github_page(&mut self, url: &str) {
+        if !url.starts_with("https://github.com/") || crate::background_check::enabled() { return; }
+        if Self::github_copy_link() {
+            if arboard::Clipboard::new().and_then(|mut cb| cb.set_text(url.to_string())).is_ok() {
+                self.toast(icons::COPY, "Copied GitHub link", "Open it in another browser, then return here.", None);
+            } else {
+                self.notice_problem("Open in another browser", url);
+            }
+            return;
+        }
+        #[cfg(target_os = "macos")]
+        let opened = {
+            let mut command = nus_compat::command("/usr/bin/open");
+            if crate::default_browser::handles_https() {
+                command.args(["-b", "com.apple.Safari"]);
+            }
+            command.arg(url).spawn().is_ok()
+        };
+        #[cfg(windows)]
+        let opened = {
+            use windows_sys::Win32::UI::Shell::ShellExecuteW;
+            let wide: Vec<u16> = url.encode_utf16().chain(Some(0)).collect();
+            unsafe {
+                ShellExecuteW(std::ptr::null_mut(), std::ptr::null(), wide.as_ptr(),
+                    std::ptr::null(), std::ptr::null(), 1) as isize > 32
+            }
+        };
+        #[cfg(all(unix, not(target_os = "macos")))]
+        let opened = nus_compat::command("xdg-open").arg(url).spawn().is_ok();
+        if !opened { self.notice_problem("Open in another browser", url); }
+    }
+
     fn me_found_any(&self, host: &str) -> bool {
         self.me_card.found.as_ref().filter(|p| p.host == host).and_then(|p| p.result()).is_some_and(|v| !v.is_empty())
     }
@@ -1344,7 +1639,9 @@ impl App {
     /// CONTINUE AS; a quiet line while nus looks. Returns the y after.
     fn me_found_rows(&mut self, scene: &mut Scene, bx: f32, mut y: f32, bw: f32, host: &str) -> f32 {
         if self.me_card.found.as_ref().is_none_or(|p| p.host != host) {
-            self.me_card.found = Some(crate::forge::Probe::start(self.me_card.forge, host));
+            self.me_button(scene,bx,y+self.px(14.),"FIND A LOCAL SIGN-IN",false,CardHit::Sync(Tool::FindSignIn));
+            return y+self.px(40.);
+
         }
         let Some(found) = self.me_card.found.as_ref().map(|p| p.result()) else { return y };
         let t = self.theme.clone();
@@ -1357,7 +1654,11 @@ impl App {
                 self.dirty = true;
                 y + self.px(24.0)
             }
-            Some(v) if v.is_empty() => y,
+            Some(v) if v.is_empty() => {
+                let note = self.fit(dim, "No local sign-in found.", bw);
+                self.fonts.draw(scene, dim, bx, y + self.px(14.0), &note);
+                y + self.px(30.0)
+            }
             Some(v) => {
                 for (i, f) in v.iter().take(2).enumerate() {
                     let row = Rect::new(bx, y, bw, self.px(44.0));
@@ -1368,7 +1669,7 @@ impl App {
                     let source = format!("{} · {}", f.user, f.source);
                     let label = self.fit(strong, &source, (row.w - bw2 - self.px(32.0)).max(0.0));
                     self.fonts.draw(scene, strong, bx + self.px(12.0), base, &label);
-                    self.me_button(scene, row.right() - bw2 - self.px(8.0), base, word, i == 0, CardHit::ForgeFound(i as u8));
+                    self.me_button(scene, row.right() - bw2 - self.px(8.0), base, word, false, CardHit::ForgeFound(i as u8));
                     y += row.h + self.px(8.0);
                 }
                 let note = self.fit(dim, "Saved to the vault only if you choose an account.", bw);
@@ -1425,7 +1726,7 @@ impl App {
         let mut range = c.cursor.range(&text);
         if !c.composing.is_empty() {
             let (from, to) = range.unwrap_or((at, at));
-            let replacement = if c.step == Some(Step::ForgeToken) { "•".repeat(c.composing.chars().count()) } else { c.composing.clone() };
+            let replacement = if c.step == Some(Step::ForgeToken) || (c.step==Some(Step::Key) && c.sync_page.secret()) { "•".repeat(c.composing.chars().count()) } else { c.composing.clone() };
             text.replace_range(crate::field::byte_at(&text, from)..crate::field::byte_at(&text, to), &replacement);
             at = from + replacement.chars().count();
             range = Some((from, at));
@@ -1514,7 +1815,7 @@ impl App {
         let compact = h < self.px(480.0);
         let pad = self.px(if w < self.px(440.0) { 14.0 } else { 22.0 });
         let step = self.me_card.step;
-        let wide = matches!(step, Some(Step::Sync) | Some(Step::Folder) | Some(Step::Forge) | Some(Step::ForgeToken) | Some(Step::ForgeWait) | Some(Step::Key) | Some(Step::Import) | Some(Step::ImportSources) | Some(Step::ImportReview) | Some(Step::Terms));
+        let wide = matches!(step, Some(Step::Hello) | Some(Step::Sync) | Some(Step::Folder) | Some(Step::Forge) | Some(Step::ForgeToken) | Some(Step::ForgeWait) | Some(Step::Key) | Some(Step::Import) | Some(Step::ImportSources) | Some(Step::ImportReview) | Some(Step::Terms));
         // The first walk is a room of its own: bigger, centered, with the
         // steps down its left side so you can see where you are.
         let roomy = self.me_card.first || self.me_card.leaving;
@@ -1534,15 +1835,15 @@ impl App {
             Some(Step::ImportSources) => self.px(if self.me_card.import.message.is_empty(){296.0}else{338.0}),
             Some(Step::ImportReview) => self.px(312.0),
             None => row_h * 6.0 + self.px(12.0),
-            Some(Step::Hello) => self.px(150.0),
+            Some(Step::Hello) => self.px(294.0),
             Some(Step::Name) | Some(Step::Device) => self.px(126.0),
             Some(Step::Face) => self.px(234.0),
-            Some(Step::Sync) => self.px(196.0),
-            Some(Step::Folder) => self.px(150.0),
-            Some(Step::Forge) => self.px(if self.me_card.forge == crate::forge::Kind::GitHub { 268.0 } else { 212.0 }),
+            Some(Step::Sync) => self.px(74.0 + 73.0 * self.me_card.destinations().len() as f32),
+            Some(Step::Folder) => self.px(186.0),
+            Some(Step::Forge) => self.px(if self.me_card.forge == crate::forge::Kind::GitHub { 310.0 } else { 212.0 }),
             Some(Step::ForgeToken) => self.px(300.0),
-            Some(Step::ForgeWait) => self.px(170.0),
-            Some(Step::Key) => self.px(222.0),
+            Some(Step::ForgeWait) => self.px(222.0),
+            Some(Step::Key) => self.px(246.0),
             Some(Step::Terms) => self.px(300.0),
             Some(Step::Done) => self.px(126.0),
         };
@@ -1629,7 +1930,15 @@ impl App {
         let fsz = self.px(40.0);
         let fr = Rect::new(r.x + pad, r.y + ((head_h - fsz) / 2.0).round(), fsz, fsz);
         // Never derive a name from another field (in particular a token or key).
-        let name = if step == Some(Step::Name) {
+        let joining = !has_me && self.me_card.intent == Intent::Join && !self.me_card.needs_identity;
+        let preview = if joining && self.me_card.sync_page == Page::Review {
+            self.sync.panel.review_identity().map(|(name, face)| (name.to_owned(), face))
+        } else { None };
+        let name = if let Some((name, _)) = &preview {
+            name.clone()
+        } else if joining {
+            "Join a profile".to_string()
+        } else if step == Some(Step::Name) {
             self.me_card.input.trim().to_string()
         } else if !self.pending_name.is_empty() {
             self.pending_name.clone()
@@ -1642,7 +1951,9 @@ impl App {
             self.me.as_ref().map_or_else(Face::default, |m| m.face.clone())
         };
         let hello = step == Some(Step::Hello);
-        if hello {
+        if let Some((_, preview_face)) = preview {
+            self.draw_face(scene, fr, &preview_face, &name);
+        } else if hello || joining {
             let mark = Style { font: self.f.wordmark, px: self.px(30.0), color: ink, tracking: 0.0 };
             self.fonts.draw(scene, mark, fr.x, fr.y + self.px(29.0), "nus");
         } else {
@@ -1651,16 +1962,7 @@ impl App {
         let nx = fr.right() + self.px(14.0);
         let base1 = r.y + head_h / 2.0 - self.px(2.0);
         let big = Style { font: self.f.strong, px: self.px(16.0), color: ink, tracking: 0.0 };
-        let stages = ["Welcome", "Your name", "Avatar", "Device", "Sync", "Import", "Privacy & terms"];
-        let at = match step {
-            Some(Step::Hello) | None => 0,
-            Some(Step::Name) => 1,
-            Some(Step::Face) => 2,
-            Some(Step::Device) => 3,
-            Some(Step::Sync | Step::Folder | Step::Forge | Step::ForgeToken | Step::ForgeWait | Step::Key) => 4,
-            Some(Step::Import | Step::ImportSources | Step::ImportReview) => 5,
-            Some(Step::Terms | Step::Done) => 6,
-        };
+        let (stages, at) = self.me_card.stages();
         let progress = format!("STEP {} OF {}", at + 1, stages.len());
         if !hello {
             let available = r.right() - pad - nx - self.px(if has_me && !roomy { 82.0 } else { 0.0 });
@@ -1675,10 +1977,10 @@ impl App {
             } else if has_me { device() } else { "Local profile".into() };
             self.fonts.draw_as_is(scene, dim, nx, base1 + self.px(18.0), &self.fit_as_is(dim, &under, available));
         } else {
-            let label = if roomy && rail_w == 0.0 { progress.as_str() } else { "PROFILE SETUP" };
+            let label = if has_me { "SYNC" } else { "PROFILE SETUP" };
             self.fonts.draw(scene, dim, r.right() - pad - self.fonts.measure(dim, label), base1 + self.px(6.0), label);
         }
-        if let Some(me) = self.me.as_ref().filter(|_| !roomy) {
+        if let Some(me) = self.me.as_ref().filter(|_| !roomy && !hello) {
             // The masthead number: the day as the issue number — DAY in small
             // caps over an italic numeral, a hairline above and below, no box.
             let days = me.days();
@@ -1797,14 +2099,27 @@ impl App {
                     Face::Emoji(e) => e.clone(),
                     Face::Picture => "profile/avatar.png".to_string(),
                 };
-                let sync = if self.sync_ready() {
+                let has_folder = !self.behavior.sync_folder.is_empty();
+                let has_git = !self.behavior.sync_git.is_empty();
+                let sync = if !has_folder && !has_git {
+                    "This device only".to_string()
+                } else if !self.sync_ready() {
+                    "Waiting for a key".to_string()
+                } else if self.sync.rx.is_some() {
+                    "Syncing…".to_string()
+                } else if crate::syncui::pending_transfer().is_some() {
+                    "First transfer pending".to_string()
+                } else if self.sync.last.as_ref().is_some_and(|(_, r)| !r.errors.is_empty()) {
+                    "Could not sync".to_string()
+                } else if has_folder && has_git {
+                    "Folder + Git".to_string()
+                } else if has_git {
                     match crate::forge::load() {
                         Some(f) if f.clone_url == self.behavior.sync_git => f.word(),
-                        _ if !self.behavior.sync_folder.is_empty() => "on · a folder".to_string(),
-                        _ => "on · git".to_string(),
+                        _ => "Git repository".to_string(),
                     }
                 } else {
-                    "off · nothing leaves".to_string()
+                    "Sync folder".to_string()
                 };
                 let rows: Vec<(&str, String, (&'static str, &'static str), CardHit)> = vec![
                     ("NAME", me.name.clone(), icons::TEXT_AA, CardHit::Edit(Step::Name)),
@@ -1850,44 +2165,75 @@ impl App {
                 let cw2 = self.fonts.measure(strong, "CLOSE") + self.px(24.0);
                 self.me_button(scene, r.right() - pad - cw2, foot_base, "CLOSE", false, CardHit::Close);
             }
-            Some(Step::Hello) => {
-                self.me_title(scene, title, bx, y + title.px, "Welcome to nus.");
-                y += title.px + self.px(14.0);
-                for line in crate::reader::wrap(&self.fonts, ui, "Set up a local profile for your browser and terminal. Change it anytime in Settings.", bw) {
-                    self.fonts.draw(scene, ui, bx, y + self.px(12.0), &line);
-                    y += self.px(18.0);
+            Some(Step::Hello | Step::Sync) => {
+                let heading = match (hello, has_me, self.me_card.intent) {
+                    (true, true, _) => "Sync your profile",
+                    (true, false, _) => "Welcome to nus.",
+                    (_, _, Intent::Join) => "Where is your profile?",
+                    (_, _, Intent::Create) => "Where should nus sync?",
+                    _ => "Manage sync",
+                };
+                let choices = self.me_card.choices();
+                let n = choices.len() as f32;
+                let end = r.bottom() - foot_h - self.px(if large { 22.0 } else { 12.0 });
+                if end - y > self.px(34.0 * n + 44.0) {
+                    self.me_title(scene, title, bx, y + title.px, heading);
+                    y += title.px + self.px(if large { 20.0 } else { 13.0 });
                 }
-                if roomy && r.h > self.px(346.0) {
-                    y += self.px(if large { 20.0 } else { 8.0 });
-                    let points = [
-                        (icons::SHIELD, "Local by default", "Use nus without an account. Your profile stays on this device."),
-                        (icons::BROADCAST, "Optional sync", "Share an encrypted profile using your folder or private repository."),
-                        (icons::DOWNLOAD, "Bring your favorites", "Import bookmarks or colors from another app, now or later."),
-                    ];
-                    let space = (r.bottom() - foot_h - y) / points.len() as f32;
-                    for (icon, what, why) in points {
-                        let sz = self.px(18.0);
-                        self.fonts.draw_icon(scene, icon, sz, bx, y, ink);
-                        let x = bx + sz + self.px(12.0);
-                        self.fonts.draw(scene, ui_strong, x, y + self.px(14.0), what);
-                        let lines = crate::reader::wrap(&self.fonts, note, why, bw - (x - bx));
-                        if space > self.px(24.0 + 17.0 * lines.len() as f32) {
-                            for (i, line) in lines.iter().enumerate() {
-                                self.fonts.draw(scene, note, x, y + self.px(34.0 + 17.0 * i as f32), line);
-                            }
-                        }
-                        y += space;
+                let gap = self.px(if large { 10.0 } else { 7.0 });
+                let rh = ((end - y - gap * (n - 1.0)) / n).floor().min(self.px(87.0));
+                for hit in choices {
+                    let (word, detail, icon) = self.me_card.choice_info(hit);
+                    let on = self.me_card.chosen(hit);
+                    let row = Rect::new(bx, y, bw, rh);
+                    let hover = row.contains(self.mouse.0, self.mouse.1);
+                    if on {
+                        let d = self.px(3.0);
+                        scene.rect(Rect::new(bx + d, y + d, bw, rh), ink);
                     }
+                    scene.rect(row, t.paper);
+                    if on || hover { scene.rect(row, if on { t.tint } else { fade(t.tint, 0.6) }); }
+                    scene.outline(row, self.px(if on { m::STRUCTURE } else { m::HAIRLINE }), if on || hover { ink } else { t.dim });
+                    let size = self.px(if large { 19.0 } else { 16.0 });
+                    let edge = self.px(if large { 17.0 } else { 12.0 });
+                    let x = bx + edge * 2.0 + size;
+                    let avail = (bw - 4.0 * edge - 2.0 * size).max(self.px(12.0));
+                    let cy = (y + rh / 2.0).round();
+                    self.fonts.draw_icon(scene, icon, size, bx + edge, cy - size / 2.0, if on { self.surface.signal } else { ink });
+                    self.fonts.draw_icon(scene, if on { icons::CHECK_CIRCLE } else { icons::CIRCLE }, size,
+                        bx + bw - edge - size, cy - size / 2.0, if on { ink } else { t.dim });
+                    let small = Style { color: if on { ink } else { t.dim }, ..label };
+                    let lines = crate::reader::wrap(&self.fonts, small, detail, avail);
+                    let count = if rh >= self.px(65.0) && lines.len() == 2 { 2 }
+                        else if rh >= self.px(46.0) { 1 } else { 0 };
+                    let base = cy + self.px(4.0 - 8.0 * count as f32);
+                    self.fonts.draw(scene, ui_strong, x, base, &self.fit(ui_strong, word, avail));
+                    if count == 1 {
+                        self.fonts.draw(scene, small, x, base + self.px(18.0), &self.fit(small, detail, avail));
+                    } else if count == 2 {
+                        for (i, line) in lines.iter().enumerate() {
+                            self.fonts.draw(scene, small, x, base + self.px(18.0 + 15.0 * i as f32), line);
+                        }
+                    }
+                    self.me_card.hits.push((row, hit));
+                    y += rh + gap;
                 }
-                let width = self.me_button(scene, bx, foot_base, "GET STARTED", true, CardHit::Next);
-                if !roomy {
-                    self.me_button(scene, bx + width + self.px(10.0), foot_base, "NOT NOW", false, CardHit::NotNow);
+                let primary = if !hello && self.me_card.way == Way::Here { "KEEP IT HERE" } else { "NEXT" };
+                let width = self.me_button(scene, bx, foot_base, primary, true, CardHit::Next);
+                if !hello {
+                    self.me_button(scene, bx + width + self.px(10.0), foot_base, "BACK", false, CardHit::Back);
+                } else if !roomy {
+                    self.me_button(scene, bx + width + self.px(10.0), foot_base, "CANCEL", false, CardHit::Close);
                 }
             }
             Some(Step::Name | Step::Device) => {
                 let device = step == Some(Step::Device);
-                let (heading, placeholder, help) = if device {
+                let (heading, placeholder, help) = if device && joining {
+                    ("Name this device", "Device name", "Your name and avatar come from the profile you join.")
+                } else if device {
                     ("Name this device", "Device name", "This label helps you tell devices apart if you turn on sync.")
+                } else if self.me_card.needs_identity {
+                    ("Choose a name", "Your name", "Your synced files have no profile name yet. Add one to finish setup.")
                 } else {
                     ("What should we call you?", "Your name", "This name appears in your nus profile. A nickname works too.")
                 };
@@ -1906,7 +2252,9 @@ impl App {
                     self.fonts.draw(scene, dim, bx + bw - self.fonts.measure(dim, &count), y + self.px(22.0), &count);
                 }
                 let width = self.me_button(scene, bx, foot_base, if editing { "SAVE" } else { "NEXT" }, true, CardHit::Next);
-                self.me_button(scene, bx + width + self.px(10.0), foot_base, if editing { "CANCEL" } else { "BACK" }, false, CardHit::Back);
+                if device || !self.me_card.needs_identity {
+                    self.me_button(scene, bx + width + self.px(10.0), foot_base, if editing { "CANCEL" } else { "BACK" }, false, CardHit::Back);
+                }
             }
             Some(Step::Face) => {
                 self.me_title(scene, title, bx, y + title.px, "Choose your avatar");
@@ -1966,60 +2314,24 @@ impl App {
                 let width = self.me_button(scene, bx, foot_base, primary, true, CardHit::Next);
                 self.me_button(scene, bx + width + self.px(10.0), foot_base, if editing { "CANCEL" } else { "BACK" }, false, CardHit::Back);
             }
-            Some(Step::Sync) => {
-                self.me_title(scene, title, bx, y + title.px, "Where to keep your profile");
-                y += title.px + self.px(if large { 22.0 } else { 12.0 });
-                // Three tiles: here, a folder you sync, a private repo.
-                let tw = ((bw - 2.0 * self.px(10.0)) / 3.0).floor();
-                let th = self.px(74.0);
-                let picked = self.me_card.way;
-                let tiles: [(u8, &str, &str, (&'static str, &'static str)); 3] = [
-                    (0, "Local", "This device", icons::EYE_SLASH),
-                    (1, "Folder", "Cloud sync", icons::FOLDER_SIMPLE),
-                    (2, "Git", "Private repo", icons::GITHUB),
-                ];
-                for (k, word, sub, icon) in tiles {
-                    let tx = bx + k as f32 * (tw + self.px(10.0));
-                    let tr = Rect::new(tx, y, tw, th);
-                    let on = matches!((picked, k), (Way::Here, 0) | (Way::Folder, 1) | (Way::Forge, 2));
-                    scene.rect(Rect::new(tr.x + self.px(3.0), tr.y + self.px(3.0), tr.w, tr.h), if on { ink } else { fade(ink, 0.25) });
-                    scene.rect(tr, t.paper);
-                    if on || tr.contains(self.mouse.0, self.mouse.1) { scene.rect(tr, t.tint); }
-                    scene.outline(tr, self.px(if on { m::STRUCTURE } else { m::HAIRLINE }), ink);
-                    let isz = self.px(16.0);
-                    self.fonts.draw_icon(scene, icon, isz, tr.x + self.px(10.0), tr.y + self.px(10.0), if on { self.surface.signal } else { t.dim });
-                    self.fonts.draw(scene, ui_strong, tr.x + self.px(10.0), tr.y + self.px(44.0), word);
-                    let small = Style { px: self.px(9.5), ..dim };
-                    let sw = self.fit(small, sub, tw - self.px(16.0));
-                    self.fonts.draw(scene, small, tr.x + self.px(10.0), tr.y + self.px(60.0), &sw);
-                    self.me_card.hits.push((tr, CardHit::Way(k)));
-                }
-                y += th + self.px(14.0);
-                let words = match picked {
-                    Way::Here => "Keep your profile on this device. You can set up sync later in Settings.",
-                    Way::Folder => "Choose a folder you already sync, such as iCloud Drive or Dropbox. Use your key to connect another device.",
-                    Way::Forge => "Sync an encrypted profile through a private repository on GitHub, GitLab, Forgejo or Gitea.",
-                };
-                for l in crate::reader::wrap(&self.fonts, note, words, bw) {
-                    self.fonts.draw(scene, note, bx, y + self.px(14.0), &l);
-                    y += self.px(18.0);
-                }
-                let mut x = bx;
-                x += self.me_button(scene, x, foot_base, if picked == Way::Here { "KEEP IT HERE" } else { "NEXT" }, true, CardHit::Next) + self.px(10.0);
-                if !editing && !has_me && !self.me_card.first && bw >= self.px(340.0) {
-                    x += self.me_button(scene, x, foot_base, "NOT NOW", false, CardHit::NotNow) + self.px(10.0);
-                }
-                self.me_button(scene, x, foot_base, "BACK", false, CardHit::Back);
-            }
             Some(Step::Folder) => {
-                self.me_title(scene, title, bx, y + title.px, "Choose a sync folder");
+                let heading = if self.me_card.icloud { "Your iCloud Drive folder" } else { "Choose a sync folder" };
+                self.me_title(scene, title, bx, y + title.px, heading);
                 y += title.px + self.px(if large { 24.0 } else { 12.0 });
                 y = self.me_input(scene, bx, y, bw, "Folder path");
-                for l in crate::reader::wrap(&self.fonts, note, "Paste a folder path. Next, set up your encryption key.", bw) {
+                let detail = match (self.me_card.intent, self.me_card.icloud) {
+                    (Intent::Join, true) => "Use the same iCloud Drive folder as your other Mac. Wait for its files to download before you join.",
+                    (Intent::Join, false) => "Choose the exact folder synced by your other device. Wait for its files to finish downloading.",
+                    (Intent::Create, true) => "Use a dedicated folder in iCloud Drive. Choose this same folder when joining on another Mac.",
+                    (Intent::Create, false) => "Choose an empty folder. Your other devices will need access to this same folder.",
+                    _ => "Choose a dedicated folder on this machine, a shared drive or a cloud drive.",
+                };
+                for l in crate::reader::wrap(&self.fonts, note, detail, bw) {
                     self.fonts.draw(scene, note, bx, y + self.px(21.0), &l);
                     y += self.px(18.0);
                 }
                 let mut x = bx;
+                x += self.me_button(scene, x, foot_base, "BROWSE", false, CardHit::Sync(Tool::Browse)) + self.px(10.0);
                 x += self.me_button(scene, x, foot_base, "NEXT", true, CardHit::Next) + self.px(10.0);
                 self.me_button(scene, x, foot_base, "BACK", false, CardHit::Back);
             }
@@ -2046,12 +2358,15 @@ impl App {
                 if picked == crate::forge::Kind::GitHub {
                     y = self.me_found_rows(scene, bx, y, bw, picked.default_host());
                     let signin = crate::forge::client_id().is_some();
-                    let words = if signin {
-                        "SIGN IN FROM HERE: A CODE TO ENTER ON GITHUB.COM, THEN NUS MAKES NUS-PROFILE, PRIVATE · OR PASTE A TOKEN WITH REPO SCOPE"
+                    let repo = crate::forge::REPO;
+                    let words = if signin && self.me_card.intent == Intent::Join {
+                        format!("Sign in to the GitHub account that holds {repo}. Then pair or enter your recovery words.")
+                    } else if signin {
+                        format!("Sign in through your browser to connect the private {repo} repository.")
                     } else {
-                        "A TOKEN WITH REPO SCOPE: GITHUB.COM › SETTINGS › DEVELOPER SETTINGS › PERSONAL ACCESS TOKENS · NUS MAKES NUS-PROFILE, PRIVATE"
+                        format!("Browser sign-in is unavailable in this build. Use a local account, a token for {repo} or a Git remote.")
                     };
-                    for l in crate::reader::wrap(&self.fonts, dim, words, bw) {
+                    for l in crate::reader::wrap(&self.fonts, dim, &words, bw) {
                         self.fonts.draw(scene, dim, bx, y + self.px(12.0), &l);
                         y += self.px(15.0);
                     }
@@ -2062,6 +2377,7 @@ impl App {
                     } else {
                         x += self.me_button(scene, x, foot_base, "USE A TOKEN", true, CardHit::ForgeToken) + self.px(10.0);
                     }
+                    x += self.me_button(scene,x,foot_base,"REMOTE",false,CardHit::Sync(Tool::Remote))+self.px(8.);
                     self.me_button(scene, x, foot_base, "BACK", false, CardHit::Back);
                 } else {
                     y = self.me_input(scene, bx, y, bw, picked.default_host());
@@ -2072,6 +2388,7 @@ impl App {
                     }
                     let mut x = bx;
                     x += self.me_button(scene, x, foot_base, "USE A TOKEN", true, CardHit::ForgeToken) + self.px(10.0);
+                    x += self.me_button(scene,x,foot_base,"REMOTE",false,CardHit::Sync(Tool::Remote))+self.px(8.);
                     self.me_button(scene, x, foot_base, "BACK", false, CardHit::Back);
                 }
             }
@@ -2094,6 +2411,7 @@ impl App {
             Some(Step::ForgeWait) => {
                 use crate::forge::Phase;
                 let phase = self.me_card.flow.as_ref().map(|f| f.phase()).unwrap_or(Phase::Failed("nothing running".into()));
+                let focus = self.me_card.forge_focus;
                 let head = Style { font: self.f.strong, px: self.px(15.0), color: ink, tracking: 0.0 };
                 let isz = self.px(22.0);
                 match &phase {
@@ -2126,91 +2444,69 @@ impl App {
                     }
                     Phase::Making => {
                         self.fonts.draw_icon(scene, icons::LOCK_KEY, isz, bx, y, self.surface.signal);
-                        self.me_title(scene, head, bx + isz + self.px(12.0), y + self.px(16.0), "Finding nus-profile, or making it…");
+                        self.me_title(scene, head, bx + isz + self.px(12.0), y + self.px(16.0), "Checking private repository access…");
                         self.dirty = true;
                     }
                     Phase::Done(f) => {
                         self.fonts.draw_icon(scene, icons::CHECK, isz, bx, y, self.surface.signal);
-                        self.me_title(scene, head, bx + isz + self.px(12.0), y + self.px(16.0), &format!("{} · {}/{}", f.kind.name(), f.user, f.repo));
+                        let account = format!("{} · {}/{}", f.kind.name(), f.user, f.repo);
+                        let name = self.fit(head, &account, bw - isz - self.px(12.0));
+                        self.me_title(scene, head, bx + isz + self.px(12.0), y + self.px(16.0), &name);
                         y += self.px(34.0);
-                        for line in crate::reader::wrap(&self.fonts, ui, "Your private repository is ready. Next, choose the key that encrypts your profile.", bw) {
+                        let next = match self.me_card.intent {
+                            Intent::Join => "Repository connected. Pair with your other device or use recovery words to unlock the profile.",
+                            Intent::Create => "Repository connected. Review the destination before sending your encrypted profile.",
+                            _ => "Repository connected. Review the profile and sync destination next.",
+                        };
+                        for line in crate::reader::wrap(&self.fonts, ui, next, bw) {
                             self.fonts.draw(scene, ui, bx, y + self.px(12.0), &line);
                             y += self.px(19.0);
                         }
                     }
                     Phase::Failed(e) => {
                         self.fonts.draw_icon(scene, icons::WARNING, isz, bx, y, self.surface.signal);
-                        self.me_title(scene, head, bx + isz + self.px(12.0), y + self.px(16.0), "That did not work.");
+                        let access = self.me_card.flow.as_ref().and_then(|flow| flow.github_access());
+                        let heading = if access.is_some() { "Check repository access" } else { "Sign-in interrupted" };
+                        self.me_title(scene, head, bx + isz + self.px(12.0), y + self.px(16.0), heading);
                         y += self.px(34.0);
-                        for l in crate::reader::wrap(&self.fonts, ui, e, bw) {
+                        let mut detail = e.clone();
+                        if let Some(source) = access {
+                            if self.me_card.intent == Intent::Create {
+                                detail.push_str(" If needed, create it as private.");
+                            }
+                            detail.push_str(match source {
+                                crate::forge::Source::App => " Grant the app read and write access to this repository only, then retry.",
+                                crate::forge::Source::Token => " Check token permissions or choose Back to change accounts.",
+                                crate::forge::Source::OAuth => " Check GitHub permissions or choose Back to change accounts.",
+                            });
+                        }
+                        for l in crate::reader::wrap(&self.fonts, ui, &detail, bw) {
                             self.fonts.draw(scene, ui, bx, y + self.px(12.0), &l);
                             y += self.px(19.0);
+                        }
+                        if access.is_some() {
+                            let mut x = bx;
+                            let base = y + self.px(26.);
+                            if self.me_card.intent == Intent::Create {
+                                x += self.me_button(scene, x, base, if Self::github_copy_link() { "COPY NEW LINK" } else { "NEW REPO" },
+                                    focus == CardHit::ForgeNewRepo, CardHit::ForgeNewRepo) + self.px(10.);
+                            }
+                            self.me_button(scene, x, base, if Self::github_copy_link() { "COPY ACCESS LINK" } else { "MANAGE ACCESS" },
+                                focus == CardHit::ForgeGrant, CardHit::ForgeGrant);
                         }
                     }
                 }
                 let mut x = bx;
                 match &phase {
                     Phase::Done(_) => x += self.me_button(scene, x, foot_base, "NEXT", true, CardHit::Next) + self.px(10.0),
-                    Phase::Code { .. } => x += self.me_button(scene, x, foot_base, "OPEN THAT PAGE", true, CardHit::OpenCodePage) + self.px(10.0),
+                    Phase::Code { .. } => x += self.me_button(scene, x, foot_base, if Self::github_copy_link() { "COPY LINK" } else { "OPEN GITHUB" }, true, CardHit::OpenCodePage) + self.px(10.0),
+                    Phase::Failed(_) if self.me_card.flow.as_ref().and_then(|flow| flow.github_access()).is_some() =>
+                        x += self.me_button(scene, x, foot_base, "RETRY", focus == CardHit::Next, CardHit::Next) + self.px(10.0),
                     _ => {}
                 }
-                self.me_button(scene, x, foot_base, "BACK", false, CardHit::Back);
+                self.me_button(scene, x, foot_base, "BACK", focus == CardHit::Back, CardHit::Back);
             }
-            Some(Step::Key) => {
-                self.me_title(scene, title, bx, y + title.px, "Set up your sync key");
-                y += title.px + self.px(if large { 22.0 } else { 12.0 });
-                // Two chips: the first device makes one; the next joins with the word.
-                let mode = self.me_card.key_mode;
-                let mut x = bx;
-                for (k, word) in [(0u8, "NEW KEY"), (1u8, "USE MY KEY")] {
-                    let on = mode == k;
-                    let w = self.fonts.measure(label, word) + self.px(20.0);
-                    let chip = Rect::new(x, y, w, self.px(m::LABEL_PX) + self.px(14.0));
-                    if on {
-                        scene.rect(chip, ink);
-                    } else {
-                        scene.outline(chip, self.px(m::HAIRLINE), ink);
-                    }
-                    self.fonts.draw(scene, Style { color: if on { self.on_fill(ink) } else { ink }, ..label }, x + self.px(10.0), chip.y + chip.h / 2.0 + self.px(4.0), word);
-                    self.me_card.hits.push((chip, CardHit::KeyMode(k)));
-                    x += w + self.px(8.0);
-                }
-                y += self.px(m::LABEL_PX) + self.px(14.0) + self.px(14.0);
-                if mode == 1 {
-                    y = self.me_input(scene, bx, y, bw, "nus5-…");
-                    let help = if self.me_card.input.is_empty() || self.me_card.valid() {
-                        "Paste the sync key from your other device."
-                    } else { "Check your key. It should start with nus5-." };
-                    for l in crate::reader::wrap(&self.fonts, dim, help, bw) {
-                        self.fonts.draw(scene, dim, bx, y + self.px(18.0), &l);
-                        y += self.px(15.0);
-                    }
-                } else {
-                    let word = if self.me_card.made_key.is_empty() { crate::syncui::key().map(|k| nus_sync::encode_key(&k)).unwrap_or_default() } else { self.me_card.made_key.clone() };
-                    if word.is_empty() {
-                        for l in crate::reader::wrap(&self.fonts, ui, "Create a key to encrypt your profile. Save a copy before connecting another device.", bw) {
-                            self.fonts.draw(scene, ui, bx, y + self.px(14.0), &l);
-                            y += self.px(19.0);
-                        }
-                    } else {
-                        let kw = Style { font: self.f.ui, px: self.px(12.5), color: ink, tracking: 0.0 };
-                        for l in crate::reader::wrap(&self.fonts, kw, &word.replace('-', "- "), bw - self.px(70.0)) {
-                            self.fonts.draw(scene, kw, bx, y + self.px(14.0), &l.replace("- ", "-"));
-                            y += self.px(17.0);
-                        }
-                        let cw2 = self.fonts.measure(strong, "COPY") + self.px(24.0);
-                        self.me_button(scene, r.right() - pad - cw2, y - self.px(2.0), "COPY", false, CardHit::CopyKey);
-                        for l in crate::reader::wrap(&self.fonts, dim, "Keep this key somewhere safe. You’ll need it on your next device.", bw - self.px(70.0)) {
-                            self.fonts.draw(scene, dim, bx, y + self.px(14.0), &l);
-                            y += self.px(15.0);
-                        }
-                    }
-                }
-                let mut x = bx;
-                let make = mode == 0 && self.me_card.made_key.is_empty() && crate::syncui::key().is_none();
-                x += self.me_button(scene, x, foot_base, if make { "CREATE KEY" } else { "CONTINUE" }, true, CardHit::Next) + self.px(10.0);
-                self.me_button(scene, x, foot_base, "BACK", false, CardHit::Back);
-            }
+            Some(Step::Key) => self.draw_sync_panel(scene, title, bx, y, bw, foot_base),
             Some(Step::Terms) => {
                 self.me_title(scene, title, bx, y + title.px, "Privacy and terms");
                 y += title.px + self.px(14.0);
@@ -2280,10 +2576,10 @@ impl App {
                 let isz = self.px(22.0);
                 self.fonts.draw_icon(scene, icons::HAND_WAVING, isz, bx, y, self.surface.signal);
                 let head = Style { font: self.f.strong, px: self.px(15.0), color: ink, tracking: 0.0 };
-                self.me_title(scene, head, bx + isz + self.px(12.0), y + self.px(16.0), "Your profile is ready.");
+                self.me_title(scene, head, bx + isz + self.px(12.0), y + self.px(16.0), "Your profile");
                 y += self.px(34.0);
                 let words = if self.sync_ready() {
-                    "Sync is set up. Open Settings to manage your profile and connected devices."
+                    "Check transfer status and manage connected devices in Settings → Sync."
                 } else {
                     "Your profile is on this device. Click your avatar to edit it or open Settings for more options."
                 };
@@ -2299,7 +2595,7 @@ impl App {
         self.me_position_ime();
         if large && self.me_card.valid() && matches!(step, Some(Step::Hello | Step::Name | Step::Device | Step::Face | Step::Sync | Step::Folder)) {
             let hint = match step {
-                Some(Step::Sync | Step::Face) => "Tab to choose · Enter to continue",
+                Some(Step::Hello | Step::Sync | Step::Face) => "Tab to choose · Enter to continue",
                 _ => "Enter to continue",
             };
             let x = bx + bw - self.fonts.measure(dim, hint);
@@ -2324,6 +2620,85 @@ mod tests {
             physical_key: winit::keyboard::PhysicalKey::Unidentified(winit::keyboard::NativeKeyCode::Unidentified),
             logical_key, text: None, state: ElementState::Pressed, repeat: false,
         }
+    }
+
+    #[test]
+    fn github_error_focus_matches_the_available_actions() {
+        use CardHit::{Back, ForgeGrant, ForgeNewRepo, Next};
+        let mut c = MeCard { intent: Intent::Create, ..Default::default() };
+        for action in [ForgeNewRepo, ForgeGrant, Back, Next] {
+            c.cycle_access_actions(false);
+            assert_eq!(c.forge_focus, action);
+        }
+        c.intent = Intent::Join;
+        for action in [Back, ForgeGrant, Next] {
+            c.cycle_access_actions(true);
+            assert_eq!(c.forge_focus, action);
+        }
+        c.cycle_access_actions(false);
+        assert_eq!(c.forge_focus, ForgeGrant);
+        c.seed(String::new());
+        assert_eq!(c.forge_focus, Next);
+    }
+
+    #[test]
+    fn cancelled_join_uses_local_identity_and_retains_device_label() {
+        let mut c = MeCard {
+            intent: Intent::Join, way: Way::Folder, icloud: true,
+            draft_folder: Some("/cloud".into()), sync_page: Page::Transfer,
+            draft_device: Some("Studio".into()), needs_identity: true,
+            ..Default::default()
+        };
+        c.choose_local();
+        assert_eq!(c.intent, Intent::Local);
+        assert_eq!(c.way, Way::Here);
+        assert_eq!(c.intent.first_step(false), Step::Name);
+        assert!(!c.needs_identity && !c.icloud && c.draft_folder.is_none());
+        assert_eq!(c.draft_device.as_deref(), Some("Studio"));
+        assert!(!c.stages().0.contains(&"Sync"));
+    }
+
+    #[test]
+    fn setup_routes_match_the_progress_rail() {
+        assert_eq!(Intent::Join.first_step(false), Step::Device);
+        assert_eq!(Intent::Create.first_step(false), Step::Name);
+        assert_eq!(Intent::Local.first_step(false), Step::Name);
+        assert_eq!(Intent::Create.first_step(true), Step::Sync);
+        assert_eq!(Intent::Join.first_step(true), Step::Sync);
+        let mut c = MeCard { first: true, intent: Intent::Join, step: Some(Step::Device), ..Default::default() };
+        let (join, at) = c.stages();
+        assert_eq!(join[at], "Device");
+        assert!(!join.contains(&"Your name") && !join.contains(&"Avatar"));
+        c.needs_identity = true;
+        c.step = Some(Step::Name);
+        let (incomplete, at) = c.stages();
+        assert_eq!(incomplete[at - 1], "Sync");
+        assert_eq!(incomplete[at], "Your name");
+        c.intent = Intent::Local;
+        assert!(!c.stages().0.contains(&"Sync"));
+    }
+
+    #[test]
+    fn local_and_cloud_folder_drafts_do_not_cross_destinations() {
+        let mut c = MeCard { intent: Intent::Join, step: Some(Step::Sync), ..Default::default() };
+        assert!(!c.choices().contains(&CardHit::Way(0)));
+        c.choose_destination(1);
+        c.draft_folder = Some("/manual".into());
+        if cfg!(target_os = "macos") {
+            c.choose_destination(3);
+            assert!(c.icloud && c.draft_folder.is_none());
+            c.draft_folder = Some("/cloud".into());
+            c.choose_destination(2);
+            c.choose_destination(1);
+            assert!(!c.icloud);
+            assert_eq!(c.draft_folder.as_deref(), Some("/manual"));
+            c.choose_destination(3);
+            assert_eq!(c.draft_folder.as_deref(), Some("/cloud"));
+        } else {
+            assert!(!c.choices().contains(&CardHit::Way(3)));
+        }
+        c.choose_destination(0);
+        assert_eq!(c.way, Way::Folder, "a join must never silently disconnect");
     }
 
     #[test]

@@ -5,7 +5,13 @@ use nus_render::Instance;
 
 #[derive(Default)]
 pub(crate) struct Studio {
+    pub(crate) gallery: super::look::Gallery,
+    pub(super) fonts: super::type_studio::FontStudio,
     pub viewport: f32,
+    pub(crate) cursor: super::cursor_studio::CursorStudio,
+    pub(crate) icon_menu: Option<crate::app_icon::Choice>,
+    pub(crate) reveal_icon_menu: bool,
+    pub(super) resizing_frame: Option<Slider>,
     underline: Option<Indicator>,
 }
 
@@ -17,13 +23,10 @@ struct Indicator {
 }
 
 pub(super) struct Sample {
-    pub name: String,
-    pub paper: Color,
-    pub ink: Color,
-    pub accent: Color,
-    pub palette: [Color; 6],
-    pub hit: Hit,
+    pub theme: crate::themes::StockTheme,
+    pub index: usize,
     pub selected: bool,
+    pub pinned: bool,
 }
 
 pub(super) fn palette(t: &nus_render::Theme) -> [Color; 6] {
@@ -51,7 +54,7 @@ fn grid(width: f32, column: f32, gap: f32) -> (usize, f32) {
 }
 
 impl App {
-    pub(super) fn studio_hover(&mut self, scene: &Scene, rect: Rect, key: u64) -> f32 {
+    pub(crate) fn studio_hover(&mut self, scene: &Scene, rect: Rect, key: u64) -> f32 {
         let hot = rect.contains(self.mouse.0, self.mouse.1)
             && scene
                 .clip()
@@ -105,7 +108,7 @@ impl App {
         );
     }
 
-    fn studio_accent(&self) -> Color {
+    pub(crate) fn studio_accent(&self) -> Color {
         if crate::theme_edit::contrast(self.surface.signal, self.theme.paper) >= 4.5 {
             self.surface.signal
         } else {
@@ -127,38 +130,7 @@ impl App {
         };
         self.fonts
             .draw(scene, title, area.x, baseline + title.px * 0.32, "look");
-        let side = self.px(if compact { 12.0 } else { 17.0 });
-        let sw = side * 6.0;
-        let space = area.w - self.fonts.measure(title, "look") - self.px(32.0);
-        let show = space > sw + self.px(92.0);
-        let text = self.fit(
-            label,
-            &self.preset_name,
-            (space - if show { sw + self.px(14.0) } else { 0.0 }).max(1.0),
-        );
-        self.fonts.draw(
-            scene,
-            label,
-            area.right()
-                - self.fonts.measure(label, &text)
-                - if show { sw + self.px(14.0) } else { 0.0 },
-            baseline + label.px * 0.34,
-            &text,
-        );
-        if show {
-            for (i, col) in palette(&t).into_iter().enumerate() {
-                scene.rect(
-                    Rect::new(
-                        area.right() - sw + i as f32 * side,
-                        baseline - side * 0.5,
-                        side,
-                        side,
-                    ),
-                    col,
-                );
-            }
-        }
-        let mut y = area.y + title_h;
+        let mut y = self.appearance_header(scene, area, title_h, compact);
         let names: Vec<_> = LOOK_TABS
             .iter()
             .map(|n| self.fonts.measure(label, n).ceil())
@@ -242,188 +214,14 @@ impl App {
         if let Some(hit) = active {
             self.studio_rule(scene, hit, area.w);
         }
+        if self.look_tab == LOOK_PRESETS && self.studio.gallery.slot.is_none() {
+            y = self.theme_toolbar(scene, area, y, compact);
+        }
         y
     }
 
     pub(super) fn studio_samples_grid(&self, w: f32) -> (usize, f32) {
-        grid(w, self.px(173.0), self.px(16.0))
-    }
-
-    pub(super) fn studio_sample(&mut self, scene: &mut Scene, rect: Rect, s: Sample) {
-        let key = hover_key(&format!("look-sample:{:?}", s.hit), 0);
-        let hot = self.studio_hover(scene, rect, key);
-        let ink = self.theme.ink;
-        let shift = if self.motion.reduced() {
-            0.0
-        } else {
-            (self.px(3.0) * hot).round()
-        };
-        let tile = Rect::new(rect.x, rect.y - shift, rect.w, rect.h);
-        let sw = self.px(1.0);
-        let selected = s.selected;
-        let border = if selected { self.px(2.0) } else { sw };
-        if selected || hot > 0.0 {
-            let off = if selected { self.px(4.0) } else { self.px(1.0) } + shift;
-            scene.rect(
-                Rect::new(tile.x + off, tile.y + off, tile.w, tile.h),
-                fade(ink, if selected { 1.0 } else { 0.5 * hot }),
-            );
-        }
-        scene.rect(tile, s.paper);
-        let pad = self.px(13.0);
-        let chip = self.px(16.0);
-        let x = tile.x + pad;
-        let top = tile.y + pad;
-        // The accent sits beside the theme's own ink and paper. The strip
-        // below uses the actual resolved terminal palette.
-        for (i, c) in [s.accent, s.ink].into_iter().enumerate() {
-            let d = chip + i as f32 * hot * self.px(3.0);
-            let pos = Rect::new(
-                x + i as f32 * (chip + self.px(4.0)),
-                top - (d - chip) * 0.5,
-                d,
-                d,
-            );
-            scene.push(Instance::rounded(pos, d * 0.5, c));
-            if crate::theme_edit::contrast(c, s.paper) < 1.5 {
-                scene.push(Instance::stroke(pos, d * 0.5, sw, s.ink, None, 0.0));
-            }
-        }
-        let mark = self.px(20.0);
-        let check = Rect::new(tile.right() - pad - mark, top - self.px(1.0), mark, mark);
-        if selected {
-            scene.rect(check, s.ink);
-            self.fonts
-                .draw_icon(scene, icons::CHECK, mark, check.x, check.y, s.paper);
-        } else if hot > 0.0 {
-            let icon = if matches!(s.hit, Hit::FooterTheme(_)) {
-                icons::PLUS
-            } else {
-                icons::FORWARD
-            };
-            self.fonts.draw_icon(
-                scene,
-                icon,
-                mark,
-                check.x - (1.0 - hot) * self.px(5.0),
-                check.y,
-                fade(s.ink, hot),
-            );
-        }
-        let mut name = Style {
-            font: self.f.serif,
-            px: self.px(26.0),
-            color: s.ink,
-            tracking: 0.0,
-        };
-        let space = tile.w - pad * 2.0;
-        let width = self.fonts.measure(name, &s.name);
-        if width > space {
-            name.px = (name.px * space / width).max(self.px(16.0));
-        }
-        let text = self.fit(name, &s.name, space);
-        self.fonts
-            .draw(scene, name, x, tile.bottom() - self.px(36.0), &text);
-        let band = self.px(16.0) + shift;
-        for (i, color) in s.palette.into_iter().enumerate() {
-            let edge = |n: usize| tile.x + (tile.w * n as f32 / 6.0).round();
-            scene.rect(
-                Rect::new(edge(i), tile.bottom() - band, edge(i + 1) - edge(i), band),
-                color,
-            );
-        }
-        scene.outline(
-            tile,
-            border,
-            if selected {
-                ink
-            } else {
-                surface::mix(self.theme.paper, ink, 0.48 + 0.52 * hot)
-            },
-        );
-        self.settings_hits.push((rect, s.hit));
-    }
-
-    /// Reuse the row model and selection semantics, with one continuous
-    /// control for the four destinations of the gallery.
-    pub(super) fn studio_targets_height(&self, w: f32, items: &[(String, Hit, bool)]) -> f32 {
-        let label = self.label_strong();
-        let min = items
-            .iter()
-            .map(|(text, _, _)| self.fonts.measure(label, text))
-            .fold(0.0, f32::max)
-            + self.px(24.0);
-        self.px(if w >= min * 4.0 { 44.0 } else { 84.0 })
-    }
-
-    pub(super) fn studio_targets(
-        &mut self,
-        scene: &mut Scene,
-        r: Rect,
-        items: Vec<(String, Hit, bool)>,
-    ) {
-        let row_count = if r.h > self.px(50.0) { 2 } else { 1 };
-        let cols = items.len() / row_count;
-        let ink = self.theme.ink;
-        for (n, (text, hit, on)) in items.into_iter().enumerate() {
-            let edge = |i: usize| r.x + (i as f32 * r.w / cols as f32).round();
-            let pos = n % cols;
-            let cell = Rect::new(
-                edge(pos),
-                r.y + self.px(40.0) * (n / cols) as f32,
-                edge(pos + 1) - edge(pos),
-                self.px(36.0),
-            );
-            let hot = self.studio_hover(scene, cell, hover_key("studio-target", n));
-            let fg = if on { self.on_fill(ink) } else { ink };
-            scene.rect(
-                cell,
-                if on {
-                    ink
-                } else {
-                    surface::mix(self.theme.paper, ink, 0.06 + 0.07 * hot)
-                },
-            );
-            if pos > 0 && !on {
-                scene.vline(
-                    cell.x,
-                    cell.y + self.px(8.0),
-                    cell.h - self.px(16.0),
-                    self.px(1.0),
-                    fade(ink, 0.2),
-                );
-            }
-            let style = Style {
-                color: fg,
-                ..self.label_strong()
-            };
-            let space = self.fonts.measure(style, &text);
-            let icon = if space + self.px(40.0) <= cell.w {
-                self.px(23.0)
-            } else {
-                0.0
-            };
-            let txt = self.fit(style, &text, (cell.w - icon - self.px(8.0)).max(1.0));
-            let x = cell.x + (cell.w - self.fonts.measure(style, &txt) - icon) * 0.5;
-            if icon > 0.0 {
-                let sym = match hit {
-                    Hit::ThemeTarget(ThemeTarget::Light) => icons::SUN,
-                    Hit::ThemeTarget(ThemeTarget::Dark) => icons::MOON,
-                    Hit::ThemeTarget(ThemeTarget::Footer) => icons::PIN,
-                    _ => icons::BRUSH,
-                };
-                self.fonts
-                    .draw_icon(scene, sym, self.px(16.0), x, cell.y + self.px(10.0), fg);
-            }
-            self.fonts.draw(
-                scene,
-                style,
-                x + icon,
-                cell.y + cell.h * 0.5 + style.px * 0.35,
-                &txt,
-            );
-            self.settings_hits.push((cell, hit));
-        }
+        grid(w, self.px(if w < self.px(440.0) { 184.0 } else { 220.0 }), self.px(16.0))
     }
 
     /// Use the same material shader and frame stops as the active window.
@@ -436,7 +234,13 @@ impl App {
             .map(|(text, _, _)| self.fonts.measure(self.label(), text))
             .fold(self.px(95.0), f32::max)
             + self.px(30.0);
-        let n = if w >= 4.0 * min + gap * 3.0 {
+        // Keep the five frames on one row, or use a balanced 3 + 2 grid.
+        let frames = matches!(items.first(), Some((_, Hit::Material(_), _)));
+        let n = if frames && w >= 5.0 * min + gap * 4.0 {
+            5
+        } else if frames && w >= 3.0 * min + gap * 2.0 {
+            3
+        } else if w >= 4.0 * min + gap * 3.0 {
             4
         } else if w >= min * 2.0 + gap {
             2
@@ -460,10 +264,14 @@ impl App {
         items: Vec<(String, Hit, bool)>,
     ) {
         let (cols, width, row) = self.studio_grid(&items, r.w);
-        let ink = self.theme.ink;
-        let accent = self.studio_accent();
+        let count = items.len();
         let gap = self.px(10.0);
         for (i, (name, hit, selected)) in items.into_iter().enumerate() {
+            // Let the last row of materials share the full available width.
+            let remaining = count - i / cols * cols;
+            let width = if matches!(hit, Hit::Material(_)) && remaining < cols {
+                ((r.w + gap) / remaining as f32).floor() - gap
+            } else { width };
             let tile = Rect::new(
                 r.x + (i % cols) as f32 * (width + gap),
                 r.y + (i / cols) as f32 * row,
@@ -481,113 +289,10 @@ impl App {
                 tile,
                 hover_key("studio-option", i + 16 * self.look_tab),
             );
-            scene.rect(tile, fade(ink, 0.025 + hot * 0.045));
-            scene.outline(
-                tile,
-                self.px(if selected { 2.0 } else { 1.0 }),
-                if selected {
-                    accent
-                } else {
-                    fade(ink, 0.24 + hot * 0.40)
-                },
-            );
-            let w = (width * 0.54).clamp(self.px(42.0), self.px(94.0));
-            let sample = Rect::new(
-                tile.x + ((width - w) * 0.5).round(),
-                tile.y + self.px(11.0),
-                w,
-                self.px(33.0),
-            );
-            match hit {
-                Hit::Material(material) => {
-                    let radius = self.px(6.0);
-                    let stroke = self.px(6.0);
-                    if material == Material::Plain {
-                        scene.push(Instance::stroke(
-                            sample,
-                            radius,
-                            stroke,
-                            self.surface.signal,
-                            None,
-                            0.0,
-                        ));
-                    } else {
-                        let mut look = self.carapace_look(stroke, radius);
-                        look.material = material.render_id();
-                        look.band = false;
-                        look.phase = if self.motion.reduced() {
-                            0.0
-                        } else {
-                            hot * 0.70
-                        };
-                        look.energy = if self.motion.reduced() { 0.0 } else { hot };
-                        look.progress = None;
-                        look.attention = false;
-                        scene.push(Instance::carapace(sample, look));
-                    }
-                }
-                Hit::CurShape(shape) => {
-                    let font = Style {
-                        font: self.f.term,
-                        px: self.px(19.0),
-                        tracking: 0.0,
-                        color: ink,
-                    };
-                    let caret_w = self.fonts.measure(font, "0");
-                    let mut x = sample.x + (w - self.fonts.measure(font, ">_") - caret_w) * 0.5;
-                    let y = sample.y + self.px(23.0);
-                    self.fonts.draw(scene, font, x, y, ">");
-                    x += self.fonts.measure(font, "> ") + (self.px(6.0) * hot).round();
-                    match shape {
-                        CursorShapePref::Shell => {
-                            self.fonts.draw_icon(
-                                scene,
-                                icons::TERMINAL,
-                                self.px(19.0),
-                                x,
-                                sample.y + self.px(7.0),
-                                accent,
-                            );
-                        }
-                        CursorShapePref::Block => scene.rect(
-                            Rect::new(x, y - self.px(16.0), caret_w, self.px(20.0)),
-                            accent,
-                        ),
-                        CursorShapePref::Beam => {
-                            scene.vline(x, y - self.px(16.0), self.px(20.0), self.px(2.0), accent)
-                        }
-                        CursorShapePref::Underline => {
-                            scene.hline(x, y + self.px(2.0), caret_w, self.px(3.0), accent)
-                        }
-                    }
-                }
-                _ => unreachable!(),
+            if let Hit::Material(material) = hit {
+                self.frame_card(scene, tile, material, &name, selected, hot);
+                self.settings_hits.push((tile, hit));
             }
-            let pad = self.px(12.0);
-            let label = if selected {
-                self.label_strong()
-            } else {
-                self.label()
-            };
-            let text = self.fit(label, &name, width - 2.0 * pad);
-            self.fonts.draw(
-                scene,
-                label,
-                tile.x + (width - self.fonts.measure(label, &text)) * 0.5,
-                tile.bottom() - self.px(12.0),
-                &text,
-            );
-            if selected {
-                self.fonts.draw_icon(
-                    scene,
-                    icons::CHECK,
-                    self.px(14.0),
-                    tile.right() - self.px(20.0),
-                    tile.y + self.px(6.0),
-                    accent,
-                );
-            }
-            self.settings_hits.push((tile, hit));
         }
     }
 
@@ -608,12 +313,16 @@ impl App {
                 .fonts
                 .measure(label, "100% · #ffffff")
                 .max(self.px(138.0)),
-            Slider::Motion | Slider::CurWeight | Slider::Opacity if text.contains('·') => self.px(224.0),
-            Slider::Drift | Slider::Smear | Slider::CurGlow | Slider::BlinkPeriod | Slider::CurHdrGain => self.px(130.0),
+            Slider::Motion | Slider::Opacity if text.contains('·') => self.px(224.0),
+            Slider::SplashHold => self.px(48.0),
+            Slider::Drift => self.px(130.0),
             _ => self.px(106.0),
         };
+        let frame = self.look_tab == LOOK_SURFACE && kind != Slider::SplashHold;
+        let full_track = matches!(kind, Slider::Font(_)) || kind.cursor_step().is_some();
         let label_w = reserve.min(r.w * 0.54);
-        let w = (r.w - label_w - self.px(38.0)).max(self.px(34.0));
+        let w = if frame || full_track { (r.w - 2.0 * pad).max(1.0) }
+            else { (r.w - label_w - self.px(38.0)).max(self.px(34.0)) };
         let x = r.x + pad;
         let y = r.y + self.px(16.0);
         let v = value.clamp(0.0, 1.0);
@@ -673,10 +382,15 @@ impl App {
             None,
             0.0,
         ));
-        let pos = x + w + self.px(19.0);
-        let cap = self.fit(label, text, (r.right() - pos).max(1.0));
-        self.fonts
-            .draw(scene, label, pos, y + label.px * 0.35, &cap);
+        if frame {
+            let text = text.split(" · ").next().unwrap_or(text);
+            let pos = r.right() - self.fonts.measure(label, text);
+            self.fonts.draw(scene, label, pos, r.y - self.px(18.0), text);
+        } else if !full_track {
+            let pos = x + w + self.px(19.0);
+            let cap = self.fit(label, text, (r.right() - pos).max(1.0));
+            self.fonts.draw(scene, label, pos, y + label.px * 0.35, &cap);
+        }
         self.settings_hits.push((hit, Hit::Slider(kind, x, w)));
     }
 
@@ -736,7 +450,7 @@ mod tests {
     #[test]
     fn gallery_uses_full_rows_without_clipping() {
         for width in 100..=1600 {
-            let (count, w) = grid(width as f32, 173.0, 16.0);
+            let (count, w) = grid(width as f32, 220.0, 16.0);
             let remaining = width as f32 - w * count as f32 - 16.0 * (count - 1) as f32;
             assert!(count >= 1 && w >= 1.0 && remaining >= 0.0 && remaining < count as f32);
         }

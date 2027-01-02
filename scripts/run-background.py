@@ -148,6 +148,36 @@ def assistant_fixture(case, env, prefs, name, stack):
     return child
 
 
+def autofill_fixture(stack):
+    """Give the synthetic sign-in page an origin without serving the checkout."""
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from threading import Thread
+
+    fixture = Path(__file__).resolve().parents[1] / "tests/background/autofill.html"
+    page = fixture.read_bytes()
+
+    class Form(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path != "/autofill.html":
+                self.send_error(404)
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(page)))
+            self.end_headers()
+            self.wfile.write(page)
+
+        def log_message(self, *args):
+            pass
+
+    server = stack.enter_context(ThreadingHTTPServer(("127.0.0.1", 0), Form))
+    thread = Thread(target=server.serve_forever, args=(0.05,), daemon=True)
+    thread.start()
+    stack.callback(thread.join)
+    stack.callback(server.shutdown)
+    return f"http://127.0.0.1:{server.server_port}"
+
+
 def run_case(exe, path, text, env, args, root):
     evidence = Path(tempfile.mkdtemp(prefix=path.stem + "-", dir=args.out))
     screens = evidence / "screens"
@@ -172,10 +202,22 @@ def run_case(exe, path, text, env, args, root):
         if path.parent == assistant_cases:
             env = assistant_fixture(case, env, prefs, path.stem, stack)
         (profile / "settings.json").write_text(json.dumps(prefs))
+        if "{autofill}" in text:
+            text = text.replace("{autofill}", autofill_fixture(stack))
+        if any(line.strip() == "setupclick iCloud" for line in text.splitlines()):
+            # Exercise the default iCloud path without touching the user's Drive.
+            drive = case / "Library/Mobile Documents/com~apple~CloudDocs"
+            drive.mkdir(parents=True)
+            env = dict(env, HOME=name)
         script = case / "check.shot"
         script.write_text(text, encoding="utf-8")
         child = dict(env, NUS_SHOT_BACKGROUND="1", NUS_SHOT_DIR=name, NUS_SHOT=str(script),
                      NUS_SHOT_OUT=str(screens), NUS_SHOT_SIZE=args.size, NUS_MODE=args.mode)
+        # Sound fixtures can assert the submitted events without opening a device.
+        expected_sounds = [line[2:].strip() for line in text.splitlines()
+                           if line.startswith(("# SOUND_EVENT ", "# SOUND_PREVIEW "))]
+        if expected_sounds:
+            child.update(NUS_SOUND_TRACE="1", NUS_SOUND_DRY_RUN="1")
         # Seeded board cases must never mix in the host's live listeners.
         if any(line.strip() == "boardfixture" for line in text.splitlines()):
             child["NUS_PORTS_FIXTURE"] = "1"
@@ -206,6 +248,12 @@ def run_case(exe, path, text, env, args, root):
         status = "EVENT_HANDLER_FAILED"
     elif status != "TIMEOUT" and proc.returncode == 0 and b"panicked" not in output and b"shot: unknown step" not in output:
         status = "PASS" if MARKER + b" passed" in output else "MISSING_COMPLETION"
+    if status == "PASS" and expected_sounds:
+        actual = [line.strip() for line in output.decode(errors="replace").splitlines()
+                  if line.strip().startswith(("SOUND_EVENT ", "SOUND_PREVIEW "))]
+        if actual != expected_sounds:
+            print(f"Expected {expected_sounds}, received {actual}", flush=True)
+            status = "SOUND_MISMATCH"
     print(status, path, log, flush=True)
     return dict(shot=str(path), status=status, exit=proc.returncode, log=str(log),
                 screens=str(screens), seconds=round(time.monotonic() - started, 2))

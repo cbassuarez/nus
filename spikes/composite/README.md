@@ -57,13 +57,10 @@ source scripts/env.sh && cd spikes/composite && RUST_LOG=info cargo run
   small `replies` queue in `Shared` is enough for extraction (reader mode);
   `window.open` from CDP needs `userGesture`.
 
-- **Texture on a stroke.** A texture instance carries the carapace's
-  radius and thickness in `uv.xy`; the shader masks the pattern to the
-  rounded stroke and emits light-or-dark speckle so it reads on any ramp.
-  The band is thin, so it is drawn at ×3 strength.
-- **Native synth beats WebAudio here.** cuelume's recipes are a few
-  hundred lines on cpal; cached buffers per cue, one output stream, no
-  process. Recipes are data, so rules can name cues.
+- **Resonance** uses six [short mono recordings](assets/resonance/README.md).
+  The first agent cue or explicit preview opens a shared native CPAL
+  stream. Sound is opt-in. Agent hooks and job transitions supply events,
+  while ordinary user activity stays silent.
 - **Custom pointers.** `winit::window::CustomCursor::from_rgba` (32×32)
   built from the theme at runtime; `set_cursor_visible(false)` on a key,
   back on the next motion.

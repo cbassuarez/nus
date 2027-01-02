@@ -354,7 +354,6 @@ impl App {
             return;
         }
         self.download_ui.peek.shelf_rect = Some(r);
-        scene.rect(r, self.paper());
         scene.hline(r.x, r.y, r.w, self.px(1.0), self.theme.ink);
         let h = self.shelf_row_h(r.w);
         for (i, d) in rows.iter().enumerate() {
@@ -477,7 +476,7 @@ impl App {
         let shadow = if right { -self.px(6.0) } else { self.px(6.0) };
         scene.layer(None);
         scene.rect(Rect::new(r.x + shadow, r.y - self.px(2.0), r.w, r.h + self.px(2.0)), crate::app::fade(ink, 0.18 * slide));
-        scene.rect(r, self.paper());
+        self.chrome_ground(scene, r, self.paper());
         self.draw_responsive_footer(scene, r, r.y);
         scene.layer(None);
         let edge = self.px(m::STRUCTURE);

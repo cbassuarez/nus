@@ -57,7 +57,17 @@ fn read_preferences(path: &std::path::Path) -> crate::store::Read<Prefs> {
             dropped: Vec::new(),
         };
     }
-    crate::store::read_json(path)
+    let mut read = crate::store::read_json::<Prefs>(path);
+    // Only devices that were already syncing had the pre-category policy.
+    if let Some(b) = &mut read.value.behavior {
+        if b.sync_folder.is_empty() && b.sync_git.is_empty() && b.sync_personal {
+            let explicit = std::fs::read(path).ok()
+                .and_then(|raw| serde_json::from_slice::<serde_json::Value>(&raw).ok())
+                .is_some_and(|v| v.pointer("/behavior/sync_personal").is_some());
+            if !explicit { b.sync_personal = false; }
+        }
+    }
+    read
 }
 
 impl Prefs {
@@ -143,7 +153,11 @@ impl App {
         // Commit before changing live state. The ordinary save merges only
         // changed fields, so applying first would reset its comparison baseline.
         crate::store::write_json(&path(), &prefs)?;
+        // Resolve a legacy Automatic choice against the imported profile
+        // only after the settings themselves have been accepted.
+        crate::mercury::observe_installation(source.parent());
         self.apply_prefs(prefs);
+        self.refresh_icon();
         self.rebuild_theme();
         self.pointer_reset = true;
         self.hatch_settings_changed();
@@ -154,6 +168,7 @@ impl App {
     }
 
     pub(crate) fn apply_prefs(&mut self, mut p: Prefs) {
+        self.studio.gallery.clear_trial();
         let has_system_choices = p.system_themes.is_some();
         self.system_themes = p.system_themes.take().unwrap_or_default();
         if let Some(t) = &mut p.theme {
@@ -182,6 +197,9 @@ impl App {
             self.load_bar = l;
         }
         if let Some(b) = p.behavior {
+            if self.incoming_fonts_differ(&b) {
+                self.discard_font_history();
+            }
             self.behavior = b;
             // Two start pages the page no longer offers, from before it
             // had these four. A shell at launch is the prompt with a
@@ -215,9 +233,7 @@ impl App {
         if let Some(p) = p.sidebar_pinned {
             self.sidebar = p;
         }
-        if let Some(s) = p.sound {
-            self.sound.prefs = s;
-        }
+        self.sound.apply_prefs(p.sound.unwrap_or_default());
         self.window_rect = p.window_rect;
         if let Some(t) = p.theme {
             self.theme_edit = t;
@@ -249,6 +265,7 @@ impl App {
             }
         }
         self.apply_fonts();
+        self.apply_web_fonts();
         *self.prefs_baseline.borrow_mut() = self.prefs_snapshot();
         self.prefs_revision.set(REVISION.load(Ordering::Relaxed));
         // A file this nus could not read whole: say what was set aside,
@@ -358,6 +375,17 @@ fn merge_changes(before: &serde_json::Value, after: &serde_json::Value, latest: 
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn consent_migration_only_retains_existing_connections_or_explicit_choices() {
+        let dir=tempfile::tempdir().unwrap();
+        let file=dir.path().join("settings.json");
+        for (prefs,expected) in [(json!({}),false),(json!({"sync_git":"https://example.org/repo"}),true),
+            (json!({"sync_personal":true}),true),(json!({"sync_folder":"/temp","sync_personal":false}),false)] {
+            std::fs::write(&file, json!({"behavior":prefs}).to_string()).unwrap();
+            assert_eq!(read_preferences(&file).value.behavior.unwrap().sync_personal,expected);
+        }
+    }
+
     #[test]
     fn absent_settings_start_in_blueprint_without_writing_a_profile() {
         let dir = tempfile::tempdir().unwrap();

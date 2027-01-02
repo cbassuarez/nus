@@ -2,6 +2,8 @@
 //! serializes participating app versions. Copies never follow links or touch
 //! project files. A completed generation is immutable; recovery preserves the
 //! profile being replaced, including work saved after an upgrade.
+pub mod mercury;
+
 use crate::{Channel, PROFILE_FORMAT};
 use serde::{Deserialize, Serialize};
 use std::{

@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Check restored-page sound cues in a packaged app with isolated profiles.
+"""Check that ordinary browsing stays silent with Resonance enabled.
 
 Uses delayed local HTTP pages, a redirect, a split pane, two macOS windows and an
-actual relaunch. NUS_SOUND_TRACE records cues selected by the native sound
-dispatcher. New navigation and reloads are positive controls; fast loads stay quiet.
+actual relaunch. A deliberate preview after each run confirms that the native
+dispatcher is tracing cues. The check never needs speakers or an audio device.
 """
 
 import argparse
@@ -89,7 +89,7 @@ def main():
                      "update_checks": False, "follow_os_theme": False},
         "motion": {"register": 0.5, "reduce": True},
         "window_rect": [80, 80, 1100, 900], "theme_mode": "paper",
-        "sound": {"enabled": True, "volume": 0.6},
+        "sound": {"resonance_enabled": True, "volume": 0.6},
     }))
 
     def run(name, steps):
@@ -99,7 +99,8 @@ def main():
         shot.write_text("\n".join(steps) + "\n")
         env = {key: value for key, value in os.environ.items() if not key.startswith("NUS_")}
         env.update(NUS_SHOT=str(shot), NUS_SHOT_DIR=str(out),
-                   NUS_SHOT_OUT=str(evidence / "screens"), NUS_MODE="paper", NUS_SOUND_TRACE="1")
+                   NUS_SHOT_OUT=str(evidence / "screens"), NUS_MODE="paper",
+                   NUS_SOUND_TRACE="1", NUS_SOUND_DRY_RUN="1")
         log = evidence / "run.log"
         with log.open("w") as output:
             proc = subprocess.Popen([str(exe)], cwd=out, env=env, stdout=output,
@@ -115,15 +116,31 @@ def main():
                 raise
         text = log.read_text(errors="replace")
         assert code == 0 and "panicked" not in text and "load STUCK" not in text, text[-4000:]
+        assert "shot: unknown step" not in text, text[-4000:]
         return text
 
-    def cues(text):
-        return sum(line.strip() == "SOUND_EVENT page.ready ready" for line in text.splitlines())
+    def traces(text):
+        return [line.strip() for line in text.splitlines()
+                if line.strip().startswith(("SOUND_EVENT ", "SOUND_PREVIEW "))]
+
+    def quiet_run(name, steps):
+        # The packaged runner uses ordinary shot actions. Agent ping fixtures
+        # live in the separate background runner, so use an explicit preview
+        # as a positive control without changing the saved sound preference.
+        text = run(name, steps + ["settingsat 1", "wait 400", "assertchoice SoundOn(true)",
+                                 "settingclick Play(0)", "wait 300", "key esc", "wait 300"])
+        before, marker, after = text.partition("shot: settingclick Play(0)")
+        assert marker, f"{name} did not reach the preview control"
+        assert not traces(before), f"{name} played unexpected cues: {traces(before)}"
+        assert traces(after) == ["SOUND_PREVIEW command resonance"], (
+            f"{name} expected only the explicit preview, got {traces(after)}"
+        )
+        return before
 
     def phase(text, start, end):
         first = text.index("shot: state " + start)
         last = text.index("shot: state " + end, first)
-        return cues(text[first:last])
+        return len(traces(text[first:last]))
 
     try:
         steps = ["wait 1200", "assertwindows 2", "pagestate opening-start",
@@ -142,9 +159,9 @@ def main():
                   "key cmd+shift+r", "wait 200", "awaitload 8000", "wait 300", "pagestate hard-reload-end",
                   f"tab {url}/new-fast?delay=0.01", "awaitpage Session sound new-fast", "awaitload 8000",
                   "wait 300", "pagestate fast-end"]
-        first = run("first", steps)
+        first = quiet_run("first", steps)
         counts = {
-            "startup": cues(first[:first.index("shot: state opening-start")]),
+            "startup": len(traces(first[:first.index("shot: state opening-start")])),
             "new_tab_during_restore": phase(first, "opening-start", "opening-end"),
             "remaining_restoration": phase(first, "opening-end", "restoration-end"),
             "restored_document_checks": phase(first, "restoration-end", "navigation-start"),
@@ -153,13 +170,9 @@ def main():
             "hard_reload": phase(first, "reload-end", "hard-reload-end"),
             "fast_new_tab": phase(first, "hard-reload-end", "fast-end"),
         }
-        expected = {key: int(key in {"new_tab_during_restore", "navigation", "reload", "hard_reload"}) for key in counts}
-        assert counts == expected, f"ready cues: {counts}; expected {expected}; inspect {out}"
-        assert cues(first) == 4, "unexpected ready cue outside the checked phases"
         # Relaunch the profile written by the native app, including both windows.
-        second = run("relaunch", ["wait 21000", "assertwindows 2", "asserttabs 10", "pagestate restarted-end"])
-        counts["relaunch"] = cues(second)
-        assert counts["relaunch"] == 0, f"relaunch replayed {counts['relaunch']} page cues"
+        second = quiet_run("relaunch", ["wait 21000", "assertwindows 2", "asserttabs 10", "pagestate restarted-end"])
+        counts["relaunch"] = len(traces(second))
         with lock:
             seen = list(requests)
         for path in restored + ["/redirected?delay=6", "/split?delay=8.5", "/window-a?delay=3", "/window-b?delay=11"]:
@@ -170,7 +183,8 @@ def main():
         result = {"passed": True, "ready_cues": counts, "requests": seen,
                   "binary_sha256": hashlib.sha256(exe.read_bytes()).hexdigest(),
                   "checks": ["staggered session loads", "redirect", "split pane", "two windows",
-                             "new tab during restoration", "navigation", "reload", "hard reload", "actual relaunch"]}
+                             "new tab during restoration", "navigation", "reload", "hard reload", "actual relaunch",
+                             "Resonance enabled", "explicit command preview before and after relaunch"]}
         (out / "results.json").write_text(json.dumps(result, indent=2) + "\n")
         print(f"PASS session sounds: {counts}\nEvidence: {out}", flush=True)
     finally:

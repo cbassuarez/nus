@@ -1,0 +1,119 @@
+# One profile, with real settings hits. Synthetic focus allows hover in a hidden window.
+looktab 1
+wait 220
+settingclick Material(Plain)
+wait 120
+peekfocus
+settinghover LookTab(1)
+wait 180
+settingsbounds
+shot plain
+settingseek Material(Dither)
+settinghover Material(Dither)
+wait 200
+assertframe Dither Plain
+shot audition
+workspacepreview keydown
+wait 220
+assertframe Dither Plain
+shot workspace
+workspacepreview keyup
+settinghover LookTab(1)
+wait 220
+assertframe Plain Plain
+
+# Fade to Desktop extends the Accent pattern outward from the core.
+settingclick Material(Dither)
+wait 180
+assertchoice Material(Dither)
+settingsbounds
+shot dither
+settingseek DitherPattern(Dots)
+settingclick DitherPattern(Dots)
+wait 180
+assertchoice DitherPattern(Dots)
+settingseek Slider(DitherSize,
+sliderdrag DitherSize 0.454545
+settingseek Slider(DitherDensity,
+sliderdrag DitherDensity 0.333333
+settingseek Slider(DitherSpread,
+sliderdrag DitherSpread 0
+wait 180
+shot hard-edge
+# A wider frame can reflow the controls. The same track stays reachable.
+sliderdrag DitherSpread 1
+wait 200
+settingsbounds
+sliderdrag DitherSpread 0.5
+wait 180
+settingsbounds
+shot dots
+settingseek Slider(Sat,
+sliderdrag Sat 0
+settingseek Slider(Light,
+sliderdrag Light 0.4
+wait 180
+asserttoken Signal #666666
+settingclick LookTab(2)
+wait 220
+assertchoice TokSel(Signal)
+asserttoken Signal #666666
+settingseek Slider(Light,
+sliderdrag Light 0.6
+wait 180
+settingclick LookTab(1)
+wait 200
+asserttoken Signal #999999
+
+# A frame pair and the full gradient must edit the same stops in both directions.
+settingseek Material(Glass)
+settingclick Material(Glass)
+wait 180
+shot glass
+settingseek Slider(GlassFluting,
+sliderdrag GlassFluting 1
+wait 180
+shot fluted
+settingseek TokSel(Stop(1))
+settingclick TokSel(Stop(1))
+wait 150
+settingseek Slider(Sat,
+sliderdrag Sat 0
+settingseek Slider(Light,
+sliderdrag Light 0.2
+wait 160
+settingclick LookTab(2)
+wait 180
+assertchoice TokSel(Stop(1))
+asserttoken Stop(1) #333333
+settingseek Slider(Light,
+sliderdrag Light 0.8
+wait 160
+settingclick LookTab(1)
+wait 200
+asserttoken Stop(1) #cccccc
+settingclick Material(Plain)
+wait 180
+settingseek Shell(Aurora)
+settingclick Shell(Aurora)
+wait 180
+settingseek StopAdd
+settingclick StopAdd
+wait 180
+assertchoice TokSel(Stop(2))
+settingseek StopRemove
+settingclick StopRemove
+wait 160
+assertchoice TokSel(Stop(1))
+asserttoken Stop(1) #cccccc
+settingsbounds
+shot gradient
+settingseek Slider(Breath,
+sliderdrag Breath 0.5
+wait 200
+settingseek OpacityOn(Chrome)
+settingclick OpacityOn(Chrome)
+wait 180
+assertchoice OpacityOn(Chrome)
+settingsbounds
+shot opacity

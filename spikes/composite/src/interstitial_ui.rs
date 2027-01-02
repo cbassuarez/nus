@@ -115,8 +115,9 @@ pub(crate) fn tell_last_on_port(w: &mut WebPane, remembered: &[crate::ports::Rem
 /// the page arrives in view, the way a page you opened does.
 pub(crate) fn settle_waking(w: &mut WebPane) {
     let mut s = w.tab.shared.borrow_mut();
-    let waking = s.overlay.as_ref().is_some_and(|o| o.kind == Kind::Sleep && o.acts.is_empty());
-    if waking && s.bind.is_some() && (s.painted_committed || !s.loading) {
+    // A failed wake may have no surface at all. Show its real error
+    // instead of leaving the non-interactive waking card in front.
+    if s.waking() && (s.interstitial.is_some() || (s.bind.is_some() && (s.painted_committed || !s.loading))) {
         s.overlay = None;
         s.paints += 1;
     }

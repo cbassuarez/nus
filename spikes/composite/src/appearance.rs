@@ -48,6 +48,9 @@ impl crate::app::App {
         self.system_themes.remember(self.current_theme(&self.preset_name), self.behavior.follow_os_theme);
     }
     pub(crate) fn follow_system_appearance(&mut self, dark: bool) {
+        self.select_appearance(dark, true);
+    }
+    pub(crate) fn select_appearance(&mut self, dark: bool, follow: bool) {
         // A pinned look may differ from an explicitly selected system look.
         // Preserve edits to the remembered look without replacing that choice.
         let slot = if self.theme.mode == Mode::Ink { &self.system_themes.dark } else { &self.system_themes.light };
@@ -56,7 +59,7 @@ impl crate::app::App {
         }
         let theme = self.system_themes.choice(dark);
         self.install_theme(&theme);
-        self.behavior.follow_os_theme = true;
+        self.behavior.follow_os_theme = follow;
         self.save_prefs();
     }
     pub(crate) fn choose_system_theme(&mut self, dark: bool, index: usize) {
@@ -172,11 +175,13 @@ impl VisualStyle {
             cursor_glow:app.cursor.glow, cursor_smear:app.cursor.smear}
     }
     pub fn apply(&self, app: &mut crate::app::App) {
+        app.discard_font_history();
         self.apply_behavior_visuals(&mut app.behavior);
         app.header.masthead=self.masthead;
         app.motion.register=self.motion.clamp(0.0,1.0);
         self.apply_cursor(&mut app.cursor);
         app.apply_fonts();
+        app.apply_web_fonts();
     }
     pub fn apply_cursor(&self, cursor: &mut crate::settings::CursorPrefs) {
         cursor.shape=self.cursor_shape; cursor.weight=self.cursor_weight.clamp(1.0,6.0);

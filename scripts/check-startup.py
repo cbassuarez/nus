@@ -120,7 +120,7 @@ assert (fresh / "onboarded").read_text() == "00000"
 run("tour-once", "assertpane welcome\nasserttabs 1\nassertprofile open\ncloseprofile\nwelcomedismiss", marker=None)
 run("tour-once", "assertpane home\nasserttabs 1\nassertprofile closed\nassertnoshells", marker=None)
 
-# Select the actual art cards, then reopen the existing Home tab and relaunch
+# Select the Home artwork in the workspace, then reopen the existing Home tab and relaunch
 # the same profile. Neither selection nor relaunch may require a location.
 for key, index, face, width in [("sky", 3, "paper", 1440), ("space", 2, "paper", 1440),
                                 ("sky", 3, "ink", 800), ("space", 2, "ink", 480)]:
@@ -133,13 +133,17 @@ for key, index, face, width in [("sky", 3, "paper", 1440), ("space", 2, "paper",
 asserttabs 1
 settingsat 2
 wait 100
+settingclick Start(Route(Home))
+wait 150
+settingclick Start(Menu(Background))
+wait 150
 settingseek HomeArt({index})
 settingclick HomeArt({index})
 wait 200
 assertchoice HomeArt({index})
 hover 400 100
 wait 1200
-shot art-cards
+shot home-preview
 home
 wait 200
 asserttabs 2

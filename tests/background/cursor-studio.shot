@@ -1,0 +1,125 @@
+# Drive the pinned VT preview through Settings, without touching a shell.
+looktab 4
+wait 650
+assertchoice LookTab(4)
+assertchoice CursorFocus(true)
+settingsbounds
+settingseek CurBlink(Never)
+settingclick CurBlink(Never)
+wait 160
+assertchoice CurBlink(Never)
+settingsscroll 0
+wait 140
+settingclick CurShape(Block)
+wait 150
+assertcursor block 4
+shot cursor-block
+settingseek CurMotion(Jump)
+settingclick CurMotion(Jump)
+wait 260
+settingsscroll 0
+wait 140
+
+# A click owns keyboard focus. Arrows stop at the two editable boundaries.
+cursorclick start
+assertcursor block 0
+key left
+assertcursor block 0
+key right
+assertcursor block 1
+key left
+assertcursor block 0
+key end
+assertcursor block end
+key right
+assertcursor block end
+key home
+assertcursor block 0
+cursorclick end
+assertcursor block end
+key enter
+assertcursor block 4
+key enter
+assertcursor block 14
+key enter
+assertcursor block 4
+assertchoice CurMotion(Jump)
+assertcursorcompact
+
+# Only bars and underlines have thickness. Check the physical grid geometry.
+settingsscroll 0
+wait 140
+settingclick CurShape(Beam)
+wait 150
+settingseek Slider(CurWeight
+sliderdrag CurWeight 0.4
+cursornudge CurWeight 0.1
+wait 170
+settingseek CurColor(Tab)
+settingclick CurColor(Tab)
+wait 190
+assertchoice CurShape(Beam)
+assertchoice CurColor(Tab)
+assertcursor bar 4
+settingsbounds
+shot cursor-bar
+settingsscroll 0
+wait 140
+settingclick CurShape(Underline)
+wait 160
+settingseek Slider(CurWeight
+assertcursor underline 4
+shot cursor-underline
+settingseek Slider(CurHdrGain
+sliderdrag CurHdrGain 0.5
+cursornudge CurHdrGain 0.025
+
+# The inactive preview uses the real one-pixel outline or no cursor at all.
+settingseek CurHollow(true)
+settingclick CurHollow(true)
+wait 160
+assertchoice CursorFocus(false)
+assertcursor hollow 4
+shot cursor-hollow
+settingclick CurHollow(false)
+wait 160
+assertchoice CurHollow(false)
+assertcursor hidden 4
+settingclick CursorFocus(true)
+wait 130
+assertcursor underline 4
+settingclick CursorFocus(false)
+wait 130
+assertcursor hidden 4
+settingclick CursorFocus(true)
+wait 130
+assertcursor underline 4
+
+# A movement choice demonstrates one move unless motion is reduced.
+settingsscroll 0
+wait 140
+settingclick CurShape(Beam)
+wait 140
+settingseek CurMotion(Smear)
+settingclick CurMotion(Smear)
+wait 480
+assertchoice CurMotion(Smear)
+assertcursor bar replay
+settingseek Slider(Smear
+sliderdrag Smear 0
+sliderdrag Smear 1
+sliderdrag Smear 0.65
+wait 420
+assertcursor bar 4
+settingsbounds
+shot cursor-smear
+settingseek CurBlink(Always)
+settingclick CurBlink(Always)
+wait 130
+assertchoice CurBlink(Always)
+settingseek Slider(BlinkPeriod
+sliderdrag BlinkPeriod 0.5
+cursornudge BlinkPeriod 0.005
+wait 130
+settingsbounds
+shot cursor-blink

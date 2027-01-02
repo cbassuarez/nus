@@ -1,0 +1,155 @@
+# Run with scripts/run-background.py on macOS. Use the real settings controls
+# and an existing local tab. The draft and the probes must survive every edit.
+tab {fixture}/child-tab.html?web-fonts
+awaitpage Swipe back
+awaitpaint
+eval draft.value = 'Unsaved text'; window.sample = (family, size) => { const p = document.createElement('p'); p.style.cssText = 'width:max-content; margin:8px 0'; p.style.fontFamily = family; p.style.fontSize = size; p.textContent = 'Mill 01 · Wide WWW · iii · 00'; document.body.append(p); return p }; true
+awaitreply true
+# CSS still reports generic names after a browser preference change. Compare
+# actual rendered widths to named, same-size controls, independent of sizing.
+eval window.generic = ['', 'serif', 'sans-serif', 'monospace'].map(f => sample(f, '24px')); window.named = ['Georgia','Palatino','Verdana','Courier New'].map(f => sample(f, '24px')); window.fixed = sample('monospace', ''); true
+awaitreply true
+eval window.widths = nodes => nodes.map(n => n.getBoundingClientRect().width); window.initial = widths(generic); window.references = widths(named); window.sizes = () => [document.body,fixed,named[0]].map(p => getComputedStyle(p).fontSize).join('|'); sizes()
+awaitreply 16px|13px|24px
+eval initial.every((w,i) => w !== references[i])
+awaitreply true
+wait 150
+shot defaults
+
+looktab 3
+wait 200
+settingseek Font(Role(4))
+settingclick Font(Role(4))
+wait 150
+settingsbounds
+settingseek Font(Picker(4, 0))
+settingclick Font(Picker(4, 0))
+wait 150
+settingseek Font(Installed)
+settingclick Font(Installed)
+assertpalette open
+text Georgia
+enter
+settingsscroll 0
+wait 180
+assertpalette closed
+eval widths(generic)[0] === initial[0]
+awaitreply true
+settingseek Font(Apply)
+settingclick Font(Apply)
+wait 220
+eval widths(generic)[0] === references[0] && draft.value === 'Unsaved text'
+awaitreply true
+
+settingseek Font(Picker(4, 1))
+settingclick Font(Picker(4, 1))
+wait 150
+settingseek Font(Installed)
+settingclick Font(Installed)
+assertpalette open
+text Palatino
+enter
+settingsscroll 0
+wait 180
+settingseek Font(Apply)
+settingclick Font(Apply)
+wait 150
+settingseek Font(Picker(4, 2))
+settingclick Font(Picker(4, 2))
+wait 150
+settingseek Font(Installed)
+settingclick Font(Installed)
+assertpalette open
+text Verdana
+enter
+settingsscroll 0
+wait 180
+settingseek Font(Apply)
+settingclick Font(Apply)
+wait 150
+settingseek Font(Picker(4, 3))
+settingclick Font(Picker(4, 3))
+wait 150
+settingseek Font(Installed)
+settingclick Font(Installed)
+assertpalette open
+text Courier New
+enter
+settingsscroll 0
+wait 180
+settingseek Font(Apply)
+settingclick Font(Apply)
+settingsscroll 0
+wait 150
+settingseek Font(WebStep(false, 1))
+settingclick Font(WebStep(false, 1))
+wait 120
+settingseek Font(WebStep(true, 1))
+settingclick Font(WebStep(true, 1))
+wait 200
+settingsbounds
+shot web-settings
+key esc
+assertpane web
+awaitpaint
+eval sizes()
+awaitreply 17px|14px|24px
+eval widths(generic).map((w,i) => w === references[i]).join('|')
+awaitreply true|true|true|true
+eval widths(named).every((w,i) => w === references[i]) && draft.value === 'Unsaved text'
+awaitreply true
+shot changed
+
+# Clear one family, keeping both sizes and the three others. Undo the edit.
+looktab 3
+wait 160
+settingseek Font(Role(4))
+settingclick Font(Role(4))
+wait 140
+settingseek Font(Picker(4, 3))
+settingclick Font(Picker(4, 3))
+wait 140
+settingseek Font(Default)
+settingclick Font(Default)
+wait 140
+settingseek Font(Apply)
+settingclick Font(Apply)
+wait 220
+eval widths(generic).every((w,i) => w === (i === 3 ? initial[i] : references[i])) && sizes() === '17px|14px|24px'
+awaitreply true
+settingclick Font(Undo)
+wait 200
+eval widths(generic).every((w,i) => w === references[i]) && draft.value === 'Unsaved text'
+awaitreply true
+key esc
+assertpane web
+
+# A new CEF tab must inherit the same defaults. Reset from this tab and
+# verify that the original page was also restored without a navigation.
+tab {fixture}/browser-idle.html?web-fonts
+awaitpage Idle fixture
+awaitpaint
+eval const code = document.body.appendChild(document.createElement('code')); code.textContent = 'Code'; [getComputedStyle(document.body).fontSize,getComputedStyle(code).fontSize].join('|')
+awaitreply 17px|14px
+eval const p = document.querySelector('p'); p.style.width = 'max-content'; const face = p.cloneNode(true); face.style.fontFamily = 'Georgia'; document.body.append(face); p.getBoundingClientRect().width === face.getBoundingClientRect().width
+awaitreply true
+looktab 3
+wait 200
+settingseek Font(Role(4))
+settingclick Font(Role(4))
+wait 150
+settingseek Font(Reset(4))
+settingclick Font(Reset(4))
+wait 200
+key esc
+assertpane web
+awaitpaint
+eval [getComputedStyle(document.body).fontSize,getComputedStyle(document.querySelector('code')).fontSize].join('|')
+awaitreply 16px|13px
+activatetab 1
+awaitpaint
+eval sizes()
+awaitreply 16px|13px|24px
+eval widths(generic).every((w,i) => w === initial[i]) && draft.value === 'Unsaved text'
+awaitreply true
+shot restored

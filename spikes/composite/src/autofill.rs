@@ -27,7 +27,7 @@ pub const JS: &str = r##"(()=>{try{
 if(window.__nusAf)return;Object.defineProperty(window,'__nusAf',{value:true});
 try{delete window.PaymentRequest}catch(_){}
 const send=o=>{try{nusPassword(JSON.stringify(o))}catch(_){}};
-const shown=el=>!!el&&el.getClientRects().length>0;
+const {current,scope:scopeOf,fields,passwords:pwsIn,userFor,tokens,set:setValue}=window.__nusFormFields;
 const AC={'username':'username','email':'email','current-password':'password','new-password':'new-password',
  'cc-name':'cc-name','cc-number':'cc-number','cc-exp':'cc-exp','cc-exp-month':'cc-exp-month','cc-exp-year':'cc-exp-year',
  'cc-csc':'cc-csc','name':'name','given-name':'given-name','family-name':'family-name','organization':'org',
@@ -41,44 +41,55 @@ const R=[[/card.?holder|name.?on.?card|cc.?name/,'cc-name'],[/card.?num|cc.?num|
  [/address.?(line)?.?2|\bapt\b|apartment|suite/,'line2'],[/address|street/,'street'],[/city|town|locality/,'city'],
  [/\bstate\b|province|region|county/,'region'],[/zip|postal|post.?code/,'postal'],[/country/,'country'],
  [/phone|\btel\b|mobile/,'tel'],[/full.?name|your.?name|\bname\b/,'name']];
-const scopeOf=el=>el.form||document;
-const fields=s=>[...s.querySelectorAll('input,select')].filter(shown);
-const pwsIn=s=>fields(s).filter(i=>i.type==='password');
 const words=el=>{const t=[el.name,el.id,el.placeholder,el.getAttribute('aria-label')];
  if(el.labels)for(const l of el.labels)t.push(l.textContent);return t.filter(Boolean).join(' ').toLowerCase()};
-const userOf=s=>{const p=pwsIn(s)[0];if(!p)return null;let best=null;
- for(const i of fields(s)){if(i===p||i.tagName!=='INPUT'||!/^(text|email|tel|)$/.test(i.type))continue;
-  if(i.compareDocumentPosition(p)&Node.DOCUMENT_POSITION_FOLLOWING)best=i}return best};
 const kind=el=>{
- if(!el||!(el instanceof HTMLInputElement||el instanceof HTMLSelectElement))return '';
+ if(!el||!el.matches?.('input,select,textarea')||el.readOnly||el.matches(':disabled'))return '';
  const t=(el.type||'').toLowerCase();
  if(/^(hidden|submit|button|checkbox|radio|file|image|reset|range|color|search)$/.test(t))return '';
- const ac=(el.getAttribute('autocomplete')||'').toLowerCase().split(/\s+/).filter(Boolean).pop()||'';
- if(AC[ac])return AC[ac];
+ const hints=tokens(el);if(hints.includes('one-time-code'))return '';
+ const ac=hints.find(k=>Object.hasOwn(AC,k));
+ if(t==='password'&&ac==='current-password')return 'password';
+ if(t==='password'&&ac==='new-password')return 'new-password';
  const s=scopeOf(el);
  if(t==='password'){const all=pwsIn(s);
   if(/new|create|confirm|repeat|again|choose/.test(words(el)))return 'new-password';
   if(all.length===2||(all.length>2&&all[0]!==el))return 'new-password';return 'password'}
- if(el===userOf(s))return 'username';
+ if(ac&&ac!=='current-password'&&ac!=='new-password')return AC[ac];
+ if(pwsIn(s).some(p=>userFor(p)===el))return 'username';
  if(t==='email')return 'email';if(t==='tel')return 'tel';
  const w=words(el);for(const[r,k]of R)if(r.test(w))return k;return ''};
 const rectOf=el=>{const r=el.getBoundingClientRect();let x=r.left,y=r.top,w=window;
  try{while(w!==w.top){const f=w.frameElement;if(!f)return null;const b=f.getBoundingClientRect();
   x+=b.left+f.clientLeft;y+=b.top+f.clientTop;w=w.parent}}catch(_){return null}
  return[x,y,r.width,r.height]};
-let cur=null,told=false;
-const tell=el=>{const k=kind(el);if(!k){if(cur){cur=null;told=false;send({kind:'away'})}return}
- const r=rectOf(el);if(!r)return;cur=el;told=true;
- send({kind:'focus',field:k,kinds:[...new Set(fields(scopeOf(el)).map(kind).filter(Boolean))],rect:r,
-  dpr:devicePixelRatio||1,value:el.type==='password'?'':String(el.value||'').slice(0,64)})};
-addEventListener('focusin',e=>tell(e.target),true);
-addEventListener('focusout',e=>{if(e.target===cur){cur=null;told=false;send({kind:'away'})}},true);
-addEventListener('mousedown',e=>{if(e.target===cur&&document.activeElement===cur)setTimeout(()=>tell(cur),0)},true);
-addEventListener('input',e=>{if(e.isTrusted&&e.target===cur&&cur.type!=='password')tell(cur)},true);
-const gone=()=>{if(cur&&told){told=false;send({kind:'away'})}};
-addEventListener('scroll',gone,{capture:true,passive:true});addEventListener('resize',gone);
+let cur=null,token=0,lastKind='';
+const away=()=>{if(cur){cur=null;lastKind='';send({kind:'away'})}};
+const tell=el=>{
+ if(!el||el!==current()||!el.isConnected)return;
+ const k=kind(el);if(!k){away();return}
+ const r=rectOf(el);if(!r||r[2]<=0||r[3]<=0){away();return}
+ if(cur!==el||k!==lastKind){cur=el;lastKind=k;token++}
+ send({kind:'focus',token,field:k,kinds:[...new Set(fields(scopeOf(el)).map(kind).filter(Boolean))],rect:r,
+  dpr:devicePixelRatio||1,value:el.type==='password'?'':String(el.value||'').slice(0,64)})
+};
+Object.defineProperty(window,'__nusFocused',{value:id=>
+ id===token&&cur&&cur===current()&&cur.isConnected&&kind(cur)===lastKind&&cur.getClientRects().length?cur:null
+});
+addEventListener('focusin',e=>tell(e.composedPath()[0]),true);
+addEventListener('focusout',e=>{if(e.composedPath()[0]===cur)away()},true);
+addEventListener('click',e=>{
+ const el=e.composedPath()[0];if(el?.matches?.('input,select,textarea'))setTimeout(()=>tell(el),0)
+},true);
+addEventListener('input',e=>{
+ if(e.isTrusted&&e.composedPath()[0]===cur){if(cur.type==='password')away();else tell(cur)}
+},true);
+let reposition=0;
+const moved=()=>{if(cur&&!reposition)reposition=requestAnimationFrame(()=>{reposition=0;tell(cur)})};
+addEventListener('scroll',moved,{capture:true,passive:true});addEventListener('resize',moved);
+addEventListener('pagehide',away,true);
 let last='';
-const capture=e=>{const a=document.activeElement,t=e&&e.target;
+const capture=e=>{const a=current(),t=e.composedPath()[0];
  const s=(t&&(t.tagName==='FORM'?t:t.form))||(a&&a.form)||(cur&&scopeOf(cur));if(!s)return;
  const o={};for(const f of fields(s)){const k=kind(f);if(k&&k!=='cc-csc'&&!/password/.test(k)&&f.value)o[k]=String(f.value).slice(0,256)}
  if(!o['cc-number']&&!(o.street&&(o.postal||o.city)))return;const key=JSON.stringify(o);if(key===last)return;last=key;
@@ -90,14 +101,14 @@ const set=(el,v)=>{if(el.tagName==='SELECT'){const l=v.toLowerCase();
    ||[...el.options].find(o=>/^\d+$/.test(l)&&/^\d+$/.test(o.value)&&+o.value===+l)
    ||[...el.options].find(o=>l.length>2&&o.text.trim().toLowerCase().startsWith(l));
   if(!o)return;el.value=o.value}
- else{const d=Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value');d.set.call(el,v)}
+ else{return setValue(el,v)}
  el.dispatchEvent(new Event('input',{bubbles:true}));el.dispatchEvent(new Event('change',{bubbles:true}))};
-Object.defineProperty(window,'__nusFillForm',{value:m=>{const a=cur||document.activeElement;if(!a)return 0;let n=0;
+Object.defineProperty(window,'__nusFillForm',{value:(m,id)=>{const a=window.__nusFocused(id);if(!a)return 0;let n=0;
  for(const f of fields(scopeOf(a))){const k=kind(f);let v=m[k];if(v==null)continue;
   if(k==='cc-exp-year'&&f.maxLength===2)v=v.slice(-2);
   if(k==='cc-exp-year'&&f.tagName==='SELECT'&&[...f.options].some(o=>/^\d\d$/.test(o.value)))v=v.slice(-2);
   if(f===a||!f.value||f.tagName==='SELECT'){set(f,v);n++}}return n}});
-if(document.activeElement&&document.activeElement!==document.body)tell(document.activeElement);
+if(current()&&current()!==document.body)tell(current());
 }catch(_){}})()"##;
 
 /// A card or an address, as the kinds of field it fills.
@@ -138,6 +149,8 @@ pub fn store(w: &Wallet) -> std::io::Result<()> {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Pick {
     Login(String),
+    Username(String),
+    Passwords,
     Strong(String),
     Card(usize),
     Address(usize),
@@ -291,8 +304,8 @@ pub fn fill_values(e: &Entry) -> BTreeMap<String, String> {
     v
 }
 
-pub fn fill_js(values: &BTreeMap<String, String>) -> String {
-    format!("window.__nusFillForm&&window.__nusFillForm({})", serde_json::to_string(values).unwrap_or_else(|_| "{}".into()))
+pub fn fill_js(values: &BTreeMap<String, String>, token: i64) -> String {
+    format!("window.__nusFillForm&&window.__nusFillForm({},{token})", serde_json::to_string(values).unwrap_or_else(|_| "{}".into()))
 }
 
 /// A password for a new account: 3 groups of 6 from letters and digits
@@ -326,20 +339,35 @@ pub fn rows(field: &str, kinds: &[String], typed: &str, origin: &str, logins: &[
     let secure = crate::passwords::savable(origin);
     let host = crate::passwords::host(origin).to_string();
     let login_form = has("password") || has("new-password");
-    if field == "new-password" && secure {
-        out.push(Row { label: "USE A STRONG PASSWORD".into(), detail: "SAVED WHEN YOU SIGN UP".into(), icon: icons::KEY, pick: Pick::Strong(strong_password()) });
+    if !secure { return out; }
+    if field == "new-password" {
+        out.push(Row { label: "Use a strong password".into(), detail: "Save after sign-up".into(), icon: icons::KEY, pick: Pick::Strong(strong_password()) });
     }
-    if field == "password" || (login_form && matches!(field, "username" | "email")) {
+    let username = matches!(field, "username" | "email");
+    // A sign-in may ask for an account first. Never send a password to
+    // the first step, a newsletter field or the user name of a sign-up.
+    let account_only = username && !has("password");
+    if field == "password" || username {
         let typed = typed.to_lowercase();
-        let mut mine: Vec<_> = logins.iter().filter(|l| l.origin == origin && l.user.to_lowercase().starts_with(&typed)).collect();
+        let mut mine: Vec<_> = logins.iter().filter(|l| l.origin == origin
+            && (!account_only || !l.user.is_empty()) && l.user.to_lowercase().starts_with(&typed)).collect();
         mine.sort_by_key(|l| std::cmp::Reverse(l.used.max(l.saved)));
         for l in mine.into_iter().take(8) {
-            let label = if l.user.is_empty() { "SAVED PASSWORD".into() } else { l.user.clone() };
-            out.push(Row { label, detail: host.clone(), icon: icons::PASSWORD, pick: Pick::Login(l.user.clone()) });
+            let label = if l.user.is_empty() { "Saved password".into() } else { l.user.clone() };
+            let (detail, pick) = if account_only {
+                ("Username only".into(), Pick::Username(l.user.clone()))
+            } else {
+                (host.clone(), Pick::Login(l.user.clone()))
+            };
+            out.push(Row { label, detail, icon: icons::PASSWORD, pick });
         }
-        return out;
     }
-    if CARD_KINDS.contains(&field) && secure {
+    if mac && (field == "password" || field == "new-password" || field == "username"
+        || (username && (login_form || !out.is_empty()))) {
+        out.push(Row { label: "Open Passwords".into(), detail: "Apple app".into(),
+            icon: icons::OPEN_EXTERNAL, pick: Pick::Passwords });
+    }
+    if CARD_KINDS.contains(&field) {
         for (i, c) in wallet.cards.iter().enumerate() {
             let (label, detail) = card_label(c);
             out.push(Row { label, detail, icon: icons::CREDIT_CARD, pick: Pick::Card(i) });
@@ -349,7 +377,7 @@ pub fn rows(field: &str, kinds: &[String], typed: &str, origin: &str, logins: &[
         }
         return out;
     }
-    if ADDRESS_KINDS.contains(&field) && secure && !login_form {
+    if ADDRESS_KINDS.contains(&field) && !login_form {
         let typed = typed.to_lowercase();
         for (i, a) in wallet.addresses.iter().enumerate() {
             let own = fill_values(a);
@@ -422,12 +450,17 @@ mod tests {
         assert_eq!(r.iter().map(|r| r.pick.clone()).collect::<Vec<_>>(), vec![Pick::Login("ada".into())]);
         assert!(rows("username", &k(&["username", "password"]), "b", "https://a.test", &logins, &wallet, false).is_empty());
         assert!(rows("password", &k(&["password"]), "", "https://b.test", &logins, &wallet, false).is_empty());
+        let r = rows("username", &k(&["username"]), "", "https://a.test", &logins, &wallet, true);
+        assert_eq!(r.iter().map(|r| r.pick.clone()).collect::<Vec<_>>(), vec![Pick::Username("ada".into()), Pick::Passwords]);
+        let r = rows("password", &k(&["password"]), "", "https://b.test", &logins, &wallet, true);
+        assert_eq!(r[0].pick, Pick::Passwords);
+        assert!(rows("password", &k(&["password"]), "", "http://b.test", &logins, &wallet, true).is_empty());
         let r = rows("new-password", &k(&["email", "new-password"]), "", "https://b.test", &logins, &wallet, false);
         assert!(matches!(r[0].pick, Pick::Strong(_)));
         let r = rows("cc-number", &k(&["cc-number"]), "", "https://shop.test", &logins, &wallet, true);
         assert_eq!(r.iter().map(|r| r.pick.clone()).collect::<Vec<_>>(), vec![Pick::Card(0), Pick::Safari]);
         assert!(rows("cc-number", &k(&["cc-number"]), "", "http://shop.test", &logins, &wallet, true).is_empty());
-        assert_eq!(fill_js(&map(&[("a", "\"</script>")])), r#"window.__nusFillForm&&window.__nusFillForm({"a":"\"</script>"})"#);
+        assert_eq!(fill_js(&map(&[("a", "\"</script>")]), 7), r#"window.__nusFillForm&&window.__nusFillForm({"a":"\"</script>"},7)"#);
     }
 }
 
@@ -445,15 +478,22 @@ impl crate::app::App {
     pub(crate) fn autofill_report(&mut self, tab: u64, right: bool, report: crate::passwords::Report) {
         use crate::passwords::Report;
         match report {
-            Report::Focus { origin, context, field, kinds, rect, dpr, value } => {
+            Report::Focus { origin, context, token, field, kinds, rect, dpr, value } => {
                 let active = self.tabs.get(self.active).map(|t| (t.id, t.focus_right && t.right.is_some()));
                 let Some(w) = self.autofill_pane(tab, right) else { return };
-                if active != Some((tab, right)) || w.reader.is_some() {
+                if active != Some((tab, right)) || w.reader.is_some() || !crate::passwords::savable(&origin) {
                     return;
                 }
                 let page = w.page;
-                let logins = crate::passwords::load();
-                let list = rows(&field, &kinds, &value, &origin, &logins, &load(), cfg!(target_os = "macos"));
+                if w.tab.shared.borrow().contexts.get(&context) != Some(&origin) { return; }
+                let logins = if matches!(field.as_str(), "username" | "email" | "password") {
+                    crate::passwords::load()
+                } else { Vec::new() };
+                let wallet = if CARD_KINDS.contains(&field.as_str()) || ADDRESS_KINDS.contains(&field.as_str()) {
+                    load()
+                } else { Wallet::default() };
+                let mut list = rows(&field, &kinds, &value, &origin, &logins, &wallet, cfg!(target_os = "macos"));
+                if !crate::passwords::has_passwords_app() { list.retain(|r| r.pick != Pick::Passwords); }
                 if list.is_empty() {
                     self.close_autofill(Some(context));
                     return;
@@ -461,9 +501,10 @@ impl crate::app::App {
                 let [x, y, _, h] = rect;
                 let at = (page.x + x * dpr, page.y + (y + h) * dpr + self.px(2.0));
                 if !page.contains(at.0, at.1 - self.px(3.0)) {
+                    self.close_autofill(Some(context));
                     return;
                 }
-                self.open_autofill_menu(tab, right, at, context, origin, list);
+                self.open_autofill_menu(tab, right, at, h * dpr, context, token, origin, list);
             }
             Report::Away { context } => self.close_autofill(Some(context)),
             Report::Filled { origin, fields } => {
@@ -527,29 +568,32 @@ impl crate::app::App {
 
     /// A row picked from the list, into the page world that asked, while
     /// Chromium still says it is that site.
-    pub(crate) fn autofill_pick(&mut self, tab: u64, right: bool, context: i64, origin: &str, pick: Pick) {
+    pub(crate) fn autofill_pick(&mut self, tab: u64, right: bool, context: i64, token: i64, origin: &str, pick: Pick) {
+        if !crate::passwords::savable(origin) || crate::private::enabled() { return; }
         let Some(w) = self.autofill_pane(tab, right) else { return };
         if w.tab.shared.borrow().contexts.get(&context).map(String::as_str) != Some(origin) {
             return;
         }
         match pick {
+            Pick::Passwords => self.open_passwords(),
+            Pick::Username(user) => w.tab.fill_password(context, token, &user, None),
             Pick::Login(user) => {
                 let mut list = crate::passwords::load();
                 let Some(l) = list.iter_mut().find(|l| l.origin == origin && l.user == user) else { return };
-                w.tab.fill_password(context, &l.user, &l.pass);
+                w.tab.fill_password(context, token, &l.user, Some(&l.pass));
                 l.used = crate::journal::now();
                 let _ = crate::passwords::store(&list);
             }
             Pick::Strong(pass) => {
                 // Offered to keep when the form is sent, as any typed one is.
-                w.tab.fill_form(context, &BTreeMap::from([("new-password".to_string(), pass)]));
+                w.tab.fill_form(context, token, &BTreeMap::from([("new-password".to_string(), pass)]));
             }
             Pick::Card(i) | Pick::Address(i) => {
                 let card = matches!(pick, Pick::Card(_));
                 let mut wallet = load();
                 let list = if card { &mut wallet.cards } else { &mut wallet.addresses };
                 let Some(e) = list.get_mut(i) else { return };
-                w.tab.fill_form(context, &fill_values(e));
+                w.tab.fill_form(context, token, &fill_values(e));
                 e.used = crate::journal::now();
                 let _ = store(&wallet);
             }

@@ -50,6 +50,26 @@ pub struct Request {
     pub origin: Origin,
 }
 
+impl Request {
+    pub(crate) fn success(&self, mut result: Value) -> Value {
+        // The authenticated caller needs its newly issued ticket for poll,
+        // cancel and exit. Never exempt a ping's labels, history or nested data.
+        let local = self.origin == Origin::Cli;
+        let issuing = local && self.cmd == "ping"
+            && matches!(self.args["action"].as_str(), Some("request" | "run" | "send"));
+        let ticket = result.get("token").and_then(Value::as_str)
+            .filter(|s| issuing && s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            .map(str::to_owned);
+        if !(local && self.cmd == "sync" && self.args["do"] == "key") {
+            crate::secrets::scrub_json(&mut result);
+        }
+        if let Some(ticket) = ticket {
+            result["token"] = ticket.into();
+        }
+        json!({ "ok": true, "result": result })
+    }
+}
+
 /// An answer that waits on the page: a CDP reply by id, or a capture
 /// after the next draw.
 pub struct Deferred {
@@ -147,11 +167,8 @@ impl App {
                     }
                 }
             }
-            Ok(mut result) => {
-                // Credential-management verbs intentionally return a key to
-                // the local user. Content-reading verbs always sanitize.
-                if !(req.cmd=="sync" && req.args["do"]=="key") {crate::secrets::scrub_json(&mut result);}
-                let _ = req.reply.send(json!({ "ok": true, "result": result }));
+            Ok(result) => {
+                let _ = req.reply.send(req.success(result));
             }
             Err(e) => {
                 let _ = req.reply.send(json!({ "ok": false, "error": crate::secrets::scrub(&e).text }));
@@ -278,7 +295,7 @@ impl App {
         let n = |k: &str| args.get(k).and_then(Value::as_u64).map(|v| v as usize);
         let b = |k: &str| args.get(k).and_then(Value::as_bool).unwrap_or(false);
         match cmd {
-            "ping" => crate::agent_pings::handle(args),
+            "ping" => crate::agent_pings::handle(args, &mut self.sound),
             "version" => Ok(json!({ "nus": crate::updates::CURRENT })),
             // git's credential helper (`nus credential get`): only when the
             // setting lets git use the sign-in, only over https, only for
@@ -356,29 +373,18 @@ impl App {
                 }
                 match s("do").as_deref().unwrap_or("now") {
                     "now" => {
-                        self.sync_now();
+                        self.try_sync_now()?;
                         Ok(json!({ "started": true }))
                     }
                     "key" => Ok(json!({ "key": crate::syncui::make_key()? })),
-                    "join" => {
-                        let Some(w) = s("key") else { return Err("join needs key".into()) };
-                        // The nus5- word, or the 24 words of a paper key.
-                        let Some(k) = nus_sync::decode_any(&w) else {
-                            return Err("that isn't a nus key: a nus5- word or 24 words".into());
-                        };
-                        crate::syncui::write_key(&nus_sync::encode_key(&k))?;
-                        self.sync_now();
-                        Ok(Value::Null)
-                    }
                     "status" => Ok(json!({ "status": self.sync_status(), "ready": self.sync_ready() })),
+                    "local" => { self.keep_here()?; Ok(json!({"local":true})) }
                     "folder" => {
-                        self.behavior.sync_folder = s("path").unwrap_or_default();
-                        self.save_prefs();
+                        self.sync_destinations(Some(s("path").unwrap_or_default()), None)?;
                         Ok(Value::Null)
                     }
                     "git" => {
-                        self.behavior.sync_git = s("remote").unwrap_or_default();
-                        self.save_prefs();
+                        self.sync_destinations(None, Some(s("remote").unwrap_or_default()))?;
                         Ok(Value::Null)
                     }
                     other => Err(format!("Unknown sync action {other}. Try now · key · join · status · folder · git · notes · paper · devices · rotate · conflicts · restore · forge")),
@@ -731,6 +737,33 @@ impl App {
 mod tests {
     use super::Origin;
 
+    #[test]
+    fn only_the_issuing_cli_gets_the_ping_ticket() {
+        use super::{json, Request};
+        use crate::secrets::MASK;
+        let ticket = super::new_token();
+        let reply = |origin, cmd: &str, action: &str, token: &str| {
+            let req = Request { origin, cmd: cmd.into(), args: json!({"action":action}),
+                reply: std::sync::mpsc::channel().0 };
+            req.success(json!({"token":token, "extra":{"token":token}, "message":"password=example"}))
+        };
+        for action in ["request", "run", "send"] {
+            let v = reply(Origin::Cli, "ping", action, &ticket);
+            assert_eq!(v["result"]["token"], ticket);
+            assert_eq!(v["result"]["extra"]["token"], MASK);
+            assert_eq!(v["result"]["message"], format!("password={MASK}"));
+        }
+        for (origin, cmd, action, token) in [
+            (Origin::Phone, "ping", "request", ticket.as_str()),
+            (Origin::Cli, "page", "request", &ticket),
+            (Origin::Cli, "ping", "list", &ticket),
+            (Origin::Cli, "ping", "poll", &ticket),
+            (Origin::Cli, "ping", "request", "invalid"),
+        ] {
+            assert_eq!(reply(origin, cmd, action, token)["result"]["token"], MASK);
+        }
+    }
+
     /// The phone's page needs two verbs. Everything that reaches the shell,
     /// the filesystem, the assistant or the pages has to stay behind the
     /// CLI's door, whatever a future endpoint happens to send.
@@ -742,7 +775,7 @@ mod tests {
         for cmd in [
             "launch", "send-text", "ask", "edit", "open", "page", "block",
             "hatch", "sync", "layout", "ls", "raise", "close", "split",
-            "focus", "theme", "look", "ports", "version", "hands", "credential",
+            "focus", "theme", "look", "ports", "version", "hands", "credential", "ping",
         ] {
             assert!(!Origin::Phone.allows(cmd), "the phone could reach {cmd}");
             assert!(Origin::Cli.allows(cmd), "the CLI lost {cmd}");

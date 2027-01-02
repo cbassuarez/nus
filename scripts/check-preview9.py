@@ -45,14 +45,21 @@ noticefixture Visible outside the editor
 asserttoast Visible outside the editor
 shot toast'''+''.join(f'\nurl http://127.0.0.1:{port}/\nwait 700\nasserturl http://127.0.0.1:{port}/\nurl http://127.0.0.1:{port}/redirect\nwait 2000\nasserturl http://127.0.0.1:{dead}/redirected\nassertloadidle' for _ in range(5)))
  run('icons','''sidebarhoverprobe
+asserticon Newsreader
 iconsettings
 wait 500
+settingseek IconMenu
 shot icon-choices
+iconmenu
+wait 300
+settingseek IconFace(Plex)
+wait 250
+shot icon-faces
 iconchoose Plex
 wait 600
 asserticon Plex
 shot icon-selected''')
- run('icons','asserticon Plex\niconsettings\nwait 300\niconchoose Newsreader\nwait 300\nasserticon Newsreader')
+ run('icons','asserticon Plex\niconsettings\nwait 300\nsettingseek IconMenu\niconmenu\nwait 300\nsettingseek IconFace(Newsreader)\nwait 250\niconchoose Newsreader\nwait 300\nasserticon Newsreader')
  if '--downloads' in sys.argv:
   # An isolated PATH exercises installation even if these tools exist globally.
   bin=root/'fixture-bin';bin.mkdir();

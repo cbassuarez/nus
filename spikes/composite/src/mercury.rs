@@ -1,131 +1,66 @@
-//! A local commemorative entitlement. It is not a worldwide user counter or
-//! a server-enforced scarcity mechanism. Once earned, eligibility stays earned.
-use nus_render::{Rect, Scene, text::Style};
-use serde::{Deserialize, Serialize};
+//! An offline commemorative icon for profiles used with nus 0.x.
+//! The receipt and the user's choice of icon are independent.
+use nus_compat::profile::mercury::{early, remember};
+use nus_render::{text::Style, Rect, Scene};
 use std::{
+    path::Path,
     sync::{
-        Arc, LazyLock, Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU64, AtomicU8, Ordering},
+        Arc,
     },
     time::Instant,
 };
-pub const CUTOFF: u64 = 1_798_761_600; // 2027-01-01 00:00:00 UTC, exclusive.
-#[derive(Clone, Serialize, Deserialize)]
-pub struct Claim {
-    pub claimed_at: u64,
-    pub version: String,
-}
-static CLAIM: LazyLock<Mutex<Option<Claim>>> = LazyLock::new(|| Mutex::new(load()));
-// Process-wide so a claim/replay in any window reaches the Dock owner once.
+// One process serves all windows of a single profile.
+const ELIGIBLE: u8 = 1;
+const CLAIMED: u8 = 2;
+static STATUS: AtomicU8 = AtomicU8::new(0);
+// A replay in any window reaches the Dock owner once.
 static PRESENTATION_REVISION: AtomicU64 = AtomicU64::new(0);
 pub(crate) fn presentation_revision() -> u64 {
     PRESENTATION_REVISION.load(Ordering::Relaxed)
 }
 
-fn path() -> std::path::PathBuf {
-    std::env::current_dir()
-        .unwrap_or_default()
-        .join("profile/mercury.json")
-}
-pub fn eligible(at: u64, version: &str) -> bool {
-    at < CUTOFF
-        && semver::Version::parse(version.trim_start_matches('v'))
-            .is_ok_and(|v| v < semver::Version::new(1, 0, 0))
-}
-fn load() -> Option<Claim> {
-    let claim: Claim = serde_json::from_slice(&std::fs::read(path()).ok()?).ok()?;
-    eligible(claim.claimed_at, &claim.version).then_some(claim)
-}
-pub fn earned() -> bool {
-    CLAIM.lock().unwrap().is_some()
-}
-pub fn observe_installation() {
-    if crate::private::enabled() {
-        return;
-    }
-    let _ = record_closure(
-        &closed_path(),
-        crate::journal::now(),
-        crate::updates::CURRENT,
-    );
-}
-fn record_closure(path: &std::path::Path, at: u64, version: &str) -> std::io::Result<()> {
-    if !eligible(at, version) && !path.exists() {
-        crate::store::write_json(
-            path,
-            &Claim {
-                claimed_at: at,
-                version: version.into(),
-            },
-        )?;
-    }
-    Ok(())
-}
-fn closed_path() -> std::path::PathBuf {
-    path().with_file_name("mercury-closed.json")
-}
-pub fn can_claim() -> bool {
-    observe_installation();
-    !crate::private::enabled()
-        && !earned()
-        && !closed_path().exists()
-        && eligible(crate::journal::now(), crate::updates::CURRENT)
-}
-pub fn label() -> String {
-    let claim = CLAIM.lock().unwrap().clone();
-    if let Some(c) = claim {
-        format!("Earned {}", date(c.claimed_at))
-    } else if can_claim() {
-        "Claim Mercury".into()
-    } else {
-        if crate::private::enabled() {
-            "Unavailable in private mode"
-        } else {
-            "Claim window closed"
+pub(crate) fn observe_installation(previous: Option<&Path>) {
+    let private = crate::private::enabled();
+    let current = crate::updates::CURRENT;
+    let status = match remember(Path::new("profile"), current, previous, private) {
+        Ok(Some(receipt)) if receipt.legacy_claimed() => CLAIMED,
+        Ok(Some(_)) => ELIGIBLE,
+        Ok(None) => return,
+        Err(error) => {
+            tracing::warn!("Could not save Mercury eligibility: {error}");
+            if private || !early(current) {
+                return;
+            }
+            ELIGIBLE
         }
-        .into()
-    }
-}
-pub fn date(at: u64) -> String {
-    let days = at / 86400;
-    let z = days as i64 + 719468;
-    let era = z / 146097;
-    let doe = z - era * 146097;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    format!("{:04}-{m:02}-{d:02}", y + if m <= 2 { 1 } else { 0 })
-}
-pub fn claim() -> Result<(), String> {
-    if earned() {
-        return Ok(());
-    }
-    let at = crate::journal::now();
-    if !can_claim() {
-        return Err("The Mercury claim window has closed".into());
-    }
-    let value = Claim {
-        claimed_at: at,
-        version: crate::updates::CURRENT.into(),
     };
-    crate::store::write_json(&path(), &value).map_err(|e| e.to_string())?;
-    *CLAIM.lock().unwrap() = Some(value);
-    Ok(())
+    // A late import or sync can add eligibility without restarting.
+    STATUS.fetch_max(status, Ordering::Release);
 }
+
+pub fn earned() -> bool {
+    STATUS.load(Ordering::Acquire) >= ELIGIBLE && !crate::private::enabled()
+}
+
+pub(crate) fn legacy_claimed() -> bool {
+    STATUS.load(Ordering::Acquire) == CLAIMED && !crate::private::enabled()
+}
+
+pub fn label() -> &'static str {
+    if earned() {
+        "Earned in nus 0.x"
+    } else {
+        "Available to early users"
+    }
+}
+
 /// Liquid-metal material fields keep the emitting seam tied to the Space.
 pub fn icon(size: u32) -> Vec<u8> {
     icon_with_signal(size, nus_render::theme::signal::RED)
 }
 pub fn icon_with_signal(size: u32, signal: nus_render::Color) -> Vec<u8> {
     nus_render::dock_icon::mercury(size, signal, nus_render::dock_icon::Face::Newsreader)
-}
-
-static LIQUID_EPOCH: LazyLock<Instant> = LazyLock::new(crate::clock::now);
-fn liquid_seconds() -> f32 {
-    crate::clock::since(*LIQUID_EPOCH).as_secs_f32()
 }
 
 pub struct Reveal {
@@ -218,7 +153,9 @@ impl crate::app::App {
     pub(crate) fn mercury_texture(&mut self) -> Arc<wgpu::BindGroup> {
         let signal = self.surface.signal;
         if let Some((cached, texture)) = &self.me_card.mercury_art {
-            if *cached == signal { return texture.clone(); }
+            if *cached == signal {
+                return texture.clone();
+            }
         }
         let pixels = icon_with_signal(1024, signal);
         let texture = self.bind_rgba(&pixels, 1024, 1024);
@@ -227,8 +164,7 @@ impl crate::app::App {
     }
 
     pub(crate) fn claim_mercury(&mut self) {
-        if let Err(e) = claim() {
-            self.notice_problem("Could Not Claim", e);
+        if !earned() {
             return;
         }
         let texture = self.mercury_texture();
@@ -274,152 +210,6 @@ impl crate::app::App {
             }
             _ => {}
         }
-    }
-
-    pub(crate) fn mercury_settings_height(&self, width: f32) -> f32 {
-        self.px(if width >= self.px(480.0) {
-            316.0
-        } else {
-            406.0
-        })
-    }
-
-    /// Settings owns the invitation. The metal stays alive while visible;
-    /// opening the page never claims an award or starts the launch morph.
-    pub(crate) fn draw_mercury_settings(&mut self, scene: &mut Scene, rect: Rect) {
-        let outer = scene.clip();
-        let clip = outer.map_or(rect, |c| c.intersect(&rect));
-        if clip.w <= 0.0 || clip.h <= 0.0 {
-            return;
-        }
-        let texture = self.mercury_texture();
-        scene.layer(Some(clip));
-        scene.push(nus_render::Instance::rounded(rect, self.px(14.0), PAPER));
-        let wide = rect.w >= self.px(480.0);
-        let size = if wide {
-            (rect.w * 0.48).min(self.px(308.0))
-        } else {
-            self.px(230.0).min(rect.w * 0.85)
-        };
-        let art = Rect::new(
-            if wide {
-                rect.x + self.px(8.0)
-            } else {
-                rect.x + (rect.w - size) * 0.5
-            },
-            rect.y + self.px(8.0),
-            size,
-            size,
-        );
-        let seconds = if self.motion.reduced() {
-            0.0
-        } else {
-            liquid_seconds()
-        };
-        scene.liquid_texture(
-            art,
-            texture,
-            1.0,
-            seconds,
-            if self.motion.reduced() { 0.0 } else { 1.0 },
-        );
-        if !self.motion.reduced() {
-            self.dirty = true;
-        }
-        scene.layer(Some(clip));
-        let cx = if wide {
-            rect.x + rect.w * 0.72
-        } else {
-            rect.x + rect.w * 0.5
-        };
-        let top = rect.y + self.px(if wide { 90.0 } else { 249.0 });
-        let title = Style {
-            font: self.f.wordmark,
-            px: self.px(38.0),
-            color: INK,
-            tracking: -self.px(0.6),
-        };
-        self.mercury_centered(scene, title, cx, top, "Mercury");
-        let detail = Style {
-            color: DIM,
-            px: self.px(12.0),
-            ..self.ui()
-        };
-        let copy_width = if wide {
-            rect.w * 0.5 - self.px(24.0)
-        } else {
-            rect.w - self.px(32.0)
-        };
-        let lines = crate::reader::wrap(
-            &self.fonts,
-            detail,
-            "A silver n for being here early.",
-            copy_width,
-        );
-        for (i, line) in lines.iter().enumerate() {
-            self.mercury_centered(
-                scene,
-                detail,
-                cx,
-                top + self.px(26.0 + i as f32 * 19.0),
-                line,
-            );
-        }
-        let extra = lines.len().saturating_sub(1) as f32 * self.px(19.0);
-        let status = if earned() {
-            label()
-        } else {
-            "The first edition of nus.".into()
-        };
-        self.mercury_centered(scene, detail, cx, top + self.px(45.0) + extra, &status);
-        let available = earned() || can_claim();
-        let button = Rect::new(
-            cx - self.px(84.0),
-            top + self.px(68.0) + extra,
-            self.px(168.0),
-            self.px(40.0),
-        );
-        let text = if earned() {
-            "Replay Mercury".into()
-        } else if available {
-            "Claim Mercury".into()
-        } else {
-            label()
-        };
-        if available {
-            let ink = self.theme.ink;
-            let hot = button.contains(self.mouse.0, self.mouse.1);
-            let shadow = self.px(if hot { 4.0 } else { 3.0 });
-            scene.rect(
-                Rect::new(button.x + shadow, button.y + shadow, button.w, button.h),
-                ink,
-            );
-            scene.rect(
-                button,
-                if hot {
-                    self.theme.tint
-                } else {
-                    self.theme.paper
-                },
-            );
-            scene.outline(button, self.px(nus_render::theme::metric::STRUCTURE), ink);
-            let style = Style {
-                color: ink,
-                ..self.label_strong()
-            };
-            self.mercury_centered(
-                scene,
-                style,
-                cx,
-                button.y + button.h * 0.5 + self.px(4.0),
-                &text,
-            );
-            self.settings_hits
-                .push((button.intersect(&clip), crate::settings::Hit::Mercury));
-        } else {
-            self.mercury_centered(scene, detail, cx, button.y + self.px(25.0), &text);
-        }
-        scene.layer(outer);
     }
 
     pub(crate) fn draw_mercury(&mut self, scene: &mut Scene) -> bool {
@@ -687,36 +477,5 @@ mod tests {
                 assert!(l.button.y > l.title + 53.0 * l.scale);
             }
         }
-    }
-    #[test]
-    fn first_limit_closes_permanently_even_after_downgrade() {
-        for (at, version) in [(CUTOFF - 1, "1.0.0"), (CUTOFF, "0.9.9")] {
-            let dir = tempfile::tempdir().unwrap();
-            let path = dir.path().join("closed.json");
-            record_closure(&path, CUTOFF - 2, "0.9.9").unwrap();
-            assert!(!path.exists());
-            record_closure(&path, at, version).unwrap();
-            let receipt = std::fs::read(&path).unwrap();
-            record_closure(&path, CUTOFF - 2, "0.9.9").unwrap();
-            assert_eq!(std::fs::read(path).unwrap(), receipt);
-        }
-    }
-    #[test]
-    fn claim_window_and_permanent_entitlement() {
-        assert_eq!(date(CUTOFF), "2027-01-01");
-        assert!(eligible(CUTOFF - 1, "0.9.9"));
-        assert!(!eligible(CUTOFF - 1, "1.0.0"));
-        assert!(!eligible(CUTOFF, "1.0.0"));
-        assert!(!eligible(CUTOFF - 1, "1.0.1"));
-        assert!(eligible(CUTOFF - 1, "0.0.1-preview.12"));
-        assert!(!eligible(CUTOFF - 1, "nonsense"));
-        let claim = Claim {
-            claimed_at: CUTOFF - 1,
-            version: "0.9.9".into(),
-        };
-        assert!(
-            eligible(claim.claimed_at, &claim.version),
-            "future current version never revokes the original receipt"
-        );
     }
 }

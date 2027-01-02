@@ -653,6 +653,7 @@ fn missing_parent_or_damaged_delivery_cannot_advance_or_rotate_then_retry_comple
         || panic!("incomplete history cannot authorize rotation"),
     );
     assert!(!changed && !failure.errors.is_empty());
+    assert!(f.manifests(&p.key).is_empty());
     assert_eq!(current(b, &id), before);
     out_of_order.write(&id, &sha256(&middle), &middle).unwrap();
     let r = run(b, &folder, &p.key);
@@ -671,6 +672,64 @@ fn missing_parent_or_damaged_delivery_cannot_advance_or_rotate_then_retry_comple
     enable(&cold.a, &p.key);
     assert!(!run(&cold.a, &corrupted, &p.key).errors.is_empty());
     assert!(cold.a.home.list().unwrap().is_empty());
+    assert!(Folder { root: corrupted }.manifests(&p.key).is_empty());
+}
+
+#[test]
+fn standalone_notes_require_enrollment_a_complete_archive_and_a_dedicated_folder() {
+    let p = Pair::new();
+    let id = create(&p.a);
+    let bytes = current(&p.a, &id);
+    let hash = sha256(&bytes);
+    let store = Store::new(&p.carrier, &p.key);
+    let folder = Folder {
+        root: p.carrier.clone(),
+    };
+    fs::write(p.b.profile.join("me.json"), b"{}").unwrap();
+    let blocked = |key: &[u8; 32]| {
+        let report = run(&p.b, &p.carrier, key);
+        assert!(
+            !report.errors.is_empty() && report.pushed.is_empty(),
+            "{report:?}"
+        );
+        assert!(folder.manifests(key).is_empty());
+        assert!(p.b.home.list().unwrap().is_empty());
+    };
+    store.write(&id, &hash, &bytes).unwrap();
+    enable(&p.b, &p.key);
+    blocked(&p.key); // A delivered revision is not a catalog.
+    let catalog = serde_json::json!({"version":1,"homes":[p.a.home.id],"notes":{
+        (id.clone()):{"tips":[hash],"boundaries":[]}}});
+    store
+        .write_catalog(
+            &model::new_id().unwrap(),
+            &serde_json::to_vec(&catalog).unwrap(),
+        )
+        .unwrap();
+
+    // A Notes archive cannot authorize ordinary profile creation or joining.
+    assert!(nus_sync::enrollment::has_profile(&p.carrier).is_err());
+    assert!(nus_sync::enrollment::preview(&p.carrier, &p.key, false, false).is_err());
+    assert!(folder.checked_manifests(&p.key, "one").is_err());
+    let wrong = nus_sync::new_key();
+    enable(&p.b, &wrong);
+    blocked(&wrong);
+    blocked(&p.key);
+    enable(&p.b, &p.key);
+    for name in ["unrelated.txt", ".incoming.icloud"] {
+        let path = p.carrier.join(name);
+        fs::write(&path, "keep").unwrap();
+        blocked(&p.key);
+        fs::remove_file(path).unwrap();
+    }
+    let waiting = p.carrier.join("0000000000000000");
+    fs::create_dir(&waiting).unwrap();
+    blocked(&p.key);
+    fs::remove_dir(waiting).unwrap();
+
+    sync(&p.b, &p);
+    assert_eq!(current(&p.b, &id), bytes);
+    assert_eq!(folder.manifests(&p.key).len(), 1);
 }
 
 #[test]

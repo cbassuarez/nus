@@ -668,11 +668,7 @@ impl App {
         if let Hit::AllowOnce(id) | Hit::AllowSession(id)=hit {
             let cfg=&self.behavior.menu_drawer;
             if cfg.names && cfg.sections().iter().any(|s|s.module==Module::Work && s.density!=Density::Hidden) && agent_pings::can_allow() {
-                if matches!(hit,Hit::AllowOnce(_)) {
-                    agent_pings::decide(id,true);
-                } else if agent_pings::has_session(id) {
-                    agent_pings::allow_session(id);
-                }
+                agent_pings::allow(id, matches!(hit,Hit::AllowSession(_)), &mut self.sound);
             }
             self.menu_drawer_frame();
         } else {
@@ -686,7 +682,7 @@ impl App {
                 if agent_pings::session_allowed(id) { agent_pings::revoke_session(id); }
                 self.menu_drawer_frame();
             },
-            Hit::Decline(id)=>{agent_pings::decide(id,false);self.menu_drawer_frame();},
+            Hit::Decline(id)=>{agent_pings::decline(id);self.menu_drawer_frame();},
             Hit::DismissPing(id)=>{agent_pings::dismiss(id);self.menu_drawer_frame();},
             Hit::Close=>self.hide_menu_drawer(true),
             Hit::Download(action)=>{self.download_action(action);self.menu_drawer_frame();},

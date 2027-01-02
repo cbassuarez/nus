@@ -1,0 +1,53 @@
+# Only a temporary profile and one local fixture. No external navigation.
+wait 250
+tab {fixture}/child-tab.html?start
+wait 1300
+settingsat 2
+wait 250
+shot existing
+settingclick Start(Menu(Destination))
+wait 250
+settingseek Then(Layout)
+settingclick Then(Layout)
+wait 200
+settingseek SetLaunchTabs
+settingclick SetLaunchTabs
+wait 240
+assertchoice Then(Layout)
+assertchoice StartupLayout(0)
+settingsbounds
+shot saved
+settingclick Start(Route(Tab))
+wait 180
+settingclick Start(Play)
+wait 1200
+asserttabs 2
+assertnoshells
+shot tab-layout
+settingseek ClearLaunchTabs
+settingclick ClearLaunchTabs
+wait 250
+assertchoice Then(Prompt)
+asserttabs 2
+assertnoshells
+settingclick Start(Route(Home))
+wait 150
+settingclick Start(Menu(Background))
+wait 200
+settingseek HomeLook(Plate)
+settingclick HomeLook(Plate)
+wait 350
+assertchoice HomeLook(Plate)
+settingsbounds
+shot plate
+settingclick Start(Route(Launch))
+wait 180
+settingseek Start(Menu(Placement))
+settingclick Start(Menu(Placement))
+wait 210
+settingseek WindowStart(Maximized)
+settingclick WindowStart(Maximized)
+wait 200
+assertchoice WindowStart(Maximized)
+settingsbounds
+shot maximized

@@ -511,7 +511,23 @@ pub fn sync(
     busy: &HashSet<String>,
 ) -> Report {
     let carriers: Vec<_> = roots.iter().map(|(_, c)| *c).collect();
-    let mut rep = nus_sync::exchange(profile, device, key, session, &carriers);
+    // Before a legacy Notes-only destination can carry profile files, prove
+    // that the enrolled key opens its entire history, without local repairs.
+    let verify = |store: &Store<'_>| -> Result<()> {
+        if Enrollment::active(profile, key)?.is_none() {
+            return Err("This destination contains Notes history. Enable Notes sync first.".into());
+        }
+        let catalog = combine(&[store.catalogs().msg()?])?;
+        if catalog.notes.is_empty() {
+            return Err("Waiting for a saved Notes catalog.".into());
+        }
+        for (id, refs) in &catalog.notes {
+            Graph::walk(id, refs, false, |hash| store.read(id, hash).msg())?;
+        }
+        Ok(())
+    };
+    let mut rep =
+        nus_sync::exchange_with_notes(profile, device, key, session, &carriers, Some(&verify));
     if rep.errors.is_empty() {
         if let Err(e) = exchange(profile, key, roots, busy, &mut rep, true) {
             rep.errors.push(format!("Notes sync · {e}"));
@@ -591,8 +607,9 @@ pub fn rotate(
     let new_stores: Vec<_> = roots.iter().map(|(p, _)| Store::new(p, new)).collect();
     let mut original = Vec::new();
     let mut enrollment = None;
-    let (mut rep, changed) =
-        nus_sync::rotate_with_save(profile, device, old, new, session, roots, || {
+    let mut staged = Vec::new();
+    let (mut rep, state) =
+        nus_sync::rotate_checked(profile, device, old, new, session, roots, || {
             // The profile exchange has completed all pulls. Include local
             // unsynced commits and forks when this device is enrolled.
             exchange(
@@ -604,7 +621,11 @@ pub fn rotate(
                 false,
             )?;
             original = snapshot(&old_stores)?;
+            if snapshot(&new_stores)?.iter().any(|s| !s.is_empty()) {
+                return Err("Choose an unused key for Notes rotation.".into());
+            }
             rekey(&old_stores, &new_stores, &original)?;
+            staged = snapshot(&new_stores)?;
             for (_, carrier) in roots {
                 carrier.after().msg()?;
             }
@@ -618,10 +639,30 @@ pub fn rotate(
             }
             save()
         });
-    if let Some(mut e) = enrollment {
+    let changed = state == nus_sync::KeyState::Replacement;
+    // If persistence is ambiguous, either generation may be current on
+    // restart. Retain both keys in the enrollment and both verified copies.
+    if let Some(mut e) = enrollment.filter(|_| state != nus_sync::KeyState::Unconfirmed) {
         e.keys = Hashes::from([sha256(if changed { new } else { old })]);
         if let Err(err) = e.save(profile) {
             rep.errors.push(format!("Notes enrollment · {err}"));
+        }
+    }
+    if state == nus_sync::KeyState::Original {
+        for ((store, pending), (_, carrier)) in new_stores.iter().zip(staged).zip(roots) {
+            if pending.is_empty() {
+                continue;
+            }
+            let undo = || -> Result<()> {
+                if store.catalogs().msg()? != pending {
+                    return Err("Staged Notes changed. Copies retained for recovery.".into());
+                }
+                store.retire().msg()?;
+                carrier.after().msg()
+            };
+            if let Err(e) = undo() {
+                rep.errors.push(format!("Notes rotation rollback · {e}"));
+            }
         }
     }
     if changed {

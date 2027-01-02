@@ -15,6 +15,7 @@
 //!   nus sync conflicts [diff <n> | keep <n> mine|theirs]
 //!   nus sync restore <file> [--at 3h|2d|2026-10-01|2026-10-01T14:30]
 //!   nus sync forge github [--gh]
+//!   nus sync forge github-existing <owner/repository>
 
 use std::io::{BufRead, IsTerminal, Write};
 use std::process::ExitCode;
@@ -120,6 +121,29 @@ pub fn run(args: &[String]) -> Option<ExitCode> {
     let rest = &args[1..];
     Some(match verb {
         "pair" => pair(rest),
+        "join" => {
+            let ui = Ui::new();
+            let result = sync(json!({"do":"join", "key":rest.join(" ")})).and_then(|v| {
+                if v.get("job").is_some() {
+                    wait_job(
+                        &ui,
+                        "1",
+                        "Join",
+                        "Checking the destination",
+                        Duration::from_secs(180),
+                    )
+                } else {
+                    Ok(v)
+                }
+            });
+            match result {
+                Ok(_) => {
+                    println!("Profile key saved. Run nus sync status to check delivery.");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => fail(&ui, &e),
+            }
+        }
         "key" if flag(rest, "--paper") => paper(rest),
         "devices" => devices(),
         "notes" => {
@@ -456,7 +480,10 @@ fn devices() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     for (k, d) in list.iter().enumerate() {
-        let name = d["device"].as_str().unwrap_or("?");
+        let mut name = d["device"].as_str().unwrap_or("?").to_string();
+        if let Some(tag) = d["tag"].as_str() {
+            name.push_str(&format!(" {} {tag}", ui.g().dot));
+        }
         let nus = d["nus"]
             .as_str()
             .filter(|s| !s.is_empty())
@@ -473,7 +500,7 @@ fn devices() -> ExitCode {
             ui.g().dot,
             d["files"].as_u64().unwrap_or(0)
         );
-        ui.row(&format!("{:02}", k + 1), name, &detail, &ui.ok(), "");
+        ui.row(&format!("{:02}", k + 1), &name, &detail, &ui.ok(), "");
     }
     ExitCode::SUCCESS
 }
@@ -759,13 +786,43 @@ fn restore(args: &[String]) -> ExitCode {
 
 // --- forge -------------------------------------------------------------------------
 
+// A distinct subcommand and RPC keep older clients and desktops from
+// interpreting an explicit destination as a default GitHub sign-in.
+fn forge_request(args: &[String]) -> Option<Value> {
+    match args {
+        [kind] if kind == "github" => Some(json!({"do":"forge","gh":false})),
+        [a, b] if (a == "github" && b == "--gh") || (a == "--gh" && b == "github") => {
+            Some(json!({"do":"forge","gh":true}))
+        }
+        [kind, repo] if kind == "github-existing" => {
+            let (owner, name) = repo.split_once('/')?;
+            if owner.is_empty()
+                || name.is_empty()
+                || name.contains('/')
+                || repo.chars().any(|c| c.is_control() || c.is_whitespace())
+            {
+                return None;
+            }
+            Some(json!({"do":"forge-existing-github","repo":repo}))
+        }
+        _ => None,
+    }
+}
+
 fn forge(args: &[String]) -> ExitCode {
     let ui = Ui::new();
-    if words(args).first().copied() != Some("github") {
-        return fail(&ui, "nus sync forge github [--gh]");
-    }
+    let Some(request) = forge_request(args) else {
+        return fail(
+            &ui,
+            "nus sync forge github [--gh] or nus sync forge github-existing OWNER/REPO",
+        );
+    };
+    let selected = request
+        .get("repo")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
     let start = Instant::now();
-    match sync(json!({ "do": "forge", "gh": flag(args, "--gh") })) {
+    match sync(request) {
         Ok(_) => {}
         Err(e) if e == "no-client" => return fail(
             &ui,
@@ -776,7 +833,7 @@ fn forge(args: &[String]) -> ExitCode {
     let mut shown = false;
     let mut i = 0;
     loop {
-        let v = match sync(json!({ "do": "forge-status" })) {
+        let v = match sync(json!({ "do": "forge-status", "repo": selected })) {
             Ok(v) => v,
             Err(e) => return fail(&ui, &e),
         };
@@ -785,6 +842,9 @@ fn forge(args: &[String]) -> ExitCode {
                 shown = true;
                 if ui.tty {
                     print!("\r\x1b[2K");
+                }
+                if let Some(repo) = &selected {
+                    println!("  Connect to the private GitHub repository {repo}");
                 }
                 println!(
                     "  Open {} and enter",
@@ -821,6 +881,9 @@ fn forge(args: &[String]) -> ExitCode {
                     print!("\r");
                     let doing = match phase {
                         "verifying" => "signing in",
+                        "making" if selected.is_some() => {
+                            "checking the selected private repository"
+                        }
                         "making" => "finding nus-profile, or making it",
                         "code" => "waiting for the code to be entered",
                         _ => "starting",
@@ -840,6 +903,33 @@ fn forge(args: &[String]) -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selected_repository_never_starts_default_sign_in() {
+        let request =
+            |args: &[&str]| forge_request(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert_eq!(
+            request(&["github-existing", "me/desk"]),
+            Some(json!({"do":"forge-existing-github","repo":"me/desk"}))
+        );
+        assert_eq!(request(&["github"]), Some(json!({"do":"forge","gh":false})));
+        assert_eq!(
+            request(&["github", "--gh"]),
+            Some(json!({"do":"forge","gh":true}))
+        );
+        for args in [
+            &["github-existing"][..],
+            &["github-existing", "me/desk", "--gh"],
+            &["github-existing", "me/desk/more"],
+            &["github-existing", "me/"],
+            &["github-existing", "me/test\n"],
+            &["github", "--repo", "me/desk"],
+            &["github", "me/desk"],
+            &["github-existing", "--gh"],
+        ] {
+            assert_eq!(request(args), None);
+        }
+    }
 
     #[test]
     fn diffs_show_what_each_side_has() {

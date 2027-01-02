@@ -1,192 +1,187 @@
-# Sync
+# Profile sync and recovery
 
-Settled 2026-09-17. The profile on more than one device, with no account,
-no server of ours, and nothing readable in flight or at rest anywhere but
-your machines. `crates/sync` is the core; `spikes/composite/src/syncui.rs`
-is the app's side; `nus sync …` is the CLI.
+Open **Settings → Sync**. NUS works offline without an account. Leave the
+destinations empty for a local profile. **Local recovery** works independently
+of sync.
 
-## The shape
+## Connect a profile
 
-**A key you copy.** 32 random bytes, made once on the first device (SETTINGS
-· SYNC · MAKE ONE, or `nus sync key`), shown as a word — `nus5-xxxx-xxxx-…`,
-lowercase base32 in groups of four — that you paste on the next device
-(JOIN WITH A KEY, or `nus sync join <word>`). It lives in
-`profile/sync/key`, 0600 where the OS has modes. Nothing derives it from a
-password, nothing stores it anywhere else, and forgetting it on a device
-(FORGET) just makes that device stop taking part. Two devices with the same
-key are the same person.
+1. Choose **Create or join**. Pick **Folder** for an existing, dedicated
+   directory outside the profile, or **Git** for a private repository.
+   A shared drive, a USB drive or a folder your cloud client already moves
+   can carry encrypted copies. Each computer chooses its own local path.
+2. On the first computer, choose **Create → Review**. Check the exact
+   destination and data categories, then choose **Start sync**. You can
+   connect both a folder and a repository under **Destinations**.
+3. Save **Recovery words → Show words** somewhere private. These 24 words
+   encode your sync key. Anyone with the words and a copy can read it.
+4. On the next computer, connect to the same destination. Sign in to the
+   repository there if needed. Choose **Pair**. On the original computer
+   choose **Add a device**. Enter the displayed code and address together
+   on the new computer. Confirm the request on the original computer with
+   **Allow once**. If the original computer is unavailable, choose
+   **Recovery words** on the new computer instead.
+5. Choose **Review** and check the destination, device count and file count.
+   **Join & sync** prefers the incoming profile identity, avatar and shared
+   settings on first join. Replaced local versions are kept. If a shared
+   folder is still downloading, wait for the original profile to appear.
 
-**Carriers you already have.** Two, either or both, set in SETTINGS · SYNC
-or by `nus sync folder <path>` / `nus sync git <remote>`:
+Pairing transfers the key over the local network. Ongoing sync uses your
+chosen destinations. Each invitation works once and expires in three
+minutes. The QR code contains the invitation. A device gets a stable local
+ID independent of its name. **Show devices** lists published profiles,
+including older name-based records. The short ID beside each new device
+helps distinguish computers with the same name. The publication time says when a
+device last wrote its record. It cannot confirm another computer saw your
+latest edit.
 
-- **A folder** your OS or Syncthing already moves — iCloud Drive, OneDrive,
-  Dropbox, a USB stick, a network share. nus writes sealed files there and
-  reads what the other device wrote; the moving is somebody else's job.
-- **A git remote**, private. A clone lives under `profile/sync/git`;
-  `pull --rebase` before, `add · commit · push` after. Same files, with
-  history for free.
-- **A forge** (2026-09-19): the git remote made for you. On the profile
-  card — the avatar in the footer, or PROFILE · HOW IT LIVES, or SYNC ·
-  SIGN IN TO A FORGE — pick GitHub, Forgejo, Gitea or GitLab. GitHub signs
-  in from the card by the device flow (a code to enter on
-  github.com/login/device) when nus has an app id (`NUS_GITHUB_CLIENT_ID`
-  at build or run time), else with a token of repo scope; the others take
-  the instance's address and a token. nus asks who the token is, finds
-  `nus-profile` or makes it, private, and points the git carrier at its
-  https url. The token lives in `profile/sync/forge.token` (0600 where
-  modes exist), goes to the forge as an `Authorization` header on each
-  git command (`-c http.extraheader`), and is never in a url, in git's
-  config, or on the carrier; `profile/sync/forge.json` remembers the forge,
-  the login and the repo. FORGET THE FORGE drops both and clears the remote;
-  the repo stays yours to delete. The web calls go through `curl`.
+## Choose what travels
 
-**Only ciphertext leaves.** Every file is sealed with XChaCha20-Poly1305
-under the key, the file's relative path as associated data so a blob cannot
-be moved to another slot. The blob is `NUS1` · 24-byte nonce · ciphertext.
-The manifest (device, clock, per-file hash · mtime · size) is sealed the
-same way. Names on the carrier are hashes of the key and the label, so a
-stranger holding the folder sees neither your hostnames nor which files
-exist — only a count and some sizes.
+Shared data includes your name and avatar, portable settings, themes,
+surfaces, layouts, saved folders and container definitions. Your app icon
+choice and [Mercury eligibility](UPDATES_AND_MERCURY.md#mercury) also travel.
+A new 0.x receipt keeps only the version. Sync preserves a previous manual
+claim when another device supplies a new receipt. Review **What travels**
+on each device.
 
-**Ordinary profile files.** A newer file replaces the local
-version only after its size and content match the manifest. The local copy
-is kept beside it as `<file>.<device>.lost`, with a number added for repeat
-conflicts. Private copies are sealed for the backup path so they can be
-opened there. If a local file changed during download, sync defers that file
-and reports the error. Memory merges the two sets of lines.
+| Control | Includes |
+| --- | --- |
+| **Personal data & rules** | Assistant memory, saved reading and article copies, legacy notes, site preferences, blocklist, port labels and executable rules. Off for new profiles. Existing connected profiles keep their previous sharing policy. Enable only for a profile you trust. |
+| **Open tabs** | Restorable tabs and layouts when both devices allow them. Receiving a session leaves current windows open. |
+| **Personal Notes & History** | Saved personal revisions, inline sources, conflicts and trash. Enable per device and key. Use **History** in Notes for independent edits. [Notes history](NOTES_HISTORY_SYNC.md) |
 
-Two edits from one device inside the same second get successive writer
-times. Ties between devices use a deterministic content hash order. The
-reading library and legacy Notes use the writers' own locks. A busy writer
-keeps its place and sync retries on a later run.
+Turning a category off leaves earlier copies in place. Drafts, project notes,
+cookies, passwords, downloads, terminal output and running processes stay
+local. Devices keep their own destinations, schedule, sharing choices,
+assistant executable paths and context permissions. Assistant model and
+effort preferences travel.
 
-**What travels.** The shared parts of `settings.json`, `me.json` (name, face
-and first day), `mercury.json`, `rules.luau`, `folders.json`, `ports.json`,
-`memory.md`, `sites.json`, `containers.json`, `blocklist.txt`, `avatar.png`,
-and files in `layouts/`, `themes/` and `surfaces/`. Temporary files, writer
-locks and conflict backups stay local.
+## Git access
 
-- Each device keeps its own name, folder path, Git remote, automatic schedule,
-  quit setting and session opt-in. Restoring settings also preserves them.
-- Open tabs and their layout travel only when both devices have session sync
-  enabled. The default is off. Shell screen text, running commands, shell
-  working directories and handles to local processes stay on that device.
-  A received session is available for restore without closing current tabs.
-- Legacy personal Markdown notes are sealed like `memory.md`. A migrated
-  original stays retired if another device still offers the same bytes.
-- Turn on **Personal Notes & History** on each participating device for
-  [saved personal revisions](NOTES_HISTORY_SYNC.md), including inline sources,
-  conflicts and trash. The choice is local to the device and sync key.
-  Update all participants before sharing compact history. New catalogs
-  use version 2. Older published snapshots remain readable on this build.
-  Ancestry determines which edits follow each other. Open **History** in
-  Notes to choose between independent edits. Drafts stay on the originating
-  device. Folder notes stay with their project.
-- Saved reading records and their immutable article objects travel. Local
-  article snapshots remain readable in the profile. Removal leaves existing
-  snapshots and carrier history intact. See
-  [reading-library compatibility](READING_LIBRARY_REPAIR.md).
+**Private Git → Git remote** accepts an SSH or HTTPS clone address or a
+local repository path. Choose a dedicated private repository and configure
+system Git access first. Keep credentials out of the URL. NUS cannot verify
+the visibility of an arbitrary remote. It checks the checkout, branch and
+fetch and push destinations before publishing. Switching repositories
+leaves pending commits in their original checkout.
 
-**Joining a profile.** For at least 32 independent new files, folder and Git
-carriers can overlap up to four transfers. This covers small themes, layouts,
-surfaces and reading metadata up to 1 MiB each. Existing files, merges,
-private records, large objects and ambiguous filenames follow the serial
-path. Each worker checks the sealed payload against the manifest, installs
-the file without replacing a racing local creation and separately seals
-the receiver's copy. The coordinator publishes only successful writes on
-each carrier after the library directory flush. A failed flush is retried
-even if all the files are already present.
+Choose GitHub, GitLab, Forgejo or Gitea. The guided flow checks the account's
+private `nus-profile` repository. Only **Create** can request a new repository
+on a supported host. **Join** requires access to the existing one. After
+authorization, pair with the first device or enter the recovery words to
+unlock the profile. **Git in your shells** is optional and changes
+the global Git credential helper for that host.
 
-**What a quiet sync does.** It lists the manifests once per carrier, reads
-and hashes local files, and skips unchanged blobs and manifests. The time
-shown by `nus sync devices` is the last publication, including build changes.
-A failed upload is left out of that carrier's update for retry. A Git push
-that failed after commit is retried even without another edit. Rotation
-verifies the shared Notes history under the new key on each carrier and
-checks the saved key locally before retiring old copies. Pair other devices
-again and explicitly enable Notes on each participating device. Git history
-and provider backups can still contain old encrypted data.
+To sign in with [NUS Sync](https://github.com/apps/nus-sync), choose
+**Sign In**, open GitHub in your browser and enter the code. Leave the NUS card open. On a new profile, if the
+repository is missing, use **New Repo** to create the private `nus-profile`
+repository on GitHub. Choose **Manage Access** and **Only select
+repositories**. Select just that repository, then choose **Retry** in NUS. The app needs
+**Contents → Read and write**.
+[GitHub repository permissions](https://docs.github.com/en/apps/creating-github-apps/registering-a-github-app/choosing-permissions-for-a-github-app)
 
-## When
+To use a separate private repository you own, grant the GitHub App access
+to that repository and run `nus sync forge github-existing OWNER/REPO`.
+Use the exact account and repository names shown on GitHub. NUS checks
+the owner, privacy, write access and clone URL before saving the sign-in.
+This command requires the GitHub App. It never creates a repository or
+falls back to `nus-profile`. The guided setup still uses `nus-profile`.
 
-- **Every N minutes** (EVERY: ON DEMAND · 5 · 10 (default) · 30), on a
-  worker thread; the first run thirty seconds after launch.
-- **At quit** (AT QUIT · SYNC, default on), waited on for up to eight
-  seconds so the last edit lands.
-- **On demand**: NOW in settings, the palette's `sync` rows, `nus sync`.
+For a build with browser sign-in, enable device flow and set
+`NUS_GITHUB_APP_CLIENT_ID` to the public client ID at build time or in the
+environment of the running app. Set `NUS_GITHUB_APP_SLUG` to the app's
+public URL slug to offer its installation page directly. Otherwise Manage
+Access opens GitHub's installed apps. Release builds read both from the
+corresponding Actions variables. Without a client ID, the card offers a
+local sign-in, a repository token or a Git remote. NUS requests
+expiring user access and stores the renewal credential in the device vault.
+[GitHub device flow](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/generating-a-user-access-token-for-a-github-app) · [Token renewal](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/refreshing-user-access-tokens)
 
-A pull refreshes the affected settings, profile card, rules, folders, Notes
-index or reading library. A notice reports incoming files, outgoing files,
-kept copies or the first error. An unchanged exchange stays quiet.
+The legacy `NUS_GITHUB_CLIENT_ID` OAuth fallback requests broader `repo`
+access. The GitHub App ID takes precedence.
 
-## The CLI
+## Changes, conflicts and disconnecting
 
-```
-nus sync              # exchange now
-nus sync key          # make (or show) this device's key
-nus sync join <key>   # take a key from another device and exchange
-nus sync status       # key · carriers · last run
-nus sync notes        # local opt-in and number of notes needing review
-nus sync notes on     # include saved personal versions and sync now
-nus sync notes off    # stop here and keep existing copies
-nus sync folder <p>   # set the folder carrier ("" clears)
-nus sync git <remote> # set the git carrier ("" clears)
+**Check for changes** defaults to 10 minutes. Automatic mode also groups
+detected edits for a few seconds and checks on return after time away.
+**Manual** disables automatic checks and quit sync. **Sync now** requests
+an exchange. With **Sync when quitting** enabled in automatic mode, NUS
+waits up to eight seconds. Reconnect missing drives or retry a failed Git
+push using the original destination.
 
-nus sync pair                       # offer this device's key (a new one on a first device)
-nus sync pair <code> --to <addr>    # take it on the other device
-nus sync pair … --discover          # find each other by broadcast (home networks)
-nus sync pair --qr                  # the other device's command as a QR code, too
-nus sync key --paper                # the key as 24 words, to write down (a terminal only)
-nus sync join <24 words>            # take it back from paper
-nus sync devices                    # each device, its last publication and its nus version
-nus sync rotate                     # a new key; other devices pair again
+NUS merges independent changes to settings using the previous verified
+revision. Ordinary files use writer times and deterministic tie breaking.
+Replaced versions are kept beside the file with a `.lost` suffix. Deleting
+a theme, surface or layout retires the published revision. An unavailable
+parent directory defers deletion. Assistant memory merges by line.
+
+- **Disconnect** removes one destination. **This device only** or **Keep it here** disconnects both and keeps the key. **Forget** also removes
+  the sync key here. **Sign out** removes the saved Git account.
+- **Replace key** stages and verifies replacement copies before retiring
+  old records. Keep all destinations available and resolve any reported
+  pending work. Record the new recovery words, pair remaining devices
+  again and review Notes sharing. Revoke lost devices' storage access
+  separately. Earlier downloads, Git history and provider backups can
+  still be read with their original key.
+
+Files and manifests use XChaCha20-Poly1305 with a random 256-bit sync key.
+Storage providers can observe account identity, sizes, timing and activity.
+The [local vault](LOCAL_SECURITY.md) protects selected records including
+sync keys and Git tokens. Ordinary settings and saved articles remain
+readable locally. A provider password reset cannot recover the sync key.
+
+## Local recovery
+
+- **Save snapshot** captures a version on this computer. **Automatic snapshots** checks every 15 minutes while NUS runs and retains up to ten
+  verified versions when content changes. **Browse** previews a version.
+  Local snapshots depend on this device's vault.
+- **Portable backup → Export** generates separate 24-word backup credentials.
+  Keep the words away from the file. Store the verified backup on another
+  disk to protect against drive loss.
+- **Restore as copy** opens a portable backup using its own words. Preview
+  the contents and choose a folder. Restoring either kind of copy creates
+  `Recovered NUS/profile` and leaves the active profile untouched.
+
+Recovery copies can include saved reading, memory and saved personal Notes
+history even when excluded from sync. They include identity, appearance and
+folders. Rules and layouts are saved as text for review. Credentials,
+browser sessions, drafts and sync connections are excluded.
+
+## CLI and verification
+
+Use the CLI for the running NUS instance. Prefer pairing or the masked
+recovery field. `nus sync key` prints the raw key, and passing a key to
+`nus sync join` can expose it in shell history. CLI offers accept a matching
+code immediately. Use `--discover` only on trusted networks for broadcast
+discovery.
+
+```sh
+nus sync status
+nus sync folder "/path/to/shared/folder"
+nus sync git "git@github.com:account/nus-profile.git"
+nus sync forge github [--gh]
+nus sync forge github-existing OWNER/REPO
+nus sync pair --qr
+nus sync pair <code> --to <address:port>
+nus sync key --paper
+nus sync devices
+nus sync notes [on|off]
+nus sync now
 nus sync conflicts [diff <n> | keep <n> mine|theirs]
-nus sync restore <file> [--at 3h|2d|2026-10-01|2026-10-01T14:30]   # git carrier
-nus sync forge github [--gh]        # a private repo as the carrier
+nus sync restore <file> [--at 3h]  # Git history
+nus sync rotate
+nus sync local
 ```
 
-The running nus does the work: the key and the forge token live in its
-vault, and pairing runs inside it, so the key never passes through the
-`nus` command, its arguments or its output — the paper key's words are the
-one exception, and only to a terminal (`--force` to print elsewhere). A
-token is never accepted as an argument (it would show in `ps`): `--gh`
-has the app read the GitHub CLI's own sign-in; without it, the device flow
-in a browser.
+From the repository root, run the core tests with loopback available.
+The [background runner](BACKGROUND_CHECKS.md) uses a disposable macOS
+profile, a folder and a local bare Git repository. It exercises review,
+publication, pairing approval over loopback, snapshot preview, portable
+export and restore, disconnect and recovery-word join. It also checks
+the desktop handler for CLI joins, including a wrong key. Hosted sign-in,
+native file pickers and cross-computer delivery need separate checks.
 
-**Pairing.** The device with the key shows a code (`41-whisper-wear`) and
-its LAN address; the other runs `nus sync pair 41-whisper-wear --to
-192.168.1.20:43211`. The code's words are a SPAKE2 password: the two
-devices agree on a secret only they hold, prove it to each other, and the
-key crosses sealed under it (XChaCha20-Poly1305). Someone watching learns
-nothing; someone guessing gets one try, and a wrong try ends the offer
-("a device answered with the wrong code; nothing was sent"). Nothing is
-announced unless asked: the offer listens only on this machine's LAN
-address, for three minutes at most, and Ctrl+C stops it at once.
-`--discover` broadcasts the code's number (never its words) on UDP 51807,
-for a home network. Receiving replaces an existing key only after a yes.
-
-## Threat model, plainly
-
-- The carrier operator (Apple, Microsoft, Dropbox, GitHub) sees encrypted
-  blobs with opaque names, their sizes, and when they change. Not the key,
-  not a file name, not a byte of the profile.
-- Someone with the folder but not the key has the same view.
-- Someone with the key has the profile. The key is the secret; copy it over
-  a channel you trust (the two devices in the same room, a password manager,
-  never a chat you don't control).
-- Pairing on a network you don't control: someone on it can try to answer
-  an offer first. They get one guess at the code's two words (about one in
-  four million), and a wrong guess ends the offer without sending anything.
-  Discovery broadcasts are opt-in and carry only the code's number and a
-  port.
-- Recover the carrier with the current key or its 24 words. If both are
-  gone, a device that can still unlock its own vault can publish the
-  revisions it holds under a new key. Losing every readable local copy
-  and the sync key makes the encrypted history unrecoverable.
-
-## Not this
-
-Not a server of ours, not an account, not a merge editor, not a backup of
-cookies or logins, not a way to share a profile with another person (though
-nothing stops two people who share a key). Arc and Dia sync through an
-account; this is the same outcome with the trust kept at home.
+```sh
+cargo test --locked -p nus-sync -- --test-threads=1
+python3 scripts/run-background.py --build tests/background/profile-sync.shot
+```

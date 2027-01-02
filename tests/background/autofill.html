@@ -1,0 +1,36 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Autofill fixture</title>
+<style>
+body { margin: 36px; background: #152135; color: #e5eeff; font: 16px system-ui }
+main { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 28px; max-width: 850px }
+form { padding: 18px; background: #1e2e49; border-radius: 12px; }
+input, textarea { display: block; box-sizing: border-box; width: 100%; margin: 8px 0 16px; padding: 10px; font: inherit }
+</style>
+<main>
+  <form id="other">
+    <label>Other account<input id="decoy" autocomplete="username"></label>
+    <label>Other password<input id="ignored" type="password" autocomplete="current-password"></label>
+  </form>
+  <form id="signin">
+    <label>Account<input id="account" autocomplete="username"></label>
+    <label>Password<input id="secret" type="password" autocomplete="current-password"></label>
+    <button>Sign in</button>
+  </form>
+  <form>
+    <label>Account first<input id="first" autocomplete="username webauthn"></label>
+    <label>Verification code<input id="otp" autocomplete="one-time-code"></label>
+  </form>
+  <form>
+    <label>New password<input id="fresh" type="password" autocomplete="new-password"></label>
+    <label>Confirm password<input id="confirmPw" type="password" autocomplete="new-password"></label>
+  </form>
+  <form id="shipping">
+    <label>Street<textarea id="street" autocomplete="shipping street-address"></textarea></label>
+    <label>City<input id="town" autocomplete="shipping address-level2"></label>
+  </form>
+</main>
+<script>
+  document.addEventListener('submit', e => e.preventDefault());
+  window.field = id => document.getElementById(id);
+</script>

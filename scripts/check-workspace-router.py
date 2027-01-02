@@ -83,7 +83,7 @@ for i,name in enumerate(['claude','codex','ollama']):
     assert result['cwd']!=str(root/('launch-'+name)), result
 assert not Path('/tmp/nus-router-unsafe').exists(), 'shell expanded a prompt'
 
-steps=['settingsat 15','wait 100','settingclick Workspace(Pairing(1))','wait 100','shot fonts','settingseek Workspace(TypeSize(1, 1))','settingclick Workspace(TypeSize(1, 1))','wait 100','settingseek Workspace(TypeLine(1, 1))','settingclick Workspace(TypeLine(1, 1))','wait 100','settingseek Workspace(Tracking(1))','settingclick Workspace(Tracking(1))','wait 100','home','homeenter','wait 500','assertfonts','shot terminal']
+steps=['settingsat 15','wait 100','settingclick Font(Pairings)','wait 120','settingseek Workspace(Pairing(1))','settingclick Workspace(Pairing(1))','wait 100','shot fonts','settingseek Workspace(TypeSize(1, 1))','settingclick Workspace(TypeSize(1, 1))','wait 100','settingseek Workspace(TypeLine(1, 1))','settingclick Workspace(TypeLine(1, 1))','wait 100','settingseek Workspace(Tracking(1))','settingclick Workspace(Tracking(1))','wait 100','home','homeenter','wait 500','assertfonts','shot terminal']
 font_profile=run('typography','\n'.join(steps),prefs)
 fp=json.loads((font_profile/'settings.json').read_text())
 assert fp['behavior']['typography']['terminal_size']==14

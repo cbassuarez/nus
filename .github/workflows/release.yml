@@ -30,6 +30,8 @@ env:
   CARGO_PROFILE_TEST_DEBUG: '0'
   # nus's GitHub sign-in (forge.rs): the app's public client ID, built in.
   # Set it under Settings › Secrets and variables › Actions › Variables.
+  NUS_GITHUB_APP_CLIENT_ID: ${{ vars.NUS_GITHUB_APP_CLIENT_ID }}
+  NUS_GITHUB_APP_SLUG: ${{ vars.NUS_GITHUB_APP_SLUG }}
   NUS_GITHUB_CLIENT_ID: ${{ vars.NUS_GITHUB_CLIENT_ID }}
 
 jobs:

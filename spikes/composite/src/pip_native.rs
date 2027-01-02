@@ -6,15 +6,22 @@ use winit::window::Window;
 /// can take focus and a click on the wallpaper activates Finder. Require
 /// a foreground application, or an explicit hide/minimize, before floating.
 #[cfg(target_os = "macos")]
-pub fn left_app() -> bool {
-    use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy, NSWorkspace};
+pub fn left_app(_window_focused: bool) -> bool {
+    use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy, NSRunningApplication, NSWorkspace};
     let Some(mtm) = objc2::MainThreadMarker::new() else { return false };
     let app = NSApplication::sharedApplication(mtm);
     if app.isHidden() { return true; }
     if app.isActive() { return false; }
     let Some(front) = NSWorkspace::sharedWorkspace().frontmostApplication() else { return false };
+    // AppKit can deactivate us before Workspace updates its foreground app.
+    if front == NSRunningApplication::currentApplication() { return false; }
     switched_app(front.activationPolicy() == NSApplicationActivationPolicy::Regular,
         front.bundleIdentifier().map(|id| id.to_string()).as_deref())
+}
+
+#[cfg(target_os = "macos")]
+pub fn app_active() -> bool {
+    objc2::MainThreadMarker::new().is_some_and(|mtm| objc2_app_kit::NSApplication::sharedApplication(mtm).isActive())
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -23,7 +30,7 @@ fn switched_app(regular: bool, bundle: Option<&str>) -> bool {
 }
 
 #[cfg(not(target_os = "macos"))]
-pub fn left_app() -> bool { true }
+pub fn left_app(window_focused: bool) -> bool { !window_focused }
 
 #[cfg(test)]
 #[test]

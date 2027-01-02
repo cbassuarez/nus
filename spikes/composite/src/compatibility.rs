@@ -24,7 +24,10 @@ pub fn start() -> io::Result<Guard> {
     {
         guard.recover(&id, &expected)?;
     }
-    if let Some(generation) = guard.open(&expected)? {
+    let checkpoint = guard.open(&expected)?;
+    let previous = checkpoint.as_ref().map(|id| root.join("generations").join(id).join("profile"));
+    crate::mercury::observe_installation(previous.as_deref());
+    if let Some(generation) = checkpoint {
         crate::update_install::record_generation(&generation)?;
         tracing::info!("Saved pre-upgrade profile generation {generation}");
     }

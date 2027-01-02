@@ -1753,6 +1753,7 @@ const CARRY: &[&str] = &[
     "rules.luau",
     "me.json",
     "avatar.png",
+    "mercury.json",
     "themes",
     "layouts",
     "surfaces",
@@ -1768,28 +1769,84 @@ const CARRY: &[&str] = &[
     "assistants.json",
 ];
 
-/// Copy `from` into `to` without replacing anything there; returns how
-/// many files were copied. Links are not followed.
-fn carry_tree(from: &Path, to: &Path) -> std::io::Result<usize> {
-    let meta = std::fs::symlink_metadata(from)?;
-    if meta.file_type().is_symlink() {
+/// Copy only the requested channel preferences. A new channel needs its
+/// own explicit sync choices, even on the same computer.
+fn carry_profile(from: &Path, to: &Path) -> std::io::Result<usize> {
+    for path in [from, to] {
+        if path.symlink_metadata().is_ok_and(|m| is_link(&m)) {
+            return Err(std::io::Error::other("Cannot carry a linked profile"));
+        }
+    }
+    let mut copied = 0;
+    for name in CARRY {
+        let source = from.join(name);
+        if source.try_exists()? {
+            copied += carry_tree(&source, &to.join(name), *name == "settings.json")?;
+        }
+    }
+    Ok(copied)
+}
+
+/// Skip links and existing files. Only top-level settings are filtered.
+fn carry_tree(from: &Path, to: &Path, settings: bool) -> std::io::Result<usize> {
+    let meta = from.symlink_metadata()?;
+    if is_link(&meta) || (!meta.is_dir() && !meta.is_file()) {
         return Ok(0);
     }
+    if let Ok(dest) = to.symlink_metadata() {
+        if is_link(&dest) || !dest.is_dir() || !meta.is_dir() {
+            return Ok(0);
+        }
+    }
     if meta.is_dir() {
+        if settings {
+            return Err(std::io::Error::other("Expected a settings file"));
+        }
         std::fs::create_dir_all(to)?;
         let mut n = 0;
-        for e in std::fs::read_dir(from)?.flatten() {
-            n += carry_tree(&e.path(), &to.join(e.file_name()))?;
+        for item in std::fs::read_dir(from)? {
+            let item = item?;
+            n += carry_tree(&item.path(), &to.join(item.file_name()), false)?;
         }
         return Ok(n);
     }
-    if to.exists() {
-        return Ok(0);
-    }
+    let filtered = if settings {
+        let mut prefs: Value = serde_json::from_reader(std::fs::File::open(from)?)?;
+        if !prefs.is_object() {
+            return Err(std::io::Error::other("Invalid settings"));
+        }
+        if let Some(behavior) = prefs.get_mut("behavior").and_then(Value::as_object_mut) {
+            behavior.retain(|name, _| !name.starts_with("sync_"));
+        }
+        Some(serde_json::to_vec_pretty(&prefs)?)
+    } else {
+        None
+    };
     if let Some(dir) = to.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    std::fs::copy(from, to)?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut dest = match opts.open(to) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Ok(0),
+        Err(e) => return Err(e),
+    };
+    let result = if let Some(bytes) = filtered {
+        dest.write_all(&bytes)
+    } else {
+        std::fs::File::open(from).and_then(|mut src| std::io::copy(&mut src, &mut dest).map(|_| ()))
+    };
+    if let Err(e) = result {
+        drop(dest);
+        let _ = std::fs::remove_file(to);
+        return Err(e);
+    }
     Ok(1)
 }
 
@@ -1927,15 +1984,10 @@ pub fn channel(args: &[String]) -> ExitCode {
         let (Some(from), Some(to)) = (channel_profile(i.channel), channel_profile(want)) else {
             return fail(&ui, "no data folder to carry from");
         };
-        let mut n = 0;
-        for name in CARRY {
-            if from.join(name).exists() {
-                match carry_tree(&from.join(name), &to.join(name)) {
-                    Ok(k) => n += k,
-                    Err(e) => ui.hint(&format!("{name}: {e}")),
-                }
-            }
-        }
+        let n = match carry_profile(&from, &to) {
+            Ok(n) => n,
+            Err(e) => return fail(&ui, &format!("could not finish carrying preferences: {e}")),
+        };
         ui.row(
             "03",
             "Carried",
@@ -2177,6 +2229,74 @@ mod scrub_tests {
     }
 
     #[test]
+    fn carrying_profile_keeps_name_emoji_and_shells_without_pairing_channels() {
+        let base = tempfile::tempdir().unwrap();
+        let from = base.path().join("preview/shared/profile");
+        let to = base.path().join("release/shared/profile");
+        std::fs::create_dir_all(from.join("sync")).unwrap();
+        let identity = r#"{"name":"River","face":{"Emoji":"🦊"},"created":"2026-12-30"}"#;
+        let shells = r#"[{"name":"Work","program":"/bin/sh","args":["-l"]}]"#;
+        let files = [
+            ("me.json", identity),
+            ("avatar.png", "avatar"),
+            ("mercury.json", r#"{"version":"0.0.4"}"#),
+            ("shells.json", shells),
+        ];
+        for (name, data) in files {
+            std::fs::write(from.join(name), data).unwrap();
+        }
+        let private = [
+            "sync/key",
+            "sync/device",
+            "session.json",
+            "passwords.json",
+            ".vault-id",
+        ];
+        for name in private {
+            std::fs::write(from.join(name), "local only").unwrap();
+        }
+        let settings = json!({"behavior": {
+            "default_profile": 1, "sync_git": "repo", "sync_folder": "folder",
+            "sync_session": true, "sync_at_quit": true, "sync_every_min": 5
+        }});
+        std::fs::write(from.join("settings.json"), settings.to_string()).unwrap();
+        assert_eq!(carry_profile(&from, &to).unwrap(), files.len() + 1);
+        for (name, data) in files {
+            assert_eq!(std::fs::read_to_string(to.join(name)).unwrap(), data);
+        }
+        for name in private {
+            assert!(!to.join(name).exists());
+        }
+        let read = |dir: &Path| -> Value {
+            serde_json::from_reader(std::fs::File::open(dir.join("settings.json")).unwrap())
+                .unwrap()
+        };
+        assert_eq!(read(&from), settings);
+        assert_eq!(read(&to), json!({"behavior": {"default_profile": 1}}));
+        std::fs::write(to.join("me.json"), "mine").unwrap();
+        assert_eq!(carry_profile(&from, &to).unwrap(), 0);
+        assert_eq!(std::fs::read_to_string(to.join("me.json")).unwrap(), "mine");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn carrying_does_not_follow_existing_destination_links() {
+        let base = tempfile::tempdir().unwrap();
+        let from = base.path().join("from");
+        let to = base.path().join("to");
+        let outside = base.path().join("outside");
+        std::fs::create_dir_all(from.join("themes")).unwrap();
+        std::fs::create_dir_all(&to).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(from.join("themes/dusk"), "theme").unwrap();
+        std::fs::write(from.join("me.json"), "{}").unwrap();
+        std::os::unix::fs::symlink(&outside, to.join("themes")).unwrap();
+        std::os::unix::fs::symlink(outside.join("missing"), to.join("me.json")).unwrap();
+        assert_eq!(carry_profile(&from, &to).unwrap(), 0);
+        assert_eq!(std::fs::read_dir(outside).unwrap().count(), 0);
+    }
+
+    #[test]
     fn carrying_never_replaces() {
         let base = std::env::temp_dir().join(format!("nus-carry-{}", std::process::id()));
         let (from, to) = (base.join("a"), base.join("b"));
@@ -2186,11 +2306,11 @@ mod scrub_tests {
         std::fs::write(from.join("settings.json"), "new").unwrap();
         std::fs::write(to.join("settings.json"), "mine").unwrap();
         assert_eq!(
-            carry_tree(&from.join("themes"), &to.join("themes")).unwrap(),
+            carry_tree(&from.join("themes"), &to.join("themes"), false).unwrap(),
             1
         );
         assert_eq!(
-            carry_tree(&from.join("settings.json"), &to.join("settings.json")).unwrap(),
+            carry_tree(&from.join("settings.json"), &to.join("settings.json"), true).unwrap(),
             0
         );
         assert_eq!(

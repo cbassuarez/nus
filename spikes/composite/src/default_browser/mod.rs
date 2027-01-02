@@ -62,6 +62,10 @@ pub fn status()->(u64,String) {
     let s=state();
     (s.revision,if !s.note.is_empty(){s.note.clone()}else{words(&s.observation).into()})
 }
+/// Avoid sending sign-in links back to the profile modal.
+pub(crate) fn handles_https() -> bool {
+    state().observation.https == Some(true)
+}
 fn words(o:&Observation)->&'static str {
     match o.state() {
         DefaultState::Default=>"nus opens HTTP and HTTPS links.",

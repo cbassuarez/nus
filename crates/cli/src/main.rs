@@ -432,7 +432,7 @@ fn main() -> ExitCode {
         return credential(args.get(1).map(String::as_str));
     }
     // Sync's own verbs (pairing, devices, rotation…): account.rs. The
-    // plain ones (now, key, join, status, folder, git) carry on below.
+    // plain ones (now, key, status, folder, git) carry on below.
     if args.first().map(String::as_str) == Some("sync") {
         if let Some(code) = account::run(&args[1..]) {
             return code;
@@ -569,9 +569,6 @@ fn main() -> ExitCode {
             let what = rest.first().cloned().unwrap_or_else(|| "now".into());
             let arg = rest.get(1).cloned().unwrap_or_default();
             match what.as_str() {
-                "join" => {
-                    opts.insert("key".into(), Value::String(arg));
-                }
                 "folder" => {
                     opts.insert("path".into(), Value::String(arg));
                 }
@@ -757,8 +754,9 @@ const USAGE: &str = "usage: nus [<command> [args] [--json]]
   notify <words> [--title T] [--to-you] [--open URL] [--source NAME] · to this shell's row, or the window in front
   ping [--agent NAME] [--timeout SECS] send|run|request|list · see nus ping --help
   layout · layout save <name> · open <file>.nus.luau · ssh <host> [--split]
-  sync [now] · sync key [--paper] · sync join <key|24 words> · sync status · sync notes [on|off] · sync folder <path> · sync git <remote>
+  sync [now] · sync key [--paper] · sync join <key|24 words> · sync status · sync local · sync notes [on|off] · sync folder <path> · sync git <remote>
   sync pair [<code>] [--to ADDR] [--discover] [--qr] · sync devices · sync rotate · sync forge github [--gh]
+  sync forge github-existing OWNER/REPO · sign in to a separate private GitHub repository
   sync conflicts [diff <n> | keep <n> mine|theirs] · sync restore <file> [--at 3h|2d|DATE]
   find <words> [--scope pane|tab|window] [--case] · find --close
   hold [ls|attach <id>|kill <id>] · log [--cwd D] [--limit N] · page [text|dom|console|network|screenshot|info] [--tab N]

@@ -21,6 +21,15 @@
 use std::time::Instant;
 
 use serde_json::Value;
+use crate::sound::Signal;
+
+// The grouping key travels with the pane even if its tab or window changes.
+// Keep turns and requests even and CLI jobs odd. No session IDs or text reach audio.
+pub(crate) fn activity_scope() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed) << 1
+}
 
 /// A new pane's name for `nus hook`: unique on this machine for a long
 /// while — the process, the time, a counter.
@@ -80,11 +89,12 @@ pub struct Agent {
     pub touched: Vec<String>,
     /// Hooks report for this pane.
     pub hooked: bool,
+    turn_scope: u64,
 }
 
 impl Agent {
     pub fn new(name: &str, now: Instant) -> Agent {
-        Agent { name: name.into(), phase: Phase::Working, since: now, turn: Some(now), doing: None, reason: None, ask: None, pending: None, session: None, touched: Vec::new(), hooked: false }
+        Agent { name: name.into(), phase: Phase::Working, since: now, turn: Some(now), doing: None, reason: None, ask: None, pending: None, session: None, touched: Vec::new(), hooked: false, turn_scope: activity_scope() }
     }
 
     fn set(&mut self, phase: Phase, now: Instant) {
@@ -185,10 +195,16 @@ pub fn apply(slot: &mut Option<Agent>, name: &str, ev: &Value, now: Instant) {
         a.set(Phase::Idle, now);
         a
     });
+    let session = ev.get("session").and_then(Value::as_str).filter(|s| !s.is_empty()).map(|id| clip(id, 80));
+    if a.name != name || matches!(event, "SessionStart" | "UserPromptSubmit")
+        || a.session.as_ref().zip(session.as_ref()).is_some_and(|(old, new)| old != new)
+    {
+        a.turn_scope = activity_scope();
+    }
     a.hooked = true;
     a.name = name.into();
-    if let Some(id) = ev.get("session").and_then(Value::as_str).filter(|s| !s.is_empty()) {
-        a.session = Some(clip(id, 80));
+    if session.is_some() {
+        a.session = session;
     }
     let text = |k: &str| ev.get(k).and_then(Value::as_str).map(|m| clip(m, 200)).filter(|m| !m.is_empty());
     match event {
@@ -249,6 +265,28 @@ pub fn apply(slot: &mut Option<Agent>, name: &str, ev: &Value, now: Instant) {
         }
         _ => {}
     }
+}
+
+/// Only hook reports can produce a cue. Shell marks, guesses, OSC and
+/// keystrokes still update the Ledger independently.
+fn reported(slot: &mut Option<Agent>, name: &str, ev: &Value, now: Instant) -> Option<(u64, Signal)> {
+    let previous = slot.as_ref().filter(|a| a.hooked).map(|a| (a.turn_scope, a.phase));
+    apply(slot, name, ev, now);
+    let a = slot.as_ref()?;
+    let changed = previous != Some((a.turn_scope, a.phase));
+    let signal = match (name, ev.get("event")?.as_str()?) {
+        ("claude", "PostToolUse") => match ev.get("tool")?.as_str()? {
+            "Bash" => Signal::Command,
+            tool if edits(tool) => Signal::Edit,
+            _ => return None,
+        },
+        ("claude", "Notification") if changed && a.phase == Phase::Waiting && a.reason.is_some() => Signal::NeedsInput,
+        ("claude", "Stop") if changed => Signal::TurnEnded,
+        // Codex reports only the end, so consecutive turns both look Done.
+        ("codex", "agent-turn-complete") => Signal::TurnEnded,
+        _ => return None,
+    };
+    Some((a.turn_scope, signal))
 }
 
 /// A notification escape or a bell from a pane whose assistant nus knows
@@ -373,11 +411,14 @@ impl App {
             t.pane_uid = uid.to_string();
         }
         let before = t.agent.as_ref().map(|a| a.phase);
-        apply(&mut t.agent, &name, args, now);
+        let signal = reported(&mut t.agent, &name, args, now);
         let after = t.agent.as_ref().map(|a| a.phase);
         let news = before != after && matches!(after, Some(Phase::Waiting | Phase::Done));
         if news && !looked_at {
             t.waiting = true;
+        }
+        if let Some((scope, cue)) = signal {
+            self.sound.agent_event(scope, cue);
         }
         if news && !looked_at {
             self.play_event("bell");
@@ -450,6 +491,38 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::time::Duration;
+
+    #[test]
+    fn only_authoritative_hooks_report_activity_for_their_turn() {
+        let mut slot = None;
+        let now = Instant::now();
+        let mut send = |name: &str, event: Value| reported(&mut slot, name, &event, now);
+        assert_eq!(send("claude", json!({"event":"UserPromptSubmit"})), None);
+        assert_eq!(send("claude", json!({"event":"PreToolUse","tool":"Bash"})), None);
+        assert_eq!(send("claude", json!({"event":"PostToolUse","tool":"Read"})), None);
+        let (scope, signal) = send("claude", json!({"event":"PostToolUse","tool":"Bash"})).unwrap();
+        assert_eq!(signal, Signal::Command);
+        let ask = json!({"event":"Notification","message":"Waiting for your input"});
+        assert_eq!(send("claude", ask.clone()), Some((scope, Signal::NeedsInput)));
+        assert_eq!(send("claude", ask.clone()), None);
+        for tool in ["Edit", "MultiEdit", "Write", "NotebookEdit"] {
+            assert_eq!(send("claude", json!({"event":"PostToolUse","tool":tool,"file":"example"})),
+                       Some((scope, Signal::Edit)));
+        }
+        assert_eq!(send("claude", json!({"event":"Stop"})), Some((scope, Signal::TurnEnded)));
+        assert_eq!(send("claude", ask), None);
+        assert_eq!(send("claude", json!({"event":"Stop"})), None);
+        assert_eq!(send("claude", json!({"event":"UserPromptSubmit"})), None);
+        let (next, _) = send("claude", json!({"event":"PostToolUse","tool":"Bash"})).unwrap();
+        assert_ne!(scope, next);
+        assert_eq!(send("codex", json!({"event":"PostToolUse","tool":"Bash"})), None);
+        for _ in 0..2 {
+            let (other, signal) = send("codex", json!({"event":"agent-turn-complete"})).unwrap();
+            assert_ne!(next, other);
+            assert_eq!(signal, Signal::TurnEnded);
+        }
+        assert_eq!(send("unknown", json!({"event":"Stop"})), None);
+    }
 
     #[test]
     fn a_claude_turn_through_its_hooks() {

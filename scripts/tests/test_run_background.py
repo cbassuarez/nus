@@ -12,6 +12,26 @@ runner = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(runner)
 
 
+class AutofillFixtureTests(unittest.TestCase):
+    def test_loopback_only_serves_form_and_stops_on_exit(self):
+        from contextlib import ExitStack
+        from urllib.error import HTTPError, URLError
+        from urllib.request import build_opener, ProxyHandler
+
+        http = build_opener(ProxyHandler({}))
+        with ExitStack() as stack:
+            url = runner.autofill_fixture(stack)
+            self.assertTrue(url.startswith("http://127.0.0.1:"))
+            with http.open(url + "/autofill.html", timeout=2) as response:
+                self.assertIn(b"Autofill fixture", response.read())
+            with self.assertRaises(HTTPError) as err:
+                http.open(url + "/autofill.shot", timeout=2)
+            err.exception.close()
+            self.assertEqual(err.exception.code, 404)
+        with self.assertRaises(URLError):
+            http.open(url + "/autofill.html", timeout=2)
+
+
 @unittest.skipUnless(hasattr(os, 'killpg'), 'requires POSIX process groups')
 class BackgroundRunnerTests(unittest.TestCase):
     @mock.patch.object(runner.time, 'monotonic', side_effect=range(0, 30, 5))
@@ -36,6 +56,27 @@ class BackgroundRunnerTests(unittest.TestCase):
             self.assertFalse(behavior["hatch_background"])
             self.assertFalse(behavior["hatch_status"])
             self.assertEqual(behavior["keep_alive"], "Off")
+
+    def test_sound_trace_requires_exact_order_and_a_dry_run(self):
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name)
+            exe = root / "check"
+            exe.write_text("""#!/bin/sh
+set -e
+test "$NUS_SOUND_TRACE" = 1
+test "$NUS_SOUND_DRY_RUN" = 1
+echo SOUND_PREVIEW command resonance
+echo SOUND_EVENT agent.edit resonance
+echo NUS_SHOT_BACKGROUND_V2 passed
+""")
+            exe.chmod(0o700)
+            args = SimpleNamespace(out=root, size="800x600", mode="paper", timeout=5)
+            preview = "# SOUND_PREVIEW command resonance\n"
+            event = "# SOUND_EVENT agent.edit resonance\n"
+            for trace, expected in [(preview+event, "PASS"), (event+preview, "SOUND_MISMATCH"),
+                                    (event, "SOUND_MISMATCH"), (preview+event+event, "SOUND_MISMATCH")]:
+                result = runner.run_case(exe, Path("sound.shot"), trace, {}, args, root)
+                self.assertEqual(result["status"], expected)
 
     def test_runner_rejects_a_bundle_without_vault_isolation(self):
         with tempfile.TemporaryDirectory() as name:

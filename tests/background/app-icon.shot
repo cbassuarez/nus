@@ -1,0 +1,58 @@
+# Exercise actual Settings targets with the window kept in the background.
+looktab 5
+wait 900
+asserticon Newsreader
+mercurycheck
+settingsbounds
+shot icon-standard
+iconmenu
+wait 400
+settingsbounds
+shot icon-list
+iconhover Bungee
+wait 250
+asserticon Newsreader
+shot icon-preview
+key home
+key down
+key enter
+wait 400
+asserticon Plex
+settingsscroll 0
+wait 250
+settingseek AppIcon(Mercury)
+iconchoose Mercury
+wait 350
+asserticon Mercury
+mercurystate absent
+shot icon-mercury
+settingsscroll 0
+wait 200
+iconmenu title
+wait 300
+iconhover Silkscreen
+wait 250
+asserticon Mercury
+key end
+key escape
+wait 200
+asserticon Mercury
+settingsscroll 0
+wait 300
+iconmenu edge
+wait 300
+settingseek IconFace(Plex)
+iconchoose Plex
+wait 300
+asserticon Plex
+iconmenu caret
+wait 300
+settingseek IconFace(Silkscreen)
+iconchoose Silkscreen
+wait 300
+asserticon Silkscreen
+settingsbounds
+settingseek IconKit
+wait 300
+asserticonkit
+shot icon-guide

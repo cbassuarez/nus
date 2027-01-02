@@ -1,0 +1,96 @@
+# Display actions change only the in-memory sample, even when a shell color
+# request is accepted or the sample folds and scrolls.
+wait 350
+settingsat 5
+wait 250
+assertpane settings
+settingclick Terminal(Group(Output))
+wait 180
+assertchoice Terminal(Group(Output))
+assertchoice Terminal(Display(Length(86)))
+settingseek Blocks(false)
+settingclick Blocks(false)
+wait 150
+assertchoice Blocks(false)
+settingseek FoldOver(50)
+settingclick FoldOver(50)
+wait 300
+assertchoice FoldOver(50)
+settingsbounds
+shot folded
+marklook
+settingclick Terminal(Display(Length(50)))
+wait 160
+assertchoice Terminal(Display(Length(50)))
+settingclick Terminal(Display(Up))
+wait 340
+settingclick Terminal(Display(Down))
+wait 340
+settingclick Terminal(Display(Page))
+wait 420
+shot threshold
+settingclick Terminal(Display(Length(230)))
+wait 160
+assertchoice Terminal(Display(Length(230)))
+settingclick Terminal(Display(Toggle))
+wait 160
+settingclick Terminal(Display(Up))
+wait 350
+assertlookunchanged
+settingseek ScrollEasing(Instant)
+settingclick ScrollEasing(Instant)
+wait 160
+assertchoice ScrollEasing(Instant)
+settingseek WheelLines(5)
+settingclick WheelLines(5)
+wait 160
+assertchoice WheelLines(5)
+settingseek Scrollback(50000)
+settingclick Scrollback(50000)
+wait 230
+assertchoice Scrollback(50000)
+settingsbounds
+shot output
+assertnoshells
+asserttabs 1
+
+settingclick Terminal(Group(Colors))
+wait 170
+assertchoice Terminal(Group(Colors))
+settingseek Grade(Aaa)
+settingclick Grade(Aaa)
+wait 180
+assertchoice Grade(Aaa)
+settingseek Truecolour(Snapped)
+settingclick Truecolour(Snapped)
+wait 360
+assertchoice Truecolour(Snapped)
+assertchoice ShellColours(Chip)
+settingsbounds
+shot colors
+marklook
+settingclick Terminal(Display(Request))
+wait 180
+assertchoice Terminal(Display(Request))
+settingclick Terminal(Display(Apply))
+wait 180
+settingclick Terminal(Display(Advance))
+wait 180
+settingsbounds
+shot sample-window
+settingclick Terminal(Display(Request))
+wait 180
+assertunselected Terminal(Display(Request))
+assertlookunchanged
+settingseek ShellColours(PaneOnly)
+settingclick ShellColours(PaneOnly)
+wait 160
+assertchoice ShellColours(PaneOnly)
+settingseek ProgressSidebar(false)
+settingclick ProgressSidebar(false)
+wait 180
+assertchoice ProgressSidebar(false)
+settingsbounds
+assertnoshells
+asserttabs 1
+shot pane-only

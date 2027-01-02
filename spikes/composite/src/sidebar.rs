@@ -40,7 +40,9 @@ impl App {
         let shelf=self.shelf_h(sb.w);scene.layer(Some(Rect::new(sb.x,fy,sb.w,shelf)));self.draw_shelf(scene,Rect::new(sb.x,fy,sb.w,shelf));let fy=fy+shelf;
         let count=if self.sidebar_icons(){6usize}else{8};
         let cols=((sb.w/self.px(30.0)).floor() as usize).clamp(1,count);let rows=count.div_ceil(cols);let h=sb.bottom()-fy;let cellh=(h/rows as f32).floor();
-        scene.layer(Some(Rect::new(sb.x,fy,sb.w,h)));scene.rect(Rect::new(sb.x,fy,sb.w,h),self.paper());scene.hline(sb.x,fy,sb.w,self.px(1.0),if self.sidebar_resize_at(self.mouse.0,self.mouse.1)==Some(Resize::Footer){self.surface.signal}else{self.theme.ink});
+        // The sidebar or download peek has already supplied the chrome ground.
+        scene.layer(Some(Rect::new(sb.x,fy,sb.w,h)));
+        scene.hline(sb.x,fy,sb.w,self.px(1.0),if self.sidebar_resize_at(self.mouse.0,self.mouse.1)==Some(Resize::Footer){self.surface.signal}else{self.theme.ink});
         let items=if self.sidebar_icons(){vec![SideHit::Profile,SideHit::Look,SideHit::Files,SideHit::Downloads,SideHit::Notes,SideHit::Settings]}else{vec![SideHit::Profile,SideHit::NewTab,SideHit::Look,SideHit::Files,SideHit::Closed,SideHit::Downloads,SideHit::Notes,SideHit::Settings]};
         for (i,hit) in items.into_iter().enumerate(){
             let col=i%cols;let row=i/cols;let x=(sb.x+sb.w*col as f32/cols as f32).round();let right=(sb.x+sb.w*(col+1) as f32/cols as f32).round();let r=Rect::new(x,fy+row as f32*cellh,right-x,cellh);

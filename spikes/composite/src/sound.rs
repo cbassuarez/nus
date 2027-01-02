@@ -1,496 +1,575 @@
-//! Sound: cuelume's seventeen cues (Daniel Belyi, MIT), ported from Web
-//! Audio recipes to a small native synth — tone and filtered-noise layers
-//! with exponential envelopes, optional glide and a feedback-delay shimmer,
-//! one soft output stage — rendered once per cue, cached, and mixed on a
-//! cpal stream. Events map to cues (or to quiet); rules.luau's `on_event`
-//! can override any of it.
+//! Resonance plays only explicitly attributed agent work and deliberate previews.
+//! All NUS windows share one small rate limit and one lazy native output stream.
 
-use std::collections::{BTreeMap, HashMap};
-use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use serde::{Deserialize, Serialize};
 
-// ── Recipes ──────────────────────────────────────────────────────────────
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Wave {
-    Sine,
-    Triangle,
-    Square,
-    Saw,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(usize)]
+pub enum Signal {
+    Command,
+    Edit,
+    NeedsInput,
+    ControlGranted,
+    TurnEnded,
+    JobFailed,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Filter {
-    Lowpass,
-    Bandpass,
-}
-
-#[derive(Clone, Debug)]
-pub enum Layer {
-    Tone { wave: Wave, freq: f32, glide_to: Option<f32>, glide_time: Option<f32>, detune: f32, offset: f32, attack: f32, decay: f32, peak: f32 },
-    Noise { filter: Filter, freq: f32, q: f32, offset: f32, attack: f32, decay: f32, peak: f32 },
-}
-
-#[derive(Clone, Copy, Debug)]
-pub struct Shimmer {
-    pub delay: f32,
-    pub feedback: f32,
-    pub wet: f32,
-    pub lowpass: f32,
-}
-
-#[derive(Clone, Debug)]
-pub struct Recipe {
-    pub master: f32,
-    pub layers: Vec<Layer>,
-    pub shimmer: Option<Shimmer>,
-}
-
-fn tone(wave: Wave, freq: f32, offset: f32, attack: f32, decay: f32, peak: f32) -> Layer {
-    Layer::Tone { wave, freq, glide_to: None, glide_time: None, detune: 0.0, offset, attack, decay, peak }
-}
-fn glide(wave: Wave, freq: f32, to: f32, time: f32, offset: f32, attack: f32, decay: f32, peak: f32) -> Layer {
-    Layer::Tone { wave, freq, glide_to: Some(to), glide_time: Some(time), detune: 0.0, offset, attack, decay, peak }
-}
-fn noise(filter: Filter, freq: f32, q: f32, offset: f32, attack: f32, decay: f32, peak: f32) -> Layer {
-    Layer::Noise { filter, freq, q, offset, attack, decay, peak }
-}
-fn sh(delay: f32, feedback: f32, wet: f32, lowpass: f32) -> Option<Shimmer> {
-    Some(Shimmer { delay, feedback, wet, lowpass })
-}
-
-pub const NAMES: [&str; 17] = [
-    "chime", "sparkle", "droplet", "bloom", "whisper", "tick", "press", "release", "toggle", "success", "error", "page", "loading", "ready", "pulse", "scan", "arrival",
+/// Stable preference key, visible label and description, in Signal order.
+pub const EVENTS: &[(&str, &str, &str)] = &[
+    (
+        "command",
+        "Command ran",
+        "The first command an agent runs in a turn.",
+    ),
+    (
+        "edit",
+        "File changed",
+        "The first file edit an agent reports in a turn.",
+    ),
+    (
+        "needs_input",
+        "Needs you",
+        "An agent needs input, a review or permission.",
+    ),
+    (
+        "control_granted",
+        "Control granted",
+        "An agent gets control of a window or page.",
+    ),
+    (
+        "turn_ended",
+        "Turn ended",
+        "An agent finishes a turn, regardless of outcome.",
+    ),
+    (
+        "job_failed",
+        "Job failed",
+        "A background job reports a nonzero exit code.",
+    ),
 ];
 
-/// One line each, in the words of the palette.
-pub fn describe(name: &str) -> &'static str {
-    match name {
-        "chime" => "soft two-note bell",
-        "sparkle" => "four-note twinkle",
-        "droplet" => "one note gliding down",
-        "bloom" => "warm slow swell",
-        "whisper" => "hush with a falling tone",
-        "tick" => "crisp instant tick",
-        "press" => "dull muted knock",
-        "release" => "brighter springy tick",
-        "toggle" => "mechanical click-clack",
-        "success" => "warm three-note confirmation",
-        "error" => "knock and descending refusal",
-        "page" => "papery flick, glass tick",
-        "loading" => "brief rising shimmer",
-        "ready" => "lock-on with a clear resolve",
-        "pulse" => "compact synthetic chirp",
-        "scan" => "three-step locator",
-        "arrival" => "rising harmonic portal",
-        _ => "",
-    }
+const COUNT: usize = EVENTS.len();
+const CLIPS: [&[u8]; COUNT] = [
+    include_bytes!("../assets/resonance/command.wav"),
+    include_bytes!("../assets/resonance/edit.wav"),
+    include_bytes!("../assets/resonance/needs-input.wav"),
+    include_bytes!("../assets/resonance/control-granted.wav"),
+    include_bytes!("../assets/resonance/turn-ended.wav"),
+    include_bytes!("../assets/resonance/job-failed.wav"),
+];
+
+/// Only the bundled, format-checked WAV files above are decoded here.
+fn samples(index: usize) -> impl Iterator<Item = f32> {
+    CLIPS[index][44..]
+        .chunks_exact(2)
+        .map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0)
 }
 
-pub fn recipe(name: &str) -> Option<Recipe> {
-    use Filter::*;
-    use Wave::*;
-    Some(match name {
-        "chime" => Recipe { master: 0.5, layers: vec![tone(Sine, 1046.5, 0.0, 0.006, 0.22, 0.09), tone(Sine, 1568.0, 0.09, 0.006, 0.26, 0.08)], shimmer: sh(0.12, 0.25, 0.18, 4000.0) },
-        "sparkle" => Recipe {
-            master: 0.5,
-            layers: vec![tone(Sine, 1760.0, 0.0, 0.003, 0.09, 0.045), tone(Sine, 2217.0, 0.045, 0.003, 0.09, 0.04), tone(Sine, 2637.0, 0.09, 0.003, 0.1, 0.038), tone(Sine, 3520.0, 0.135, 0.003, 0.12, 0.032)],
-            shimmer: sh(0.07, 0.35, 0.22, 6000.0),
-        },
-        "droplet" => Recipe { master: 0.55, layers: vec![glide(Sine, 1200.0, 550.0, 0.14, 0.0, 0.004, 0.2, 0.075)], shimmer: sh(0.09, 0.2, 0.15, 3000.0) },
-        "bloom" => Recipe {
-            master: 0.5,
-            layers: vec![tone(Sine, 528.0, 0.0, 0.06, 0.32, 0.06), Layer::Tone { wave: Sine, freq: 528.0, glide_to: None, glide_time: None, detune: 12.0, offset: 0.0, attack: 0.06, decay: 0.34, peak: 0.05 }],
-            shimmer: sh(0.15, 0.2, 0.12, 2500.0),
-        },
-        "whisper" => Recipe { master: 0.48, layers: vec![noise(Lowpass, 1600.0, 0.7, 0.0, 0.025, 0.13, 0.04), glide(Sine, 880.0, 660.0, 0.14, 0.01, 0.012, 0.14, 0.025)], shimmer: None },
-        "tick" => Recipe { master: 0.4, layers: vec![noise(Bandpass, 5400.0, 1.8, 0.0, 0.001, 0.018, 0.14), tone(Sine, 2600.0, 0.0, 0.001, 0.012, 0.018)], shimmer: None },
-        "press" => Recipe { master: 0.4, layers: vec![noise(Bandpass, 1700.0, 1.4, 0.0, 0.001, 0.02, 0.13)], shimmer: None },
-        "release" => Recipe { master: 0.4, layers: vec![noise(Bandpass, 4600.0, 1.8, 0.0, 0.001, 0.016, 0.12), tone(Sine, 3200.0, 0.006, 0.001, 0.05, 0.02)], shimmer: None },
-        "toggle" => Recipe { master: 0.4, layers: vec![noise(Bandpass, 2200.0, 1.6, 0.0, 0.001, 0.016, 0.12), noise(Bandpass, 3800.0, 1.6, 0.024, 0.001, 0.02, 0.1)], shimmer: None },
-        "success" => Recipe {
-            master: 0.5,
-            layers: vec![tone(Sine, 880.0, 0.0, 0.004, 0.09, 0.06), tone(Sine, 1108.73, 0.06, 0.004, 0.1, 0.06), tone(Sine, 1318.51, 0.12, 0.004, 0.18, 0.07)],
-            shimmer: sh(0.1, 0.22, 0.16, 4500.0),
-        },
-        "error" => Recipe {
-            master: 0.42,
-            layers: vec![noise(Bandpass, 850.0, 1.1, 0.0, 0.001, 0.035, 0.13), tone(Triangle, 440.0, 0.025, 0.004, 0.09, 0.045), tone(Triangle, 349.23, 0.1, 0.004, 0.14, 0.04)],
-            shimmer: None,
-        },
-        "page" => Recipe {
-            master: 0.38,
-            layers: vec![noise(Lowpass, 1800.0, 0.7, 0.0, 0.006, 0.08, 0.11), noise(Bandpass, 4200.0, 1.2, 0.04, 0.004, 0.065, 0.08), tone(Sine, 2400.0, 0.075, 0.002, 0.045, 0.02)],
-            shimmer: None,
-        },
-        "loading" => Recipe { master: 0.42, layers: vec![noise(Lowpass, 1400.0, 0.6, 0.0, 0.035, 0.14, 0.035), glide(Sine, 420.0, 630.0, 0.18, 0.0, 0.025, 0.18, 0.05)], shimmer: sh(0.11, 0.18, 0.12, 2800.0) },
-        "ready" => Recipe {
-            master: 0.48,
-            layers: vec![noise(Bandpass, 3600.0, 1.8, 0.0, 0.001, 0.02, 0.11), glide(Triangle, 330.0, 660.0, 0.12, 0.012, 0.004, 0.16, 0.055), tone(Sine, 990.0, 0.13, 0.004, 0.22, 0.06)],
-            shimmer: sh(0.1, 0.16, 0.1, 4200.0),
-        },
-        "pulse" => Recipe { master: 0.42, layers: vec![noise(Bandpass, 2600.0, 2.4, 0.0, 0.001, 0.022, 0.08), glide(Triangle, 620.0, 1240.0, 0.07, 0.0, 0.002, 0.085, 0.055)], shimmer: None },
-        "scan" => Recipe {
-            master: 0.4,
-            layers: vec![tone(Sine, 740.0, 0.0, 0.002, 0.055, 0.05), tone(Sine, 1110.0, 0.045, 0.002, 0.055, 0.045), tone(Sine, 1665.0, 0.09, 0.002, 0.07, 0.04)],
-            shimmer: sh(0.065, 0.16, 0.1, 4200.0),
-        },
-        "arrival" => Recipe {
-            master: 0.44,
-            layers: vec![
-                noise(Lowpass, 900.0, 0.8, 0.0, 0.05, 0.24, 0.035),
-                glide(Sine, 220.0, 440.0, 0.32, 0.0, 0.04, 0.34, 0.055),
-                tone(Sine, 659.25, 0.12, 0.045, 0.32, 0.04),
-                tone(Sine, 987.77, 0.19, 0.045, 0.34, 0.032),
-            ],
-            shimmer: sh(0.16, 0.28, 0.18, 3200.0),
-        },
-        _ => return None,
-    })
-}
-
-// ── Synthesis ────────────────────────────────────────────────────────────
-
-const OUTPUT_GAIN: f32 = 4.0;
-const FLOOR: f32 = 0.0001;
-
-/// RBJ biquad, the same shapes Web Audio's BiquadFilterNode uses.
-struct Biquad {
-    b0: f32,
-    b1: f32,
-    b2: f32,
-    a1: f32,
-    a2: f32,
-    x1: f32,
-    x2: f32,
-    y1: f32,
-    y2: f32,
-}
-
-impl Biquad {
-    fn new(filter: Filter, freq: f32, q: f32, rate: f32) -> Biquad {
-        let w0 = std::f32::consts::TAU * freq.min(rate * 0.45) / rate;
-        let (sin, cos) = w0.sin_cos();
-        let alpha = sin / (2.0 * q.max(0.01));
-        let (b0, b1, b2, a0, a1, a2) = match filter {
-            Filter::Lowpass => ((1.0 - cos) / 2.0, 1.0 - cos, (1.0 - cos) / 2.0, 1.0 + alpha, -2.0 * cos, 1.0 - alpha),
-            Filter::Bandpass => (alpha, 0.0, -alpha, 1.0 + alpha, -2.0 * cos, 1.0 - alpha),
-        };
-        Biquad { b0: b0 / a0, b1: b1 / a0, b2: b2 / a0, a1: a1 / a0, a2: a2 / a0, x1: 0.0, x2: 0.0, y1: 0.0, y2: 0.0 }
-    }
-    fn run(&mut self, x: f32) -> f32 {
-        let y = self.b0 * x + self.b1 * self.x1 + self.b2 * self.x2 - self.a1 * self.y1 - self.a2 * self.y2;
-        self.x2 = self.x1;
-        self.x1 = x;
-        self.y2 = self.y1;
-        self.y1 = y;
-        y
-    }
-}
-
-/// Web Audio's exponential ramps: floor → peak over attack, peak → floor over decay.
-fn envelope(t: f32, attack: f32, decay: f32, peak: f32) -> f32 {
-    if t < 0.0 {
-        0.0
-    } else if t < attack {
-        FLOOR * (peak / FLOOR).powf(t / attack.max(1e-4))
-    } else if t < attack + decay {
-        peak * (FLOOR / peak).powf((t - attack) / decay.max(1e-4))
-    } else {
-        0.0
-    }
-}
-
-fn wave(w: Wave, phase: f32) -> f32 {
-    let p = phase.rem_euclid(1.0);
-    match w {
-        Wave::Sine => (p * std::f32::consts::TAU).sin(),
-        Wave::Triangle => 4.0 * (p - 0.5).abs() - 1.0,
-        Wave::Square => if p < 0.5 { 1.0 } else { -1.0 },
-        Wave::Saw => 2.0 * p - 1.0,
-    }
-}
-
-/// Render a recipe to mono samples at `rate`.
-pub fn render(r: &Recipe, rate: u32) -> Vec<f32> {
-    let rate_f = rate as f32;
-    let end = r
-        .layers
-        .iter()
-        .map(|l| match l {
-            Layer::Tone { offset, attack, decay, .. } | Layer::Noise { offset, attack, decay, .. } => offset + attack + decay + 0.05,
+pub fn waveform(index: usize) -> &'static [f32] {
+    const WIDTH: usize = 56;
+    static PEAKS: OnceLock<[[f32; WIDTH]; COUNT]> = OnceLock::new();
+    &PEAKS.get_or_init(|| {
+        std::array::from_fn(|i| {
+            let mut bars = [0.0_f32; WIDTH];
+            let frames = (CLIPS[i].len() - 44) / 2;
+            for (n, x) in samples(i).enumerate() {
+                let bar = &mut bars[n * WIDTH / frames];
+                *bar = bar.max(x.abs());
+            }
+            let peak = bars.iter().copied().fold(0.0001_f32, f32::max);
+            bars.map(|x| (x / peak).powf(0.71))
         })
-        .fold(0.0f32, f32::max);
-    let tail = r.shimmer.map(|s| if s.feedback <= 0.0 { 0.0 } else { s.delay * (1.0 + (FLOOR.ln() / s.feedback.ln()).ceil()) }).unwrap_or(0.0);
-    let n = ((end + tail + 0.05) * rate_f) as usize;
-    let mut dry = vec![0.0f32; n];
-    let mut seed = 0x9e37_79b9u32;
-    let mut rnd = move || {
-        seed ^= seed << 13;
-        seed ^= seed >> 17;
-        seed ^= seed << 5;
-        (seed as f32 / u32::MAX as f32) * 2.0 - 1.0
-    };
-    for layer in &r.layers {
-        match *layer {
-            Layer::Tone { wave: w, freq, glide_to, glide_time, detune, offset, attack, decay, peak } => {
-                let f0 = freq * 2f32.powf(detune / 1200.0);
-                let gt = glide_time.unwrap_or(attack + decay).max(1e-4);
-                let mut phase = 0.0f32;
-                let start = (offset * rate_f) as usize;
-                let len = ((attack + decay + 0.05) * rate_f) as usize;
-                for i in 0..len {
-                    let k = start + i;
-                    if k >= n {
-                        break;
-                    }
-                    let t = i as f32 / rate_f;
-                    // Exponential glide, as exponentialRampToValueAtTime.
-                    let f = match glide_to {
-                        Some(to) => f0 * (to / f0).powf((t / gt).min(1.0)),
-                        None => f0,
-                    };
-                    phase += f / rate_f;
-                    dry[k] += wave(w, phase) * envelope(t, attack, decay, peak);
-                }
-            }
-            Layer::Noise { filter, freq, q, offset, attack, decay, peak } => {
-                let mut bq = Biquad::new(filter, freq, q, rate_f);
-                let start = (offset * rate_f) as usize;
-                let len = ((attack + decay + 0.05) * rate_f) as usize;
-                for i in 0..len {
-                    let k = start + i;
-                    if k >= n {
-                        break;
-                    }
-                    let t = i as f32 / rate_f;
-                    dry[k] += bq.run(rnd()) * envelope(t, attack, decay, peak);
-                }
-            }
-        }
-    }
-    for v in dry.iter_mut() {
-        *v *= r.master;
-    }
-    // Shimmer: a feedback delay through a lowpass, mixed back in.
-    let mut out = dry.clone();
-    if let Some(s) = r.shimmer {
-        let d = ((s.delay * rate_f) as usize).max(1);
-        let mut line = vec![0.0f32; n + d];
-        let mut lp = Biquad::new(Filter::Lowpass, s.lowpass, 0.7, rate_f);
-        for i in 0..n {
-            let delayed = if i >= d { line[i - d] } else { 0.0 };
-            let filtered = lp.run(delayed);
-            line[i] = dry[i] + filtered * s.feedback;
-            out[i] += filtered * s.wet;
-        }
-    }
-    // Output stage: gain, then a soft knee standing in for the compressor.
-    for v in out.iter_mut() {
-        let x = *v * OUTPUT_GAIN;
-        *v = if x.abs() < 0.4 { x } else { x.signum() * (0.4 + (x.abs() - 0.4).tanh() * 0.6) };
-    }
-    out
+    })[index]
 }
-
-// ── Playback ─────────────────────────────────────────────────────────────
-
-struct Voice {
-    samples: Arc<Vec<f32>>,
-    pos: usize,
-    gain: f32,
-}
-
-#[derive(Default)]
-struct Mixer {
-    voices: Vec<Voice>,
-}
-
-pub struct Player {
-    _stream: cpal::Stream,
-    mixer: Arc<Mutex<Mixer>>,
-    rate: u32,
-    channels: usize,
-    cache: HashMap<String, Arc<Vec<f32>>>,
-}
-
-impl Player {
-    /// Open the default output. None when there is no audio device.
-    pub fn open() -> Option<Player> {
-        use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-        let host = cpal::default_host();
-        let device = host.default_output_device()?;
-        let config = device.default_output_config().ok()?;
-        let rate = config.sample_rate().0;
-        let channels = config.channels() as usize;
-        let mixer = Arc::new(Mutex::new(Mixer::default()));
-        let m = mixer.clone();
-        let stream = device
-            .build_output_stream(
-                &config.into(),
-                move |data: &mut [f32], _| {
-                    for frame in data.chunks_mut(channels) {
-                        frame.fill(0.0);
-                    }
-                    let Ok(mut mx) = m.lock() else { return };
-                    for frame in data.chunks_mut(channels) {
-                        let mut s = 0.0;
-                        for v in mx.voices.iter_mut() {
-                            if v.pos < v.samples.len() {
-                                s += v.samples[v.pos] * v.gain;
-                                v.pos += 1;
-                            }
-                        }
-                        for c in frame.iter_mut() {
-                            *c = s.clamp(-1.0, 1.0);
-                        }
-                    }
-                    mx.voices.retain(|v| v.pos < v.samples.len());
-                },
-                |e| tracing::warn!("audio: {e}"),
-                None,
-            )
-            .ok()?;
-        stream.play().ok()?;
-        Some(Player { _stream: stream, mixer, rate, channels, cache: HashMap::new() })
-    }
-
-    pub fn play(&mut self, name: &str, gain: f32) {
-        let samples = match self.cache.get(name) {
-            Some(s) => s.clone(),
-            None => {
-                let Some(r) = recipe(name) else { return };
-                let s = Arc::new(render(&r, self.rate));
-                self.cache.insert(name.to_string(), s.clone());
-                s
-            }
-        };
-        if let Ok(mut m) = self.mixer.lock() {
-            if m.voices.len() > 8 {
-                m.voices.remove(0);
-            }
-            m.voices.push(Voice { samples, pos: 0, gain });
-        }
-        let _ = self.channels;
-    }
-}
-
-// ── Events ───────────────────────────────────────────────────────────────
-
-/// Things the app does that can make a sound. The name is what rules see.
-pub const EVENTS: [(&str, &str, &str); 16] = [
-    ("launch", "arrival", "with the splash"),
-    ("mercury.claim", "arrival", "earning the silver n"),
-    ("tab.switch", "page", ""),
-    ("tab.close", "droplet", ""),
-    ("sidebar.reveal", "bloom", "once per reveal"),
-    ("palette.open", "scan", ""),
-    ("palette.move", "tick", ""),
-    ("control.press", "press", "chips and buttons"),
-    ("control.release", "release", ""),
-    ("toggle", "toggle", ""),
-    ("page.ready", "ready", "only when it took over a second"),
-    ("copied", "success", ""),
-    ("bell", "error", "inactive tabs only"),
-    ("onboarding.tick", "sparkle", ""),
-    ("hover", "", "quiet unless you say so · 150ms throttle"),
-    ("download.done", "ready", "only when it took over 5 s"),
-];
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
 pub struct SoundPrefs {
+    // Old profiles wrote enabled=true even if the user never visited Sound.
+    #[serde(rename = "resonance_enabled")]
     pub enabled: bool,
     pub volume: f32,
-    /// event → cue name; "" means quiet. Missing = the default.
-    #[serde(default)]
-    pub map: BTreeMap<String, String>,
+    muted: BTreeSet<String>,
+    // Round-trip the old choices for earlier versions of NUS.
+    #[serde(rename = "enabled")]
+    legacy_enabled: bool,
+    map: BTreeMap<String, String>,
 }
 
 impl Default for SoundPrefs {
     fn default() -> Self {
-        SoundPrefs { enabled: true, volume: 0.6, map: BTreeMap::new() }
+        Self {
+            enabled: false,
+            volume: 0.8,
+            muted: BTreeSet::new(),
+            legacy_enabled: false,
+            map: BTreeMap::new(),
+        }
     }
 }
 
 impl SoundPrefs {
-    pub fn cue_for(&self, event: &str) -> Option<String> {
-        if let Some(c) = self.map.get(event) {
-            return if c.is_empty() { None } else { Some(c.clone()) };
-        }
-        EVENTS.iter().find(|(e, _, _)| *e == event).and_then(|(_, d, _)| if d.is_empty() { None } else { Some(d.to_string()) })
+    pub fn listens(&self, index: usize) -> bool {
+        EVENTS.get(index).is_some_and(|e| !self.muted.contains(e.0))
     }
 }
 
-/// The app's sound: player, prefs, hover throttle.
+#[derive(Default)]
+struct Gate {
+    // Each turn gets at most one command and one edit. A bounded history
+    // also covers a pane disappearing without a final hook.
+    turns: VecDeque<(u64, Signal)>,
+    routine: VecDeque<Instant>,
+    last: [Option<Instant>; COUNT],
+}
+
+impl Gate {
+    fn admit(&mut self, scope: u64, signal: Signal, now: Instant) -> bool {
+        use Signal::*;
+        if signal == TurnEnded {
+            self.turns.retain(|(id, _)| *id != scope);
+        }
+        if matches!(signal, Command | Edit) {
+            let pair = (scope, signal);
+            if self.turns.contains(&pair)
+                || self
+                    .last
+                    .iter()
+                    .flatten()
+                    .any(|t| now.saturating_duration_since(*t) < Duration::from_millis(520))
+            {
+                return false;
+            }
+            self.routine
+                .retain(|t| now.saturating_duration_since(*t) < Duration::from_secs(5));
+            if self.routine.len() >= 2 {
+                return false;
+            }
+            if self.turns.len() >= 256 {
+                self.turns.pop_front();
+            }
+            self.turns.push_back(pair);
+            self.routine.push_back(now);
+        } else if self.last[signal as usize]
+            .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(1500))
+        {
+            // A repeated ping can't drown out a different, urgent signal.
+            return false;
+        }
+        self.last[signal as usize] = Some(now);
+        true
+    }
+}
+
+struct Mixer {
+    audio: [Vec<f32>; COUNT],
+    positions: [Option<usize>; COUNT],
+    volume: f32,
+}
+
+impl Mixer {
+    fn new(rate: u32) -> Self {
+        // Interpolate once, outside the output callback. Input is already
+        // band limited, tapered mono at 24 kHz.
+        let audio = std::array::from_fn(|i| {
+            let src: Vec<_> = samples(i).collect();
+            let frames = (src.len() as u64 * rate as u64).div_ceil(24000) as usize;
+            (0..frames)
+                .map(|n| {
+                    let pos = n as f64 * 24000.0 / rate as f64;
+                    let a = pos as usize;
+                    let b = src.get(a + 1).copied().unwrap_or_default();
+                    src[a] + (b - src[a]) * pos.fract() as f32
+                })
+                .collect()
+        });
+        Self {
+            audio,
+            positions: [None; COUNT],
+            volume: 0.0,
+        }
+    }
+
+    fn render<T: cpal::SizedSample + cpal::FromSample<f32>>(
+        &mut self,
+        out: &mut [T],
+        channels: usize,
+    ) {
+        if self.positions.iter().all(Option::is_none) {
+            out.fill(T::EQUILIBRIUM);
+            return;
+        }
+        for frame in out.chunks_exact_mut(channels) {
+            let mut sum = 0.0;
+            for (audio, pos) in self.audio.iter().zip(&mut self.positions) {
+                if let Some(n) = *pos {
+                    sum += audio[n];
+                    *pos = (n + 1 < audio.len()).then_some(n + 1);
+                }
+            }
+            frame.fill(T::from_sample((sum * self.volume).clamp(-1.0, 1.0)));
+        }
+    }
+}
+
+struct Player {
+    _stream: cpal::Stream,
+    mixer: Arc<Mutex<Mixer>>,
+    failed: Arc<AtomicBool>,
+    used: Instant,
+}
+
+impl Player {
+    fn open(now: Instant) -> Option<Self> {
+        let device = cpal::default_host().default_output_device()?;
+        let config = device.default_output_config().ok()?;
+        let mixer = Arc::new(Mutex::new(Mixer::new(config.sample_rate().0)));
+        let failed = Arc::new(AtomicBool::new(false));
+        use cpal::SampleFormat::*;
+        let stream = match config.sample_format() {
+            F32 => Self::stream::<f32>,
+            F64 => Self::stream::<f64>,
+            I16 => Self::stream::<i16>,
+            U16 => Self::stream::<u16>,
+            I32 => Self::stream::<i32>,
+            _ => return None,
+        }(&device, &config.config(), mixer.clone(), failed.clone())
+        .ok()?;
+        stream.play().ok()?;
+        Some(Self {
+            _stream: stream,
+            mixer,
+            failed,
+            used: now,
+        })
+    }
+
+    fn stream<T: cpal::SizedSample + cpal::FromSample<f32>>(
+        device: &cpal::Device,
+        config: &cpal::StreamConfig,
+        mixer: Arc<Mutex<Mixer>>,
+        failed: Arc<AtomicBool>,
+    ) -> Result<cpal::Stream, cpal::BuildStreamError> {
+        let channels = config.channels as usize;
+        device.build_output_stream(
+            config,
+            move |out: &mut [T], _| {
+                if let Ok(mut m) = mixer.try_lock() {
+                    m.render(out, channels);
+                } else {
+                    out.fill(T::EQUILIBRIUM);
+                }
+            },
+            move |_| failed.store(true, Ordering::Relaxed),
+            None,
+        )
+    }
+}
+
+#[derive(Default)]
+struct Engine {
+    player: Option<Player>,
+    gate: Gate,
+    unavailable: bool,
+}
+
+// Windows run on one event loop. Keep the CPAL stream on its owning thread.
+thread_local! { static ENGINE: RefCell<Engine> = RefCell::default(); }
+
+impl Engine {
+    fn play(&mut self, i: usize, volume: f32, preview: bool, now: Instant) {
+        if volume <= 0.0 {
+            return;
+        }
+        if std::env::var_os("NUS_SOUND_TRACE").is_some() {
+            let key = EVENTS[i].0;
+            if preview {
+                eprintln!("SOUND_PREVIEW {key} resonance");
+            } else {
+                eprintln!("SOUND_EVENT agent.{key} resonance");
+            }
+        }
+        if crate::background_check::enabled() || std::env::var_os("NUS_SOUND_DRY_RUN").is_some() {
+            return;
+        }
+        if self
+            .player
+            .as_ref()
+            .is_none_or(|p| p.failed.load(Ordering::Relaxed))
+        {
+            self.player = Player::open(now);
+            self.unavailable = self.player.is_none();
+        }
+        if let Some(p) = &mut self.player {
+            p.used = now;
+            if let Ok(mut mixer) = p.mixer.lock() {
+                if preview {
+                    mixer.positions.fill(None);
+                }
+                mixer.volume = volume;
+                mixer.positions[i] = Some(0);
+            }
+        }
+    }
+}
+
 pub struct Sound {
-    pub player: Option<Player>,
     pub prefs: SoundPrefs,
-    last_hover: Instant,
-    /// The cue that played last and when, for the settings preview.
-    pub last: Option<(String, Instant)>,
 }
 
 impl Sound {
-    pub fn new(prefs: SoundPrefs) -> Sound {
-        Sound { player: Player::open(), prefs, last_hover: crate::clock::now(), last: None }
+    pub fn new(prefs: SoundPrefs) -> Self {
+        Self { prefs }
     }
 
-    /// Play the cue for an event, after the rules have had their say.
-    /// `over` is what rules.luau returned: Some(Some(name)) to pick,
-    /// Some(None) for quiet, None for the default.
-    pub fn event(&mut self, event: &str, over: Option<Option<String>>) {
-        if !self.prefs.enabled {
+    pub fn apply_prefs(&mut self, mut prefs: SoundPrefs) {
+        prefs.volume = prefs.volume.clamp(0.0, 1.0);
+        let changed = self.prefs.enabled != prefs.enabled
+            || self.prefs.muted != prefs.muted
+            || self.prefs.volume != prefs.volume;
+        self.prefs = prefs;
+        if changed {
+            self.update_output();
+        }
+    }
+
+    fn update_output(&self) {
+        ENGINE.with_borrow_mut(|engine| {
+            if !self.prefs.enabled || self.prefs.volume == 0.0 {
+                engine.player = None;
+                engine.gate = Gate::default();
+            } else if let Some(p) = &engine.player {
+                if let Ok(mut mixer) = p.mixer.lock() {
+                    mixer.volume = self.prefs.volume;
+                    for (i, voice) in mixer.positions.iter_mut().enumerate() {
+                        if !self.prefs.listens(i) {
+                            *voice = None;
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    pub fn set_enabled(&mut self, value: bool) {
+        self.prefs.enabled = value;
+        self.update_output();
+    }
+
+    pub fn set_volume(&mut self, value: f32) {
+        self.prefs.volume = value.clamp(0.0, 1.0);
+        self.update_output();
+    }
+
+    pub fn set_listens(&mut self, i: usize, enabled: bool) {
+        let Some(&(key, _, _)) = EVENTS.get(i) else {
+            return;
+        };
+        if enabled {
+            self.prefs.muted.remove(key);
+        } else {
+            self.prefs.muted.insert(key.to_owned());
+        }
+        self.update_output();
+    }
+
+    pub fn unavailable(&self) -> bool {
+        ENGINE.with_borrow(|e| {
+            e.unavailable
+                || e.player
+                    .as_ref()
+                    .is_some_and(|p| p.failed.load(Ordering::Relaxed))
+        })
+    }
+
+    pub fn preview(&mut self, i: usize) {
+        if i < COUNT {
+            ENGINE.with_borrow_mut(|e| e.play(i, self.prefs.volume, true, crate::clock::now()));
+        }
+    }
+
+    pub fn agent_event(&mut self, scope: u64, signal: Signal) {
+        let i = signal as usize;
+        if !self.prefs.enabled || self.prefs.volume <= 0.0 || !self.prefs.listens(i) {
             return;
         }
-        if event == "hover" {
-            if crate::clock::since(self.last_hover).as_millis() < 150 {
-                return;
+        let now = crate::clock::now();
+        ENGINE.with_borrow_mut(|e| {
+            if e.gate.admit(scope, signal, now) {
+                e.play(i, self.prefs.volume, false, now);
             }
-            self.last_hover = crate::clock::now();
-        }
-        let cue = match over {
-            Some(o) => o,
-            None => self.prefs.cue_for(event),
-        };
-        if let Some(c) = cue {
-            if std::env::var_os("NUS_SOUND_TRACE").is_some() {
-                eprintln!("SOUND_EVENT {event} {c}");
-            }
-            self.cue(&c);
-        }
+        });
     }
 
-    /// Play a cue by name, regardless of events (the Sound page's ▷).
-    pub fn cue(&mut self, name: &str) {
-        self.last = Some((name.to_string(), crate::clock::now()));
-        let v = self.prefs.volume;
-        if let Some(p) = self.player.as_mut() {
-            p.play(name, v);
-        }
+    /// Release output between runs, including after an opt-in preview while off.
+    pub fn tick(&self) {
+        ENGINE.with_borrow_mut(|engine| {
+            if engine
+                .player
+                .as_ref()
+                .is_some_and(|p| crate::clock::since(p.used) >= Duration::from_secs(2))
+            {
+                engine.player = None;
+            }
+        });
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+    use Signal::*;
 
     #[test]
-    fn every_cue_renders_audibly() {
-        for n in NAMES {
-            let r = recipe(n).unwrap();
-            let s = render(&r, 44_100);
-            let peak = s.iter().fold(0.0f32, |m, v| m.max(v.abs()));
-            assert!(peak > 0.02 && peak <= 1.0, "{n}: peak {peak}");
-            assert!(s.len() > 400, "{n} too short");
+    fn opt_in_is_separate_from_legacy_sounds_and_unmuting_round_trips() {
+        assert!(!SoundPrefs::default().enabled);
+        for old in [true, false] {
+            let prefs: SoundPrefs = serde_json::from_value(json!({
+                "enabled":old, "map":{"bell":"tick"}, "volume":0.45
+            }))
+            .unwrap();
+            let mut sound = Sound::new(prefs);
+            assert!(!sound.prefs.enabled);
+            assert_eq!(sound.prefs.volume, 0.45);
+            sound.set_enabled(true);
+            sound.set_listens(Edit as usize, false);
+            let saved = serde_json::to_value(&sound.prefs).unwrap();
+            assert_eq!(saved["enabled"], old);
+            assert_eq!(saved["map"]["bell"], "tick");
+            assert_eq!(saved["resonance_enabled"], true);
+            sound.apply_prefs(serde_json::from_value(saved).unwrap());
+            assert!(sound.prefs.enabled && !sound.prefs.listens(Edit as usize));
+            sound.set_listens(Edit as usize, true);
+            let saved = serde_json::to_value(&sound.prefs).unwrap();
+            assert_eq!(saved["muted"], json!([]));
+            sound.set_enabled(false);
         }
     }
 
     #[test]
-    fn defaults_map() {
-        let p = SoundPrefs::default();
-        assert_eq!(p.cue_for("tab.close").as_deref(), Some("droplet"));
-        assert_eq!(p.cue_for("hover"), None);
+    fn disabled_and_muted_signals_do_not_open_a_stream_or_consume_the_budget() {
+        let mut sound = Sound::new(SoundPrefs::default());
+        sound.agent_event(1, Command);
+        sound.set_listens(Edit as usize, false);
+        sound.set_enabled(true);
+        sound.agent_event(1, Edit);
+        sound.set_volume(0.);
+        sound.agent_event(1, NeedsInput);
+        sound.preview(0);
+        ENGINE.with_borrow(|e| {
+            assert!(e.player.is_none());
+            assert!(e.gate.last.iter().all(Option::is_none));
+        });
+    }
+
+    #[test]
+    fn matches_the_selected_work_session_and_resets_the_next_turn() {
+        let mut gate = Gate::default();
+        let now = Instant::now();
+        let events = [
+            (350, Command),
+            (1200, Edit),
+            (1770, Edit),
+            (2210, Command),
+            (3010, Edit),
+            (3990, NeedsInput),
+            (5740, Edit),
+            (6350, Edit),
+            (7050, Command),
+            (7650, Command),
+            (8950, TurnEnded),
+        ];
+        let heard = events
+            .into_iter()
+            .filter(|(ms, s)| gate.admit(1, *s, now + Duration::from_millis(*ms)))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            heard,
+            vec![
+                (350, Command),
+                (1200, Edit),
+                (3990, NeedsInput),
+                (8950, TurnEnded)
+            ]
+        );
+        assert!(gate.admit(1, Command, now + Duration::from_secs(10)));
+    }
+
+    #[test]
+    fn thirty_actions_across_windows_leave_room_for_urgent_transitions() {
+        let mut gate = Gate::default();
+        let now = Instant::now();
+        let mut hits = 0;
+        for i in 0..30 {
+            let t = now + Duration::from_millis(i * 145);
+            if gate.admit(i, if i % 3 == 0 { Command } else { Edit }, t) {
+                hits += 1;
+            }
+            if i == 20 {
+                assert!(gate.admit(8, NeedsInput, t));
+                assert!(!gate.admit(8, NeedsInput, t));
+                assert!(gate.admit(8, ControlGranted, t));
+                assert!(gate.admit(8, JobFailed, t));
+            }
+        }
+        assert_eq!(hits, 2);
+        assert!(!gate.admit(100, Edit, now + Duration::from_millis(4999)));
+        assert!(gate.admit(100, Edit, now + Duration::from_millis(5000)));
+    }
+
+    #[test]
+    fn clips_are_the_audition_format_and_waveform_peaks_are_normalized() {
+        for (i, ms) in [143, 212, 452, 348, 342, 234].into_iter().enumerate() {
+            let bytes = CLIPS[i];
+            assert_eq!(&bytes[0..4], b"RIFF");
+            assert_eq!(&bytes[8..16], b"WAVEfmt ");
+            assert_eq!(&bytes[20..24], &[1, 0, 1, 0]);
+            assert_eq!(&bytes[24..28], &24000u32.to_le_bytes());
+            assert_eq!(&bytes[34..40], b"\x10\x00data");
+            assert_eq!(bytes.len(), 44 + ms * 48);
+            let peak = samples(i).map(f32::abs).fold(0., f32::max);
+            assert!((0.04..0.18).contains(&peak));
+            assert!(waveform(i).contains(&1.0));
+            assert!(waveform(i).iter().all(|x| (0.0..=1.0).contains(x)));
+        }
+    }
+
+    #[test]
+    fn native_mixer_drains_all_six_clips_at_device_rates_and_duplicates_mono() {
+        for rate in [24_000, 44_100, 48_000, 96_000] {
+            let mut m = Mixer::new(rate);
+            m.volume = 0.8;
+            for i in 0..COUNT {
+                m.positions[i] = Some(0);
+                let mut stereo = vec![1.0f32; rate as usize];
+                for buffer in stereo.chunks_mut(256) {
+                    m.render(buffer, 2);
+                }
+                assert!(m.positions.iter().all(Option::is_none));
+                assert!(stereo
+                    .chunks_exact(2)
+                    .all(|f| f[0] == f[1] && f[0].abs() < 0.2));
+                assert!(stereo.iter().any(|x| x.abs() > 0.025));
+                assert_eq!(stereo.last(), Some(&0.));
+                if rate == 24_000 {
+                    assert!(samples(i)
+                        .zip(stereo.iter().step_by(2))
+                        .all(|(original, y)| original * 0.8 == *y));
+                }
+            }
+            m.positions.fill(Some(0));
+            let mut mono = vec![0i16; rate as usize / 2];
+            m.render(&mut mono, 1);
+            assert!(mono.iter().any(|x| *x != 0));
+            assert!(!mono.iter().any(|x| *x == i16::MAX || *x == i16::MIN));
+        }
     }
 }

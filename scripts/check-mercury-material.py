@@ -23,6 +23,7 @@ def run(name, steps, *, reduced=False, width=1100, height=900, reuse=False):
     profile.mkdir(parents=True, exist_ok=True)
     if not reuse:
         (profile / "onboarded").write_text("skip")
+        (profile / "mercury.json").write_text(json.dumps({"version": "0.0.3"}))
         (profile / "settings.json").write_text(json.dumps({
             "window_rect": [80, 80, width, height], "theme_mode": "paper",
             "motion": {"register": 0.5, "reduce": reduced},
@@ -42,19 +43,24 @@ def run(name, steps, *, reduced=False, width=1100, height=900, reuse=False):
                                 stdout=log, stderr=subprocess.STDOUT, timeout=120)
     log = (evidence / "run.log").read_text()
     assert result.returncode == 0 and "panicked" not in log, log[-5000:]
-    assert (profile / "mercury.json").is_file(), "Settings did not claim Mercury"
+    assert json.loads((profile / "mercury.json").read_text()) == {"version": "0.0.3"}
     assert json.loads((profile / "settings.json").read_text())["behavior"]["app_icon"] == "Mercury"
     print("PASS", name, "relaunch" if reuse else "", flush=True)
     return evidence
 
 
-claim = """looktab 5
+select = """asserticon Newsreader
+mercurycheck
+looktab 5
 wait 300
-settingsscroll 300
-wait 250
 settingseek AppIcon(Mercury)
 shot icon-choices
-settingclick AppIcon(Mercury)
+iconchoose Mercury
+wait 350
+asserticon Mercury
+mercurystate absent
+settingseek Mercury
+settingclick Mercury
 wait 1000
 mercurycheck
 mercurypresentationcheck
@@ -67,7 +73,7 @@ mercurystate closed
 wait 500
 shot selected-mercury
 """
-selection = run("selection", claim + """theme nord
+selection = run("selection", select + """theme nord
 wait 1200
 shot signal-nord
 theme dracula
@@ -79,7 +85,7 @@ shot signal-red
 """)
 rows = [json.loads(line) for line in (selection / "dock/events.jsonl").read_text().splitlines()]
 stills = [row for row in rows if row["event"] == "mercury-still"]
-assert any(row["event"].startswith("mercury-intro-") for row in rows), "Claim skipped its intro"
+assert any(row["event"].startswith("mercury-intro-") for row in rows), "Selection skipped its intro"
 assert not any("mercury-liquid" in row["event"] for row in rows), "Dock retained idle animation"
 pairs, colors = [], []
 for color in ("c8102e", "88c0d0", "bd93f9"):
@@ -100,18 +106,18 @@ for comparison in readback:
 
 profile = root / "selection/profile"
 receipt = (profile / "mercury.json").read_bytes()
-run("selection", "asserticon Mercury\nmercurycheck\nlooktab 5\nwait 500\nsettingsscroll 300\nwait 500\nshot persisted-mercury", reuse=True)
+run("selection", "asserticon Mercury\nmercurycheck\nlooktab 5\nwait 500\nsettingseek AppIcon(Mercury)\nwait 500\nshot persisted-mercury", reuse=True)
 assert (profile / "mercury.json").read_bytes() == receipt
 
-reduced = run("reduced", claim, reduced=True)
+reduced = run("reduced", select, reduced=True)
 a = Image.open(reduced / "screens/reveal-a-paper.png").convert("RGB")
 b = Image.open(reduced / "screens/reveal-b-paper.png").convert("RGB")
 assert ImageChops.difference(a, b).getbbox() is None, "Reduced-motion reveal moved"
 for name, width, height in (("narrow", 480, 640), ("short", 800, 420)):
-    run(name, claim, reduced=True, width=width, height=height)
+    run(name, select, reduced=True, width=width, height=height)
 
 report = {"passed": True, "evidence": str(root), "colors": colors,
-          "native_readback": readback, "settings": "claimed and selected through App icon tile",
+          "native_readback": readback, "settings": "selected through App icon tile",
           "persistence": "selection and receipt retained on relaunch",
           "presentation": "normal, reduced motion, narrow and short windows"}
 (root / "validation.json").write_text(json.dumps(report, indent=2) + "\n")

@@ -1,0 +1,180 @@
+# Use real local pages. The active child keeps its draft across changes of
+# density, sidebar width, and appearance. The last tab starts below the fold
+# in the shortest window. All sidebar clicks use the actual painted targets.
+windowsize 1200 800
+sidebarwidth 268
+appearance paper
+swipelinks stack
+tab {fixture}/child-tab.html?parent
+awaitpage Swipe back
+awaitpaint
+eval document.title='Reading list'
+awaitreply Reading list
+pagepoint 90 30
+wait 900
+assertlayout tabs=3 active=2 left=web
+awaitpaint
+eval document.title='Field notes'; draft.value='Keep this draft'; location.search
+awaitreply ?child
+
+tab {fixture}/documents-records.csv
+awaitpage documents-records.csv
+tab {fixture}/documents-values.json
+awaitpage documents-values.json
+tab {fixture}/documents-columns.tsv
+awaitpage documents-columns.tsv
+tab {fixture}/documents-lines.txt
+awaitpage documents-lines.txt
+tab {fixture}/documents-outline.md
+awaitpage documents-outline.md
+tab {fixture}/viewer.md
+awaitpage viewer.md
+awaitpaint
+wait 350
+assertappearance paper
+assertlayout tabs=9 active=8
+sidebarcheck
+tabcheck index
+shot index-documents
+tabdragbefore 8 7
+wait 240
+tabcheck index
+tabdragbefore 8 7
+wait 240
+# Inactive stacks are implicitly folded. One click should expand the tree.
+sideclick Fold(1)
+wait 320
+assertlayout tabs=9 active=1
+tabcheck index
+
+activatetab 2
+awaitpaint
+wait 350
+assertlayout tabs=9 active=2
+tabcheck index
+shot index-child
+sideclick Fold(1)
+wait 350
+assertlayout tabs=9 active=1
+tabcheck index
+shot index-folded
+# Direct navigation to a hidden child reopens its ancestors.
+activatetab 2
+awaitpaint
+wait 300
+tabcheck index
+
+# Take height away with the same tab set. Check both themes in dense mode.
+windowsize 1200 470
+awaitpaint
+wait 250
+tabcheck dense
+shot dense-paper
+appearance ink
+wait 350
+assertappearance ink
+tabcheck dense
+shot dense-ink
+
+# Moving to the final tab must reveal it even after the list overflows.
+windowsize 1200 330
+activatetab 8
+awaitpaint
+wait 400
+assertlayout tabs=9 active=8
+tabcheck dense
+shot dense-last
+scrollat 120 220 1000 px
+wait 350
+assertlayout tabs=9 active=8
+tabcheck scrolled
+shot dense-scrolled
+activatetab 1
+activatetab 2
+awaitpaint
+wait 350
+tabcheck dense
+eval location.search+'|'+draft.value
+awaitreply ?child|Keep this draft
+eval draft.value='';true
+awaitreply true
+sideclick Close(2)
+wait 850
+assertnodialog
+assertlayout tabs=8 active=1 left=web
+eval location.search
+awaitreply ?parent
+tabcheck dense
+
+# On the opposite side the opening of the selected row must face the page.
+windowsize 1200 800
+sidebarside right
+sidebardrag 224
+activatetab 7
+awaitpaint
+wait 350
+assertlayout tabs=8 active=7
+sidebarcheck
+tabcheck index
+shot index-right-ink
+compact
+wait 250
+sidebarcheck
+shot index-icons
+compact
+wait 250
+tabcheck index
+# With the same window size, grow the list until it no longer fits.
+sidebarside left
+sidebarwidth 268
+appearance paper
+tab {fixture}/child-tab.html?extra
+awaitpage Swipe back
+eval document.title='Acoustic studies'
+awaitreply Acoustic studies
+tab {fixture}/media.html?list
+awaitpage Background check
+awaitpaint
+eval document.title='Recordings'
+awaitreply Recordings
+tab {fixture}/child-tab.html?other
+awaitpage Swipe back
+eval document.title='Archive'
+awaitreply Archive
+tab {fixture}/child-tab.html?references
+awaitpage Swipe back
+eval document.title='References'
+awaitreply References
+wait 350
+tabcheck dense
+activatetab 7
+awaitpaint
+wait 300
+tabcheck dense
+shot dense-by-count
+tabdragbefore 11 10
+wait 240
+tabcheck dense
+
+# Close three of the extra pages. Location lines should return without a
+# resize or settings change, including after dragging the last two tabs.
+activatetab 11
+wait 320
+sideclick Close(11)
+wait 600
+assertlayout tabs=11
+activatetab 10
+wait 320
+sideclick Close(10)
+wait 600
+assertlayout tabs=10
+activatetab 8
+wait 320
+sideclick Close(8)
+wait 600
+activatetab 7
+awaitpaint
+wait 320
+assertlayout tabs=9 active=7
+tabcheck index
+shot index-restored

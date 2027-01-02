@@ -46,48 +46,49 @@ before calling automatic installation production-validated.
 
 ## Mercury
 
-**Settings → Look → App icon → Mercury** shows the silver icon and **Claim Mercury**
-(**Replay Mercury** once earned). Mercury is not part of Welcome or onboarding,
-and visiting Settings never claims it automatically. The profile card retains
-**Used since**. Eligibility is local:
-the window closes at whichever happens first, **2027-01-01 00:00:00 UTC**
-or this installation first running **1.0.0 or later**. Version 1.0.0 itself
-cannot claim. A local closure marker prevents downgrading from reopening claims.
-The version trigger is this installation, not the global publication date. A successful claim writes its
-time and original version before showing the silver-n ceremony, so interruption
-of the animation does not lose the award. Reduced motion shows a static award
-with the same text and Continue control. The ceremony can be replayed. Claim and replay share the standard nus
-outlined rectangular button treatment and hard offset shadow.
+**Settings → Look → App icon** opens with **Standard** and the Newsreader n
+on a new profile, including on nus 0.x. Click anywhere on the Standard card to
+open its full-width list. Hover or use the arrow keys to preview Newsreader,
+Plex, Plex Italic, Silkscreen, Bungee or Rubik Mono on the card. Click a row
+or press Enter to select it. Escape cancels the preview. nus remembers your
+choice while you use Mercury. The running app changes its icon without
+altering the signed package. [Design your own icon](https://cbassuarez.com/nus.dev/icons/)
+opens the design kit and submission instructions.
 
-The claim presentation uses the selected Tidal Mercury artwork with two beads
-at the orbit tip. A white cyclorama, soft contact shadow and a procedural field of
-twinkling stars surround the icon inside the modal only. A continuous ordered
-dither pattern follows the pointer and dissolves over 2.3 seconds.
-The icon's reflections flow along its strokes while the authored silhouette
-stays fixed, continuously while the modal is open. The larger Settings preview
-uses the same flow while visible. The existing claim fade-in is preserved. **Continue** and
-Escape return to Settings; Enter or Space activates Continue. Reduced motion
-presents a fully static scene immediately. Screen readers receive a modal tree
-containing only the Continue action.
+**Mercury** is available to profiles used with any 0.x build outside private
+mode. Selecting the silver tile switches icons. **Watch reveal** shows the
+animation separately. A fresh 1.0.0 or newer profile shows Standard alone.
+Returning users keep their selection, including the old Automatic setting
+when it represented a manual Mercury claim.
 
-The saved receipt remains earned after the date or version window closes. It
-changes the running app icon; it does not rewrite signed bundle resources. On
-macOS, claim, replay and launch draw a new silver shell over the currently
-displayed Dock icon. The base stays visible until the final part of the loop,
-then retires as the coating completes. A connected liquid front is fed by a
-mercury bead. The stems, arch and orbit fill along their natural paths; the two
-orbital beads collect last. The Dock then settles on the approved still artwork
-and its animation timer stops. Only the current construction frame is decoded;
-the claim scene and Settings preview retain their flowing reflections. The OS owns the
-bounce; no extra jump is animated. The closed app's Finder/Dock bundle icon
-remains the distributed icon. Other desktop launchers keep the still icon.
-The receipt belongs to the local profile and can travel through explicitly
-configured encrypted profile sync. “Used since” is the profile creation date,
-not a globally verified account-registration date.
+At startup on 0.x, nus records only the release version in
+`profile/mercury.json`. For older profiles, a manual claim, an old 0.x
+closure marker or an earlier 0.x version recorded at upgrade or import
+also qualifies. An existing manual claim retains its original timestamp.
+The receipt follows the profile through encrypted sync and backup. Sync
+gives a prior manual claim priority over a new device's automatic receipt.
+Private sessions neither issue nor use receipts.
 
-There is no first-1,000 cap, worldwide user number, claim endpoint or usage
-telemetry. Local clock/profile editing can change eligibility; that is an
-intentional consequence of a local commemorative award, not enforceable scarcity.
+Eligibility requires no network request, telemetry, account, identifier or
+clock check. It is a local memento. Deleting the profile without retaining
+a backup or synced copy loses the record, and editing local files can
+change it.
+
+The reveal uses the Tidal Mercury artwork with two beads at the orbit tip.
+A white cyclorama, contact shadow and twinkling stars surround the icon.
+A dither pattern follows the pointer and dissolves over 2.3 seconds.
+Reflections follow the strokes while the silhouette stays fixed. Continue
+or Escape returns to Settings. Enter and Space activate Continue. Reduced
+motion shows the still scene immediately. Screen readers receive a modal
+tree containing only the Continue action.
+
+On macOS, selecting or launching with Mercury draws a new silver shell over
+the current Dock icon. A bead feeds the liquid front through the stems, arch
+and orbit, collecting the two orbital beads last. The base retires as the
+coating completes. Only the current construction frame is decoded. The Dock
+settles on the still artwork and the animation timer stops. macOS controls
+the bounce. Finder and the closed app retain the distributed icon. Other
+desktop launchers keep the still icon.
 
 References: [GitHub Releases API](https://docs.github.com/en/rest/releases/releases),
 [GitHub asset digests](https://github.blog/changelog/2025-06-03-releases-now-expose-digests-for-release-assets/).

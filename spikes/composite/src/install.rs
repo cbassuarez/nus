@@ -85,8 +85,8 @@ fn package_identity(exe:&Path)->std::io::Result<String>{
     Ok(format!("{:x}",hash.finish()))
 }
 
-/// Only the verified in-app updater registers this continuation. Redownloads
-/// retain their separate onboarding/import behavior.
+/// Only the verified in-app updater can continue an Own profile. Ordinary
+/// redownloads use their channel's shared profile.
 pub fn continue_after_update(current:&Path,candidate:&Path)->std::io::Result<()> {
     let channel=current.parent().ok_or_else(||std::io::Error::other("No installation channel"))?;
     if !matches!(channel.file_name().and_then(|n|n.to_str()),Some("release"|"preview"|"development")) || !current.join("profile").is_dir(){return Err(std::io::Error::other("Updates require an installed profile"));}
@@ -113,15 +113,29 @@ fn resolve(base: &Path, channel: &str, identity: &str) -> std::io::Result<(PathB
     std::fs::create_dir_all(&channel_root)?;
     // Serialize placement and migration before any copy opens its profile.
     let _placement_guard = nus_compat::profile::Guard::acquire(&channel_root)?;
-    let continues = channel_root.join(format!("{identity}.update")).exists();
-    if continues || is_separate(&channel_root, identity) {
+    if is_separate(&channel_root, identity)? {
         return Ok((prepare(base, channel, identity)?, true));
     }
     Ok((shared(base, channel)?, false))
 }
 
-fn is_separate(channel_root: &Path, identity: &str) -> bool {
-    std::fs::read_to_string(channel_root.join("separate")).is_ok_and(|s| s.lines().any(|l| l.trim() == identity))
+fn read_marker(path: &Path) -> std::io::Result<Option<String>> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+// The updater binds a new identity to its original Own profile. Keep that
+// binding even when Shared is chosen so switching back finds the same data.
+fn is_separate(channel_root: &Path, identity: &str) -> std::io::Result<bool> {
+    let choices = read_marker(&channel_root.join("separate"))?.unwrap_or_default();
+    if choices.lines().any(|l| l.trim().strip_prefix("shared:") == Some(identity)) {
+        return Ok(false);
+    }
+    Ok(choices.lines().any(|l| l.trim() == identity)
+        || channel_root.join(format!("{identity}.update")).try_exists()?)
 }
 
 /// The channel's shared profile. The first time, the profile last used in
@@ -131,7 +145,7 @@ fn shared(base: &Path, channel: &str) -> std::io::Result<PathBuf> {
     let channel_root = base.join("installs").join(channel);
     let root = channel_root.join(SHARED);
     if !root.join("profile").exists() {
-        if let Some(last) = last_root(&channel_root).filter(|r| r.file_name().is_some_and(|n| n != SHARED)) {
+        if let Some(last) = last_root(&channel_root)? {
             let guard = nus_compat::profile::Guard::acquire(&last)?;
             // Windows cannot rename the enclosing directory with a locked
             // child file. Keep that file in place and move the live profile
@@ -175,34 +189,93 @@ fn move_locked_contents(from: &Path, to: &Path, mut move_entry: impl FnMut(&Path
     Ok(())
 }
 
-/// The root of the profile this channel used last, when it is one of its own.
-fn last_root(channel_root: &Path) -> Option<PathBuf> {
-    let profile = PathBuf::from(std::fs::read_to_string(channel_root.join("last-install")).ok()?.trim());
-    let root = profile.parent()?.to_path_buf();
-    let inside = root.parent()?.canonicalize().ok()? == channel_root.canonicalize().ok()?;
-    (inside && profile.join("settings.json").is_file()).then_some(root)
+/// A stale pointer must not cause a move or an import offer from another
+/// channel. Retain the original spelling for paths under a system alias.
+fn recorded_profile(channel_root: &Path) -> std::io::Result<Option<PathBuf>> {
+    let Some(pointer) = read_marker(&channel_root.join("last-install"))? else { return Ok(None) };
+    let profile = PathBuf::from(pointer.trim());
+    let Some(root) = profile.parent() else { return Ok(None) };
+    if profile.file_name().is_none_or(|name| name != "profile")
+        || !root.symlink_metadata().is_ok_and(|m| m.is_dir())
+        || !profile.symlink_metadata().is_ok_and(|m| m.is_dir())
+        || root.canonicalize()?.parent() != Some(channel_root.canonicalize()?.as_path())
+    {
+        return Ok(None);
+    }
+    Ok(Some(profile))
+}
+
+/// A legacy installation can have a name and shells before settings have
+/// ever been saved. If its last-install pointer went missing, only continue
+/// a single unambiguous profile. Own copies (including in-app updates) and
+/// links are never candidates for migration into Shared.
+fn last_root(channel_root: &Path) -> std::io::Result<Option<PathBuf>> {
+    let last = recorded_profile(channel_root)?.map(|p| p.canonicalize()).transpose()?;
+    let choices = read_marker(&channel_root.join("separate"))?.unwrap_or_default();
+    let mut own = std::collections::HashSet::new();
+    for entry in std::fs::read_dir(channel_root)? {
+        let entry = entry?;
+        if entry.path().extension().is_some_and(|ext| ext == "update") && entry.file_type()?.is_file() {
+            let binding = std::fs::read_to_string(entry.path())?;
+            if let Ok(root) = Path::new(&binding).canonicalize() {
+                own.insert(root);
+            }
+        }
+    }
+    let mut candidate = None;
+    let mut ambiguous = false;
+    for entry in std::fs::read_dir(channel_root)? {
+        let entry = entry?;
+        let id = entry.file_name();
+        if id == SHARED || !entry.file_type()?.is_dir() || choices.lines().any(|l| id == l.trim()) {
+            continue;
+        }
+        let root = entry.path();
+        let profile = root.join("profile");
+        if !profile.symlink_metadata().is_ok_and(|m| m.is_dir()) || own.contains(&root.canonicalize()?) {
+            continue;
+        }
+        let known = ["settings.json", "me.json", "shells.json", "session.json", ".vault-id", "compatibility.json"];
+        if !known.iter().any(|f| profile.join(f).symlink_metadata().is_ok_and(|m| m.is_file())) {
+            continue;
+        }
+        if last.as_ref() == Some(&profile.canonicalize()?) {
+            return Ok(Some(root));
+        }
+        ambiguous |= candidate.replace(root).is_some();
+    }
+    Ok(candidate.filter(|_| !ambiguous))
 }
 
 /// Settings · PROFILE: keep this copy's own profile (`true`) or share the
 /// channel's. Takes effect when the copy starts again.
 pub fn set_separate(separate: bool) -> std::io::Result<()> {
     let Some(p) = placement() else { return Err(std::io::Error::other("This copy has no installation profile")) };
+    choose_profile(p, separate)
+}
+
+fn choose_profile(p: &Placement, separate: bool) -> std::io::Result<()> {
+    let _guard = nus_compat::profile::Guard::acquire(&p.channel_root)?;
     let path = p.channel_root.join("separate");
-    let text = std::fs::read_to_string(&path).unwrap_or_default();
-    let mut ids: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty() && *l != p.identity).collect();
+    let text = read_marker(&path)?.unwrap_or_default();
+    let shared = format!("shared:{}", p.identity);
+    let mut ids: Vec<&str> = text.lines().map(str::trim)
+        .filter(|l| !l.is_empty() && *l != p.identity && *l != shared).collect();
     if separate {
         ids.push(&p.identity);
+    } else if p.channel_root.join(format!("{}.update", p.identity)).try_exists()? {
+        ids.push(&shared);
     }
     let mut out = ids.join("\n");
     if !out.is_empty() {
         out.push('\n');
     }
-    std::fs::write(path, out)
+    crate::security::write_secret(&path, out.as_bytes())
 }
 
 /// Whether this copy will keep its own profile from its next launch.
 pub fn wants_separate() -> bool {
-    placement().is_some_and(|p| is_separate(&p.channel_root, &p.identity))
+    placement().is_some_and(|p| is_separate(&p.channel_root, &p.identity).unwrap_or(p.separate))
 }
 
 /// The other profiles in this channel: copies that kept their own, and
@@ -216,10 +289,15 @@ pub fn other_profiles() -> Vec<PathBuf> {
 
 fn prepare(base: &Path, channel: &str, identity: &str) -> std::io::Result<PathBuf> {
     let channel_root = base.join("installs").join(channel);
-    if let Ok(previous)=std::fs::read_to_string(channel_root.join(format!("{identity}.update"))) {
+    if let Some(previous) = read_marker(&channel_root.join(format!("{identity}.update")))? {
         let previous=PathBuf::from(previous);
         if let (Ok(root),Ok(allowed))=(previous.canonicalize(),channel_root.canonicalize()) {
-            if root.parent()==Some(allowed.as_path()) && root.join("profile").is_dir(){return Ok(root);}
+            if root.parent() == Some(allowed.as_path())
+                && root.file_name().is_some_and(|n| n != SHARED)
+                && root.join("profile").symlink_metadata().is_ok_and(|m| m.is_dir())
+            {
+                return Ok(root);
+            }
         }
         return Err(std::io::Error::other("Update profile continuation is invalid; original profile preserved"));
     }
@@ -228,15 +306,15 @@ fn prepare(base: &Path, channel: &str, identity: &str) -> std::io::Result<PathBu
     let exists = profile.exists();
     std::fs::create_dir_all(&profile)?;
     if !exists {
-        let previous = std::fs::read_to_string(channel_root.join("last-install")).ok()
-            .map(PathBuf::from).filter(|p| p.join("settings.json").is_file())
+        let previous = recorded_profile(&channel_root)?
+            .filter(|p| p != &profile && p.join("settings.json").is_file())
             .or_else(|| base.join("profile/settings.json").is_file().then(|| base.join("profile")));
         if let Some(previous) = previous {
             std::fs::write(profile.join("previous-install"), previous.to_string_lossy().as_bytes())?;
         }
         std::fs::write(profile.join("onboarding-pending"), b"1")?;
     }
-    std::fs::write(channel_root.join("last-install"), profile.to_string_lossy().as_bytes())?;
+    crate::security::write_secret(&channel_root.join("last-install"), profile.to_string_lossy().as_bytes())?;
     Ok(root)
 }
 
@@ -435,6 +513,114 @@ mod tests {
         }
         let roots = std::fs::read_dir(first.parent().unwrap()).unwrap().flatten().filter(|p| p.path().is_dir()).count();
         assert_eq!(roots, 1, "updates/reinstalls must not grow a second profile");
+    }
+
+    #[test]
+    fn a_stable_upgrade_preserves_the_profile_and_recovery_copy() {
+        use nus_compat::profile::{Contract, Guard};
+        let temp = tempfile::tempdir().unwrap();
+        let (first, _) = resolve(temp.path(), "release", "nus-0.0.3").unwrap();
+        let files = [
+            ("me.json", r#"{"name":"River","face":{"Emoji":"🦊"},"created":"2026-12-30"}"#),
+            ("shells.json", r#"[{"name":"Work","program":"/bin/sh","args":["-l"]}]"#),
+            ("settings.json", r#"{"schema":3,"preset_name":"custom"}"#),
+            ("session.json", "saved tabs"),
+            (".vault-id", "0123456789abcdef0123456789abcdef"),
+        ];
+        let guard = Guard::acquire(&first).unwrap();
+        guard.open(&Contract::new("0.0.3", 144, 3)).unwrap();
+        for (name, bytes) in files {
+            std::fs::write(first.join("profile").join(name), bytes).unwrap();
+        }
+        drop(guard);
+
+        let (next, separate) = resolve(temp.path(), "release", "nus-0.0.4").unwrap();
+        assert!(!separate);
+        assert_eq!(next, first);
+        let guard = Guard::acquire(&next).unwrap();
+        let generation = guard.open(&Contract::new("0.0.4", 144, 3)).unwrap().unwrap();
+        let snapshot = next.join("generations").join(generation).join("profile");
+        let (preview, _) = resolve(temp.path(), "preview", "nus-0.0.4-rc.1").unwrap();
+        for (name, bytes) in files {
+            assert_eq!(std::fs::read_to_string(next.join("profile").join(name)).unwrap(), bytes);
+            assert_eq!(std::fs::read_to_string(snapshot.join(name)).unwrap(), bytes);
+            assert!(!preview.join("profile").join(name).exists());
+        }
+    }
+
+    #[test]
+    fn migration_finds_a_single_legacy_profile_even_without_settings() {
+        for stale in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let old = prepare(temp.path(), "release", "old").unwrap();
+            std::fs::write(old.join("profile/me.json"), r#"{"name":"River"}"#).unwrap();
+            let marker = old.parent().unwrap().join("last-install");
+            if stale {
+                std::fs::write(marker, "missing/profile").unwrap();
+            } else {
+                std::fs::remove_file(marker).unwrap();
+            }
+            let (shared, _) = resolve(temp.path(), "release", "new").unwrap();
+            assert!(shared.join("profile/me.json").is_file());
+            assert!(!old.exists());
+        }
+    }
+
+    #[test]
+    fn a_stale_pointer_cannot_offer_another_channels_profile() {
+        let temp = tempfile::tempdir().unwrap();
+        let (preview, _) = resolve(temp.path(), "preview", "one").unwrap();
+        std::fs::write(preview.join("profile/settings.json"), "{}").unwrap();
+        let release = temp.path().join("installs/release");
+        std::fs::create_dir_all(&release).unwrap();
+        std::fs::write(release.join("last-install"), preview.join("profile").to_string_lossy().as_bytes()).unwrap();
+        let (current, _) = resolve(temp.path(), "release", "one").unwrap();
+        assert!(preview.join("profile/settings.json").exists());
+        assert!(!current.join("profile/settings.json").exists());
+        assert!(!current.join("profile/previous-install").exists());
+    }
+
+    #[test]
+    fn ambiguous_legacy_profiles_are_left_in_place() {
+        let temp = tempfile::tempdir().unwrap();
+        let a = prepare(temp.path(), "release", "one").unwrap();
+        let b = prepare(temp.path(), "release", "two").unwrap();
+        for root in [&a, &b] {
+            std::fs::write(root.join("profile/me.json"), "{}").unwrap();
+        }
+        std::fs::remove_file(a.parent().unwrap().join("last-install")).unwrap();
+        let (shared, _) = resolve(temp.path(), "release", "new").unwrap();
+        assert!(!shared.join("profile/me.json").exists());
+        assert!(a.join("profile/me.json").exists());
+        assert!(b.join("profile/me.json").exists());
+    }
+
+    #[test]
+    fn updated_own_copy_can_switch_to_shared_and_back_without_losing_either() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path();
+        let old = prepare(base, "release", "old").unwrap();
+        let channel = old.parent().unwrap();
+        std::fs::write(old.join("profile/settings.json"), "{}").unwrap();
+        std::fs::write(channel.join("separate"), "another\n").unwrap();
+        std::fs::write(channel.join("new.update"), old.to_string_lossy().as_bytes()).unwrap();
+        let (root, separate) = resolve(base, "release", "new").unwrap();
+        let p = Placement { channel_root: channel.into(), identity: "new".into(), root, separate };
+        assert!(p.separate && is_separate(channel, "new").unwrap());
+        assert_eq!(p.root, old.canonicalize().unwrap());
+
+        choose_profile(&p, false).unwrap();
+        assert!(!is_separate(channel, "new").unwrap());
+        let (shared, separate) = resolve(base, "release", "new").unwrap();
+        assert!(!separate);
+        assert!(!shared.join("profile/settings.json").exists());
+        assert!(old.join("profile/settings.json").exists());
+        std::fs::write(shared.join("profile/me.json"), "{}").unwrap();
+
+        choose_profile(&p, true).unwrap();
+        assert_eq!(resolve(base, "release", "new").unwrap(), (p.root, true));
+        assert!(is_separate(channel, "another").unwrap());
+        assert!(shared.join("profile/me.json").exists());
     }
 
     #[test]

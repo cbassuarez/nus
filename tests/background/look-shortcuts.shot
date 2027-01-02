@@ -1,0 +1,68 @@
+# Exercise the actual sidebar menu as well as the shortcuts inside Look.
+theme folio
+looktab 0
+wait 350
+settingsbounds
+shot folio-gallery
+marklook
+settingclick ThemeShortcut(0)
+wait 200
+asserttheme folio blueprint
+assertlookunchanged
+shot shortcut-preview
+key esc
+wait 200
+asserttheme folio
+trafficsize 420 540
+wait 350
+settingsbounds
+shot narrow-themes
+settingclick MoreShortcuts
+wait 180
+settingsbounds
+shot narrow-more
+settingclick Appearance
+wait 200
+settingclick ThemeSlot(false)
+wait 250
+settingsbounds
+shot narrow-assign
+key esc
+wait 180
+key esc
+wait 200
+# Resizing persists the window dimensions. Capture a fresh file baseline.
+assertlookrestored
+marklook
+settingseek Preset(10)
+settingclick Preset(10)
+wait 200
+asserttheme folio solarized
+settingclick ThemeVariant(false)
+wait 160
+assertchoice ThemeVariant(false)
+settingsbounds
+shot narrow-palette
+settingclick ThemeVariant(true)
+wait 160
+assertchoice ThemeVariant(true)
+assertlookunchanged
+settingclick CancelTheme
+wait 180
+asserttheme folio
+assertlookunchanged
+key esc
+trafficsize 1440 900
+wait 250
+sidebarwidth 268
+hover 1 250
+wait 350
+footer
+wait 400
+footercheck
+shot sidebar-menu
+footerscroll
+wait 500
+footercheck scrolled
+shot sidebar-scrolled
+key esc

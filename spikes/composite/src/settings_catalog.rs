@@ -18,16 +18,17 @@ fn switch(hit: Hit) -> Option<(&'static str, Hit, Hit, bool)> {
         ClickToSource => "OPEN SOURCE FROM A PAGE", Remember => "REMEMBER OPEN TABS",
         HandsSubmit => "CONFIRM FORM SUBMISSION", ProgressSidebar => "SIDEBAR PROGRESS", ProgressTaskbar => "TASKBAR PROGRESS",
         SshIntegration => "SHELL INTEGRATION OVER SSH", Selvedge => "LETTER PLACE EDGES", ForgeGit => "GIT USES THE FORGE SIGN-IN", Dedupe => "DUPLICATE PAGE NOTICE", SyncSession => "SYNC OPEN TABS", SyncNotes => "PERSONAL NOTES & HISTORY",
-        SyncAtQuit => "SYNC WHEN QUITTING", PortsToast => "NEW PORT NOTIFICATIONS", GithubNotices => "GITHUB NOTIFICATIONS", PortsProbe => "DETECT WEB SERVERS",
-        HatchAutohide => "HIDE HATCH WHEN UNFOCUSED", HatchStatus => "COMPACT WORK STATUS", HatchBackground => "KEEP NUS IN BACKGROUND", HatchDim => "DIM BEHIND MODAL", HatchNotify => "COMPLETION NOTICES", Phone => "PHONE ACCESS", SoundOn => "APP SOUNDS",
-        StartupSound => "LAUNCH SOUND", MenuEnabled=>if cfg!(target_os="macos"){"MENU BAR ICON"}else{"TRAY ICON"}, MenuNames=>"SHOW TASK & FILE NAMES", MenuRecent=>"INCLUDE FINISHED ITEMS"
+        SyncPersonal => "PERSONAL DATA & RULES", SyncSnapshots => "AUTOMATIC SNAPSHOTS", SyncAtQuit => "SYNC WHEN QUITTING", PortsToast => "NEW PORT NOTIFICATIONS", GithubNotices => "GITHUB NOTIFICATIONS", PortsProbe => "DETECT WEB SERVERS",
+        HatchAutohide => "HIDE HATCH WHEN UNFOCUSED", HatchStatus => "COMPACT WORK STATUS", HatchBackground => "KEEP NUS IN BACKGROUND", HatchDim => "DIM BEHIND MODAL", HatchNotify => "COMPLETION NOTICES", Phone => "PHONE ACCESS", SoundOn => "AGENT SOUNDS",
+        MenuEnabled=>if cfg!(target_os="macos"){"MENU BAR ICON"}else{"TRAY ICON"}, MenuNames=>"SHOW TASK & FILE NAMES", MenuRecent=>"INCLUDE FINISHED ITEMS"
     }
 }
 
 pub(super) fn is_action(hit: Hit) -> bool {
     matches!(hit, Hit::UpdateDetails(_) | Hit::UpdateCheck | Hit::UpdateInstall | Hit::UpdateConfirm | Hit::UpdateCancel | Hit::CopySupportDetails | Hit::RecoverPrevious | Hit::ProfileFolder | Hit::Report(_) | Hit::Workspace(_) | Hit::Play(_) | Hit::MeEdit(_) | Hit::MeCard | Hit::MeFolder | Hit::MeForget | Hit::MeWalk(_) |
-        Hit::SyncKey | Hit::SyncEdit(_) | Hit::SyncForget | Hit::SyncNow | Hit::ForgeForget |
+        Hit::SyncTool(_) | Hit::SyncKey | Hit::SyncEdit(_) | Hit::SyncForget | Hit::SyncNow | Hit::ForgeForget |
         Hit::CopyPhoneUrl | Hit::HandsForget | Hit::ForgetMemory | Hit::PortsHidden | Hit::DefaultDoc(_) | Hit::DefaultDocCheck | Hit::Starter(_) |
+        Hit::Appearance | Hit::ThemeSlot(_) | Hit::UseTheme | Hit::UndoTheme | Hit::CancelTheme | Hit::ThemeShortcut(_) | Hit::MoreShortcuts |
         Hit::Search | Hit::Preview | Hit::FooterDefaults | Hit::PlaceEdit | Hit::Welcome | Hit::MenuPreview | Hit::MenuMove(..) | Hit::ReloadRules | Hit::OpenRules | Hit::ResetRules | Hit::MakeDefault | Hit::Unregister | Hit::Widevine |
         Hit::ReloadAvatar | Hit::OpenProfileDir | Hit::ApplyBlueprint | Hit::Section(_))
 }
@@ -40,7 +41,7 @@ fn action_icon(hit: Hit) -> (&'static str, &'static str) {
         Hit::MeCard | Hit::MeWalk(_) => icons::USER,
         Hit::MeFolder => icons::FOLDER,
         Hit::SyncNow => icons::BROADCAST,
-        Hit::SyncKey | Hit::CopyPhoneUrl => icons::COPY,
+        Hit::SyncKey => icons::SHIELD, Hit::CopyPhoneUrl => icons::COPY,
         Hit::SyncEdit(_) => icons::PENCIL,
         Hit::HandsForget | Hit::ForgetMemory | Hit::SyncForget | Hit::MeForget | Hit::ForgeForget => icons::WARNING,
         Hit::PortsHidden => icons::RELOAD,
@@ -55,7 +56,7 @@ fn description(hit: Hit) -> Option<String> {
         Hit::Reaction(Reaction::Subtle) => "Let activity make small, quiet changes to the carapace.",
         Hit::Reaction(Reaction::Expressive) => "Give activity more visible movement while keeping the pace calm.",
         Hit::ReactTo(source, on) => return Some(format!("{} the carapace respond to {}.", if on { "Let" } else { "Do not let" }, source.name())),
-        Hit::ApplyBlueprint => "Apply the Blueprint palette, Areal Mono Medium, a gliding underline cursor and a subtle stitch texture.",
+        Hit::ApplyBlueprint => "Apply the Blueprint palette, Areal Mono Medium and a gliding underline cursor.",
         Hit::MenuEnabled(true)=>if cfg!(target_os="macos"){"Show nus in your menu bar."}else{"Show nus in your tray."},Hit::MenuEnabled(false)=>"Use the drawer from the nus footer only.",
         Hit::MenuSignal(crate::menu_drawer::SignalStyle::Dot)=>"A quiet mark with an activity or attention dot.",
         Hit::MenuSignal(crate::menu_drawer::SignalStyle::Count)=>"Show the number of active tasks and downloads.",
@@ -167,15 +168,16 @@ fn description(hit: Hit) -> Option<String> {
         Hit::MeForget => "Remove the profile identity and key.", Hit::MeCard => "Set up your name and picture.",
         Hit::MeFolder | Hit::OpenProfileDir => "Open the local profile folder.",
         Hit::MeWalk(0) => "Learn how the local profile works.", Hit::MeWalk(_) => "Connect a private sync repository.",
-        Hit::SyncKey => "Create or copy your encryption key.", Hit::SyncEdit(0) => "Choose a folder for encrypted sync.", Hit::SyncEdit(1) => "Set the repository used for sync.", Hit::SyncEdit(_) => "Enter a key from another device.",
+        Hit::SyncKey => "Review your private recovery words.", Hit::SyncEdit(0) => "Choose a folder for encrypted sync.", Hit::SyncEdit(1) => "Set the repository used for sync.", Hit::SyncEdit(_) => "Enter a key from another device.",
         Hit::SyncForget => "Forget this device's sync key.", Hit::SyncNow => "Send and receive profile changes.",
         Hit::HandsForget => "Clear remembered site permissions.", Hit::ForgetMemory => "Delete saved assistant memory.", Hit::PortsHidden => "Reset the hidden process list.",
         Hit::Starter(_) => "Replace the tab and window rules.", Hit::ResetRules => "Replace rules with the defaults.", Hit::ReloadRules => "Read changes from the rules file.", Hit::OpenRules => "Edit the rules in a new tab.",
         Hit::MakeDefault => "Ask the OS to open links with nus.", Hit::Unregister => "Remove nus's browser registration.",
         Hit::Widevine => "Download the Widevine module for DRM video now.",
+        Hit::OpenPasswords => "Open the Apple Passwords app. nus only fills sign-ins saved in this profile.",
         Hit::ForgetPasswords => "Delete every sign-in saved in this profile.",
         Hit::ForgetWallet => "Delete every card and address kept in this profile.",
-        Hit::Welcome => "Open onboarding and the app guide.", Hit::SoundOn(true) => "Play sounds for app events.", Hit::SoundOn(false) => "Mute app event sounds.",
+        Hit::Welcome => "Open onboarding and the app guide.", Hit::SoundOn(_) => "Hear agents and background jobs in nus. Repeated actions are grouped. Your own actions stay silent.",
         _ => return None,
     }.into();
     Some(text)
@@ -203,7 +205,7 @@ impl App {
                 for name in names {
                     if let Some(i)=source.iter().position(|(label,_)|label==name) {ordered.push(source.remove(i));}
                     let note=match name {
-                        "APPEARANCE"=>Some("Blueprint uses 14pt Areal Mono Medium, 1.25 line spacing, 0.25px column spacing, a steady 3px gliding underline, and 3% stitch texture on panes. It changes the palette and terminal appearance; your interface and editor fonts, layout and sounds stay as they are. Every setting remains adjustable."),
+                        "APPEARANCE"=>Some("Blueprint uses 14pt Areal Mono Medium, 1.25 line spacing, 0.25px column spacing and a steady 3px gliding underline. It changes the palette and terminal appearance; your interface and editor fonts, layout and sounds stay as they are. Every setting remains adjustable."),
                         "COMMAND LINE"=>Some("At the end of the line, Right or Ctrl+F accepts the visible suggestion; Alt/Option+Right accepts the next token. Tab opens Code; Tab or Enter inserts the selected choice, then Enter runs accepted text. Ctrl+R searches history; Up/Down recalls prefix matches or chooses in Code. Escape closes assistance and keeps your draft."),
                         "SHELLS"=>Some("Everything nus found on this machine, grouped, with how much of nus's integration each gets (hover a badge). Hidden ones stay here and in the palette; OPEN starts one now."),
                         "SHELL INTEGRATION"=>Some("Applies to new shells. Tracks the current folder, commands and exit codes so command navigation and status markers can work."),
@@ -504,10 +506,10 @@ impl App {
                 checked += 1;
             }
         }
-        for (slider,min,max) in [(Slider::TexScale,1.0,10.0),(Slider::BlinkPeriod,400.0,2400.0),(Slider::CurWeight,1.0,6.0),(Slider::CurGlow,0.0,1.0),(Slider::CurHdrGain,1.0,3.0),(Slider::Saturation,0.5,1.5)] {
+        for (slider,min,max) in [(Slider::DitherSpread,0.0,24.0),(Slider::BlinkPeriod,400.0,2400.0),(Slider::CurWeight,1.0,6.0),(Slider::CurGlow,0.0,1.0),(Slider::CurHdrGain,1.0,3.0),(Slider::Saturation,0.5,1.5)] {
             for v in [0.0,0.5,1.0] {
                 self.set_slider(slider,v);
-                let actual=match slider {Slider::TexScale=>self.surface.texture_scale,Slider::BlinkPeriod=>self.cursor.period as f32,Slider::CurWeight=>self.cursor.weight,Slider::CurGlow=>self.cursor.glow,Slider::CurHdrGain=>self.cursor.hdr_gain,_=>self.theme_edit.saturation};
+                let actual=match slider {Slider::DitherSpread=>self.surface.dither_spread,Slider::BlinkPeriod=>self.cursor.period as f32,Slider::CurWeight=>self.cursor.weight,Slider::CurGlow=>self.cursor.glow,Slider::CurHdrGain=>self.cursor.hdr_gain,_=>self.theme_edit.saturation};
                 assert!((actual-(min+v*(max-min))).abs()<0.01,"slider {slider:?} {v} -> {actual}");
             }
         }
@@ -532,7 +534,7 @@ impl App {
                 Control::Choice(v)|Control::Strip(v)=>text.extend(v.into_iter().map(|(s,_,_)|s)),
                 Control::Buttons(v)=>text.extend(v.into_iter().map(|(s,_,_)|s)),
                 Control::Tabs(v)=>text.extend(v.into_iter().map(|(_,_,s,_)|s)),
-                Control::Cards(v)=>text.extend(v.into_iter().map(|s|s.name)),
+                Control::Cards(v)=>text.extend(v.into_iter().map(|s|s.theme.name)),
                 Control::Tokens(v,_)=>{for(s,_,caption,_,_)in v{text.extend([s,caption]);}},
                 Control::Art(v)=>{for(_,s,caption,_,_,_)in v{text.extend([s,caption]);}},
                 Control::Pics(v)=>{for(s,caption,_,_,_)in v{text.extend([s,caption]);}},

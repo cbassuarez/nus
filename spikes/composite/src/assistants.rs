@@ -74,6 +74,7 @@ pub enum Field {
     Model(u8),
     Executable(u8),
     Font(u8),
+    FontSample,
 }
 #[derive(Clone, Debug, Default)]
 pub struct Connection {
@@ -661,10 +662,11 @@ impl App {
             Field::Connection(_) => unreachable!(),
             Field::Model(id) => format!("{} model", NAMES[id as usize]),
             Field::Executable(id) => format!("{} executable path", NAMES[id as usize]),
-            Field::Font(role) => format!(
-                "{} installed font",
-                ["Interface", "Terminal", "Editor"][role as usize]
-            ),
+            Field::Font(role) => return self.font_search_rows(role,input),
+            Field::FontSample => return vec![PaletteRow{
+                num:"Aa".into(), text:if input.is_empty() {"Use example text".into()} else {"Preview this text".into()},
+                action:Action::Preference(field,input.into())
+            }],
         };
         let mut rows = vec![PaletteRow {
             num: "✓".into(),
@@ -690,24 +692,6 @@ impl App {
                     }
                 }
             }
-            Field::Font(role) => {
-                self.load_own_fonts();
-                for (family, mono) in self.fonts.system_families() {
-                    if (role == 0 || mono)
-                        && (input.is_empty()
-                            || family.to_lowercase().contains(&input.to_lowercase()))
-                    {
-                        rows.push(PaletteRow {
-                            num: "Aa".into(),
-                            text: family.clone(),
-                            action: Action::Preference(field, family),
-                        });
-                        if rows.len() >= 10 {
-                            break;
-                        }
-                    }
-                }
-            }
             _ => {}
         }
         rows
@@ -730,11 +714,8 @@ impl App {
                 self.behavior.assistants.providers[id as usize].executable = value.into();
                 self.assistants.invalidate(id as usize);
             }
-            Field::Font(role) => {
-                if !self.set_system_font(role, value) {
-                    return;
-                }
-            }
+            Field::Font(role) => return self.stage_installed(role,value),
+            Field::FontSample => return self.edit_font_sample(value),
         }
         self.save_prefs();
         self.dirty = true;
@@ -828,7 +809,8 @@ impl App {
             Field::Executable(id) => self.behavior.assistants.providers[id as usize]
                 .executable
                 .clone(),
-            Field::Font(role) => self.behavior.typography.system[role as usize].clone(),
+            Field::Font(_) => String::new(),
+            Field::FontSample => self.font_sample_text(),
         };
         self.open_palette(PaletteMode::Preference(field));
         if let Some((_, q)) = self.palette.as_mut() {

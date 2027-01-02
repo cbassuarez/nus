@@ -643,6 +643,34 @@ mod imp {
             self.shelter.borrow().is_some()
         }
 
+        /// Element fullscreen puts the live view in a separate WebKit window.
+        /// On older macOS versions the view hierarchy is our only signal.
+        pub fn fullscreen(&self) -> bool {
+            if self.in_pip() { return false; }
+            if self.view.respondsToSelector(objc2::sel!(fullscreenState)) {
+                return unsafe { self.view.fullscreenState() } != objc2_web_kit::WKFullscreenState::NotInFullscreen;
+            }
+            self.at_home().is_none()
+        }
+
+        pub fn owns_fullscreen_key_window(&self) -> bool {
+            self.fullscreen() && self.view.window().is_some_and(|w| w.isKeyWindow())
+        }
+
+        pub fn leave_fullscreen(&self) {
+            if !self.fullscreen() { return; }
+            if self.view.respondsToSelector(objc2::sel!(closeAllMediaPresentationsWithCompletionHandler:)) {
+                unsafe { self.view.closeAllMediaPresentationsWithCompletionHandler(None) };
+            } else {
+                self.eval("if(document.fullscreenElement) document.exitFullscreen().catch(()=>{}); else if(document.webkitFullscreenElement) document.webkitExitFullscreen();");
+            }
+        }
+
+        /// Wait for both WebKit's exit animation and the live view to return.
+        pub fn ready_for_pip(&self) -> bool {
+            self.in_pip() || (!self.fullscreen() && self.at_home().is_some())
+        }
+
         /// Into nus's picture-in-picture `window`: the page fills the
         /// window's view beneath nus's drawing with only its video showing,
         /// and neither clicks nor the pointer reach it. False when it can't
@@ -826,6 +854,10 @@ mod imp {
         pub fn take_report(&self) -> Option<String> { None }
         pub fn eval(&self, _js: &str) {}
         pub fn in_pip(&self) -> bool { false }
+        pub fn fullscreen(&self) -> bool { false }
+        pub fn owns_fullscreen_key_window(&self) -> bool { false }
+        pub fn leave_fullscreen(&self) {}
+        pub fn ready_for_pip(&self) -> bool { true }
         pub fn enter_pip(&self, _window: &winit::window::Window) -> bool { false }
         pub fn fit_pip(&self) {}
         pub fn leave_pip(&self) {}

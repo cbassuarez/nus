@@ -1,0 +1,63 @@
+# Isolated loopback page, disposable profile, synthetic entries only.
+tab {autofill}/autofill.html
+awaitpage Autofill fixture
+wait 450
+eval field("secret").focus(); document.activeElement.id
+awaitreply secret
+wait 250
+assertautofill empty
+eval field("secret").blur(); field("account").value="demo@example.invalid"; field("secret").value="sample-for-local-fixture"; field("signin").requestSubmit(); "submitted"
+awaitreply submitted
+wait 500
+asserttoast Save Password
+toastpress chip
+wait 350
+asserttoast Password Saved
+eval field("signin").reset(); field("account").focus(); document.activeElement.id
+awaitreply account
+wait 300
+assertautofill login
+shot saved-sign-in
+key down
+key enter
+wait 200
+eval field("account").value==="demo@example.invalid" && field("secret").value==="sample-for-local-fixture" && !field("ignored").value && !field("decoy").value
+awaitreply true
+eval field("signin").reset(); field("first").focus(); document.activeElement.id
+awaitreply first
+wait 250
+assertautofill username
+key down
+key enter
+wait 200
+eval field("first").value==="demo@example.invalid" && !field("secret").value && !field("ignored").value
+awaitreply true
+eval field("fresh").focus(); document.activeElement.id
+awaitreply fresh
+wait 250
+assertautofill strong
+key down
+key enter
+wait 200
+eval field("fresh").value.length>=16 && field("fresh").value===field("confirmPw").value && !field("secret").value
+awaitreply true
+eval field("otp").focus(); document.activeElement.id
+awaitreply otp
+wait 200
+assertautofill none
+eval field("street").value="10 Test Street"; field("town").value="Example City"; field("shipping").requestSubmit(); "address submitted"
+awaitreply address submitted
+wait 450
+asserttoast Save Address
+toastpress chip
+wait 300
+asserttoast Address Saved
+eval field("shipping").reset(); field("street").focus(); document.activeElement.id
+awaitreply street
+wait 350
+assertautofill address
+key down
+key enter
+wait 200
+eval field("street").value==="10 Test Street" && field("town").value==="Example City"
+awaitreply true

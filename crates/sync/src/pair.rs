@@ -114,6 +114,31 @@ pub fn offer(
     announce: bool,
     cancel: &AtomicBool,
 ) -> Result<String, String> {
+    offer_with_approval(
+        listener,
+        code,
+        key_word,
+        device,
+        until,
+        announce,
+        cancel,
+        |_| true,
+    )
+}
+
+/// The desktop offer asks the trusted device before releasing the key.
+/// Receivers remain compatible with the CLI's existing direct offers.
+#[allow(clippy::too_many_arguments)]
+pub fn offer_with_approval(
+    listener: &TcpListener,
+    code: &str,
+    key_word: &str,
+    device: &str,
+    until: Duration,
+    announce: bool,
+    cancel: &AtomicBool,
+    approve: impl FnOnce(SocketAddr) -> bool,
+) -> Result<String, String> {
     let n = nameplate(code).ok_or("that is not a pairing code")?;
     let port = listener.local_addr().map_err(|e| e.to_string())?.port();
     listener.set_nonblocking(true).map_err(|e| e.to_string())?;
@@ -161,6 +186,13 @@ pub fn offer(
             e
         }
     })?;
+    if cancel.load(Ordering::Relaxed)
+        || !approve(stream.peer_addr().map_err(|e| e.to_string())?)
+        || cancel.load(Ordering::Relaxed)
+        || Instant::now() > deadline
+    {
+        return Err("Pairing cancelled. No key was sent.".into());
+    }
     let parcel = serde_json::json!({ "key": key_word, "device": device }).to_string();
     frame_out(&mut stream, &seal(&secret, "pair", parcel.as_bytes())).map_err(|e| e.to_string())?;
     let ack = frame_in(&mut stream).map_err(|e| e.to_string())?;
@@ -279,6 +311,35 @@ mod tests {
             &AtomicBool::new(false),
         );
         (offer.join().unwrap(), got)
+    }
+
+    #[test]
+    fn declining_a_matching_offer_sends_nothing() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let code = "7-orbit-ledger";
+        let worker = std::thread::spawn(move || {
+            offer_with_approval(
+                &listener,
+                code,
+                "nus5-abcd",
+                "desk",
+                Duration::from_secs(10),
+                false,
+                &AtomicBool::new(false),
+                |_| false,
+            )
+        });
+        let got = receive(
+            code,
+            "laptop",
+            Some(addr),
+            Duration::from_secs(10),
+            false,
+            &AtomicBool::new(false),
+        );
+        assert!(got.is_err());
+        assert!(worker.join().unwrap().unwrap_err().contains("cancelled"));
     }
 
     #[test]

@@ -1,0 +1,35 @@
+# A live form has no cached frame when brought back after the render deadline.
+# Session history may preserve form values across a reload. The marker cannot.
+tab {fixture}/little-draft.html
+awaitpage Little draft
+awaitpaint
+pagepoint 60 40
+key x
+wait 250
+eval window.liveDocument = 'original'; draft.value
+awaitreply x
+activatetab 0
+wait 450
+assertsleep 1 false
+dormantreturn 1
+wait 600
+assertnotranscript
+awaitpaint
+eval [window.liveDocument,draft.value,leaveRequests].join('|')
+awaitreply original|x|0
+shot dormant-resumed
+
+# Make sure the live document is interactive and a second return works.
+pagepoint 60 40
+key z
+wait 250
+eval [window.liveDocument,draft.value,leaveRequests].join('|')
+awaitreply original|xz|0
+activatetab 0
+wait 450
+dormantreturn 1
+wait 600
+assertnotranscript
+awaitpaint
+eval [window.liveDocument,draft.value,leaveRequests].join('|')
+awaitreply original|xz|0

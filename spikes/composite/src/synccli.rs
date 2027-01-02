@@ -27,22 +27,76 @@ fn profile_dir() -> PathBuf {
 
 /// The carriers, as the worker builds them: each with the root its sealed
 /// files sit under (rotation removes device folders there).
-struct Spec {
-    folder: Option<PathBuf>,
-    git: Option<(String, Option<String>)>,
+pub(crate) type Destination = (PathBuf, Box<dyn nus_sync::Carrier>);
+
+#[derive(Clone, Default, PartialEq, Eq)]
+pub(crate) struct Spec {
+    pub folder: Option<PathBuf>,
+    pub git: Option<String>,
+}
+
+pub(crate) fn git_at(profile: &Path, remote: &str) -> Result<nus_sync::Git, String> {
+    nus_sync::validate_git_remote(remote).map_err(|e| e.to_string())?;
+    let auth = crate::forge::sync_auth(remote)?;
+    Ok(nus_sync::Git::with_auth(remote, &profile.join("sync/git"), auth))
 }
 
 impl Spec {
-    fn build(&self, profile: &Path) -> Vec<(PathBuf, Box<dyn nus_sync::Carrier>)> {
-        let mut v: Vec<(PathBuf, Box<dyn nus_sync::Carrier>)> = Vec::new();
+    /// Authenticate every configured destination before a terminal join can
+    /// replace a local key or exchange any data.
+    fn complete_join(&self, profile:&Path, key:[u8;nus_sync::KEY_LEN], expected:Option<[u8;nus_sync::KEY_LEN]>, paired:bool) -> Result<(),String> {
+        let _guard=crate::syncui::try_profile_write()?;
+        if (self.folder.is_some() || self.git.is_some()) && !crate::syncui::stored_destinations_match(
+            self.folder.as_ref().and_then(|f|f.to_str()).unwrap_or_default(),self.git.as_deref().unwrap_or_default()) {
+            return Err("Destinations changed during setup. Please start again.".into())
+        }
+        if crate::syncui::key()!=expected || (expected.is_none() && profile.join("sync/key").try_exists().map_err(|e|e.to_string())?) {
+            return Err("The existing key is locked or changed during setup.".into());
+        }
+        if !paired && expected.is_some_and(|old|old!=key) {return Err("Disconnect and forget your existing key first.".into())}
+        let carriers=self.build(profile)?;
+        let mut published=false;
+        for (_,carrier) in &carriers {
+            carrier.before().and_then(|()|carrier.check_key(&key)).map_err(|e|e.to_string())?;
+            published |= !carrier.manifests(&key).is_empty();
+        }
+        if !paired && !carriers.is_empty() && !published {
+            return Err("No published profile was found. Check the destination and try again.".into());
+        }
+        if expected!=Some(key) {
+            if published {nus_sync::prefer_incoming(profile,&key).map_err(|e|e.to_string())?}
+            if let Err(e)=crate::syncui::save_key(&nus_sync::encode_key(&key)) {
+                if crate::syncui::key()!=Some(key) && published {let _=nus_sync::cancel_preference(profile);}
+                return Err(e)
+            }
+        }
+        Ok(())
+    }
+
+    // Resolve credentials on the worker. A disconnected drive cannot be
+    // silently recreated, and a healthy second destination can still run.
+    pub(crate) fn available(&self, profile: &Path) -> (Vec<Destination>, Vec<String>) {
+        let mut v: Vec<Destination> = Vec::new();
+        let mut errors = Vec::new();
         if let Some(f) = &self.folder {
-            v.push((f.clone(), Box::new(nus_sync::Folder { root: f.clone() })));
+            if f.is_dir() {
+                v.push((f.clone(), Box::new(nus_sync::Folder { root: f.clone() })));
+            } else {
+                errors.push("Sync folder unavailable. Reconnect the drive to resume.".into());
+            }
         }
-        if let Some((remote, auth)) = &self.git {
-            let work = profile.join("sync").join("git");
-            v.push((work.clone(), Box::new(nus_sync::Git::with_auth(remote, &work, auth.clone()))));
+        if let Some(remote) = &self.git {
+            match git_at(profile, remote) {
+                Ok(git) => v.push((git.work.clone(), Box::new(git))),
+                Err(e) => errors.push(e),
+            }
         }
-        v
+        (v,errors)
+    }
+
+    pub(crate) fn build(&self, profile: &Path) -> Result<Vec<Destination>, String> {
+        let (v, errors) = self.available(profile);
+        if errors.is_empty() { Ok(v) } else { Err(errors.join(" · ")) }
     }
 }
 
@@ -90,7 +144,9 @@ fn conflicts(profile: &Path) -> Vec<Value> {
             let p = e.path();
             let Ok(rel) = p.strip_prefix(profile) else { continue };
             let rel = rel.to_string_lossy().replace('\\', "/");
-            if p.is_dir() {
+            let Ok(kind)=e.file_type() else { continue };
+            if kind.is_symlink(){continue}
+            if kind.is_dir() {
                 // Sync's own clone and the browser's data are not the profile's files.
                 if !matches!(rel.as_str(), "sync" | "browser" | "cef" | "replay" | "generations") {
                     stack.push(p);
@@ -152,14 +208,8 @@ fn now() -> u64 {
 }
 
 impl App {
-    fn spec(&self) -> Spec {
-        let b = &self.behavior;
-        let folder = (!b.sync_folder.trim().is_empty()).then(|| PathBuf::from(b.sync_folder.trim()));
-        let git = (!b.sync_git.trim().is_empty()).then(|| {
-            let g = b.sync_git.trim().to_string();
-            let auth = crate::forge::load().filter(|f| f.clone_url == g).and_then(|_| crate::forge::auth_header());
-            (g, auth)
-        });
+    pub(crate) fn spec(&self) -> Spec {
+        let (folder,git) = self.sync_carriers();
         Spec { folder, git }
     }
 
@@ -177,17 +227,32 @@ impl App {
         }
     }
 
+    fn reload_restored_profile(&mut self, file: Option<&str>) {
+        if file == Some("mercury.json") {
+            crate::mercury::observe_installation(None);
+        }
+        self.apply_prefs(crate::prefs::Prefs::load());
+        self.refresh_icon();
+        self.rules.reload();
+        self.load_folders();
+        self.layout();
+    }
+
     /// What a finished job changes in the running app.
     fn finish_job(&mut self, name: Option<&'static str>, result: &Result<Value, String>) {
         let Ok(v) = result else { return };
         match name {
             Some("restore") if v.get("restored").is_some() => {
-                self.apply_prefs(crate::prefs::Prefs::load());
-                self.rules.reload();
-                self.load_folders();
-                self.layout();
+                self.reload_restored_profile(v.get("file").and_then(Value::as_str));
             }
-            Some("rotate" | "pair-receive") => self.sync_now(),
+            Some("rotate" | "join" | "pair-receive") if self.sync_ready() => {
+                if name == Some("rotate") {
+                    // Rotation can receive a receipt during its initial exchange.
+                    crate::mercury::observe_installation(None);
+                    self.refresh_icon();
+                }
+                self.sync_now();
+            }
             _ => {}
         }
     }
@@ -235,7 +300,7 @@ impl App {
             "notes" => (|| {
                 if let Some(enabled) = args.get("enabled").and_then(Value::as_bool) {
                     crate::syncui::set_notes_enabled(enabled)?;
-                    if enabled { self.sync_now(); }
+                    if enabled && self.sync_ready() { self.sync_now(); }
                 }
                 self.refresh_note_conflicts();
                 Ok(json!({ "enabled": crate::syncui::notes_enabled(), "conflicts": self.notes_side.conflicts }))
@@ -279,6 +344,15 @@ impl App {
                 });
                 started.map(|_| json!({ "job": "pair-offer", "code": code, "address": addr, "expires": 180, "discover": announce }))
             }
+            "join" => {
+                let Some(key)=s("key").and_then(|w|nus_sync::decode_any(&w)) else{return Some(Err("Enter a NUS key or 24 recovery words.".into()))};
+                let expected=crate::syncui::key();
+                let spec=self.spec();
+                self.start_job("join",move||{
+                    spec.complete_join(&profile,key,expected,false)?;
+                    Ok(json!({"joined":true}))
+                })
+            }
             "pair-receive" => {
                 let Some(code) = s("code") else { return Some(Err("pair-receive needs a code".into())) };
                 let expected = crate::syncui::key();
@@ -296,12 +370,12 @@ impl App {
                 let device = crate::me::device();
                 let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
                 self.sync.pair_cancel = Some(cancel.clone());
+                let spec=self.spec();
                 self.start_job("pair-receive", move || {
                     let (word, from) = nus_sync::pair::receive(&code, &device, direct, std::time::Duration::from_secs(120), discover, &cancel)?;
-                    if nus_sync::decode_key(&word).is_none() {
-                        return Err("the other device sent something that is not a key".into());
-                    }
-                    crate::syncui::finish_pairing(&word, expected)?;
+                    if cancel.load(std::sync::atomic::Ordering::Acquire) {return Err("Pairing cancelled.".into());}
+                    let key=nus_sync::decode_key(&word).ok_or("The other device did not send a profile key.")?;
+                    spec.complete_join(&profile,key,expected,true)?;
                     Ok(json!({ "device": from }))
                 })
             }
@@ -327,19 +401,24 @@ impl App {
             "devices" => {
                 let Some(key) = crate::syncui::key() else { return Some(Err("this device has no sync key yet: nus sync key".into())) };
                 let spec = self.spec();
-                let me = crate::me::device();
+
                 self.start_job("devices", move || {
-                    let carriers = spec.build(&profile);
+                    let me = nus_sync::enrollment::device_id(&profile).map_err(|e| e.to_string())?;
+                    let carriers = spec.build(&profile)?;
                     if carriers.is_empty() {
                         return Err("no carrier: a folder or a git remote first (nus sync folder · nus sync git · nus sync forge github)".into());
                     }
                     for (_, c) in &carriers {
-                        c.before().map_err(|e| format!("{}: {e}", c.name()))?;
+                        c.before().and_then(|()| c.check_key(&key)).map_err(|e| format!("{}: {e}", c.name()))?;
                     }
                     let refs: Vec<&dyn nus_sync::Carrier> = carriers.iter().map(|(_, c)| c.as_ref()).collect();
                     let list: Vec<Value> = nus_sync::devices(&key, &refs)
                         .into_iter()
-                        .map(|m| json!({ "device": m.device, "at": m.at, "files": m.files.len(), "nus": m.nus, "this": m.device == me }))
+                        .map(|m| {
+                            let tag = m.device.strip_prefix("nus-id-").and_then(|id| id.get(..6));
+                            json!({ "device": m.display_name(), "tag": tag, "at": m.at,
+                                    "files": m.files.len(), "nus": m.nus, "this": m.device == me })
+                        })
                         .collect();
                     Ok(json!({ "devices": list }))
                 })
@@ -347,14 +426,15 @@ impl App {
             "rotate" => {
                 let Some(old) = crate::syncui::key() else { return Some(Err("this device has no sync key yet: nus sync key".into())) };
                 let spec = self.spec();
-                let me = crate::me::device();
+
                 let session = self.behavior.sync_session;
                 self.library.flush(true);
                 self.start_job("rotate", move || {
                     if crate::syncui::key() != Some(old) {
                         return Err("The sync key changed before rotation. Try again.".into());
                     }
-                    let carriers = spec.build(&profile);
+                    let me = nus_sync::enrollment::device_id(&profile).map_err(|e| e.to_string())?;
+                    let carriers = spec.build(&profile)?;
                     if carriers.is_empty() {
                         return Err("no carrier to re-seal".into());
                     }
@@ -404,11 +484,10 @@ impl App {
                     std::fs::remove_file(&p).map_err(|e| e.to_string())?;
                     Ok(json!({ "file": file, "kept": keep }))
                 })();
-                if done.is_ok() && keep == "mine" {
-                    self.apply_prefs(crate::prefs::Prefs::load());
-                    self.rules.reload();
-                    self.load_folders();
-                    self.layout();
+                if let Ok(value) = &done {
+                    if keep == "mine" {
+                        self.reload_restored_profile(value.get("file").and_then(Value::as_str));
+                    }
                 }
                 done
             }
@@ -423,17 +502,18 @@ impl App {
                     None => None,
                 };
                 let spec = self.spec();
-                let me = crate::me::device();
+
                 if file.contains("..") || Path::new(&file).is_absolute() {
                     return Some(Err("a profile file, like rules.luau or themes/dusk.theme".into()));
                 }
                 self.start_job("restore", move || {
-                    let Some((remote, auth)) = spec.git else {
+                    let Some(remote) = spec.git else {
                         return Err("restoring needs the git carrier, whose history keeps older versions".into());
                     };
-                    let work = profile.join("sync").join("git");
-                    let git = nus_sync::Git::with_auth(&remote, &work, auth);
-                    nus_sync::Carrier::before(&git).map_err(|e| e.to_string())?;
+                    let me = nus_sync::enrollment::device_id(&profile).map_err(|e| e.to_string())?;
+                    let git = git_at(&profile, &remote)?;
+                    let work = git.work.clone();
+                    nus_sync::Carrier::before(&git).and_then(|()| nus_sync::Carrier::check_key(&git,&key)).map_err(|e| e.to_string())?;
                     let versions = nus_sync::history(&work, &key, &file).map_err(|e| e.to_string())?;
                     let Some(at) = at else {
                         let list: Vec<Value> = versions.iter().take(30).map(|v| json!({ "at": v.at, "device": v.device })).collect();
@@ -452,12 +532,27 @@ impl App {
                     Ok(json!({ "file": file, "restored": v.at, "device": v.device }))
                 })
             }
-            "forge" => {
+            "forge" | "forge-existing-github" => {
                 // A token is never passed in: from the GitHub CLI's own
                 // sign-in (read here, not by the nus command), or the device
                 // flow in a browser.
                 let via_gh = args.get("gh").and_then(Value::as_bool) == Some(true);
-                let flow = if via_gh {
+                // A dedicated verb keeps an older desktop from ignoring the
+                // repository and silently starting the default account flow.
+                let flow = if what == "forge-existing-github" {
+                    if args.get("gh").is_some_and(|v| v.as_bool() != Some(false)) {
+                        return Some(Err("Selected repositories require GitHub App sign-in.".into()));
+                    }
+                    let Some(repo) = args.get("repo").and_then(Value::as_str) else {
+                        return Some(Err("Select a private GitHub repository as owner/name.".into()));
+                    };
+                    match crate::forge::connect_existing_github(repo) {
+                        Ok(flow) => flow,
+                        Err(e) => return Some(Err(e)),
+                    }
+                } else if args.get("repo").is_some() {
+                    return Some(Err("Use the existing GitHub repository sign-in command.".into()));
+                } else if via_gh {
                     let out = nus_compat::command("gh").args(["auth", "token", "--hostname", "github.com"]).stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null()).output();
                     match out {
                         Ok(o) if o.status.success() => {
@@ -482,9 +577,12 @@ impl App {
                 Ok(json!({ "started": true }))
             }
             "forge-status" => {
-                let Some(phase) = self.sync.forge.as_ref().map(|f| f.phase()) else { return Some(Err("no sign-in under way".into())) };
+                let Some(flow) = self.sync.forge.as_ref() else { return Some(Err("no sign-in under way".into())) };
+                if !flow.matches_selection(args["repo"].as_str()) {
+                    return Some(Err("The GitHub sign-in destination changed. Start again.".into()));
+                }
                 use crate::forge::Phase;
-                Ok(match phase {
+                Ok(match flow.phase() {
                     Phase::Starting => json!({ "phase": "starting" }),
                     Phase::Code { user_code, uri } => json!({ "phase": "code", "code": user_code, "uri": uri }),
                     Phase::Verifying => json!({ "phase": "verifying" }),
@@ -495,8 +593,12 @@ impl App {
                     }
                     Phase::Done(f) => {
                         // As the profile card does: the forge's repo is the git carrier.
-                        self.behavior.sync_git = f.clone_url.clone();
-                        self.save_prefs();
+                        let guard = match crate::syncui::try_profile_write() {
+                            Ok(guard) => guard,
+                            Err(e) => return Some(Err(e.into())),
+                        };
+                        if let Err(e) = flow.commit() { return Some(Err(e)); }
+                        if let Err(e) = self.save_destinations(&guard, None, Some(f.clone_url.clone())) { return Some(Err(e)); }
                         self.sync.forge = None;
                         json!({ "phase": "done", "repo": f.word() })
                     }

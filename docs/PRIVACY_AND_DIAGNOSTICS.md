@@ -62,6 +62,18 @@ Older builds stored permissions by shortened hostname. Those broad grants are
 not reused; affected pages will ask again. Private permissions stay in memory
 and disappear with the private session.
 
+## Form filling and saved sign-ins
+
+In a regular Chromium tab, focus a sign-in field to see accounts saved in
+this nus profile for the same site, including its scheme and port. Choose an
+account to fill it. A username-only step fills just the username. For a new
+account you can generate a password, then choose whether to save it after
+submission. Incognito and assistant pages skip these form helpers.
+
+On a Mac with the Passwords app, **Open Passwords** is available from
+password fields and Settings → Browser. It opens the app without passing
+the site or account. It does not import Apple passwords into nus.
+
 ## macOS Keychain
 
 Normal production browsing uses Chromium's macOS Keychain integration. The
@@ -215,5 +227,7 @@ Release builds check GitHub Releases automatically unless disabled in Settings.
 GitHub receives ordinary connection metadata including IP address, but no nus
 profile identifier, usage events or local content. Download/install requires a
 click and a restart warning. Incognito and development builds do not check
-at startup. [Mercury claims](UPDATES_AND_MERCURY.md) are local receipts, with no
-claim server or worldwide numbering.
+at startup. [Mercury eligibility](UPDATES_AND_MERCURY.md) is a local profile
+receipt. New receipts contain only the 0.x app version. They travel with
+encrypted profile sync and backups. There is no claim server or worldwide
+numbering.

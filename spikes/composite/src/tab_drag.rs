@@ -178,6 +178,11 @@ fn gap_place(above: Option<(usize, usize)>, below: Option<(usize, usize)>, want:
     (depth, parent, before)
 }
 
+/// Allow the usual small overshoot toward the page, never into the window rail.
+fn list_drop_area(list: Rect, right: bool, edge: f32) -> Rect {
+    Rect::new(if right { list.x - edge } else { list.x }, list.y, list.w + edge, list.h)
+}
+
 impl App {
     /// The drag has started: remember where across it was lifted.
     pub(crate) fn tab_drag_lift(&mut self, i: usize, x: f32) {
@@ -294,10 +299,19 @@ impl App {
 
     fn list_intent(&mut self, d: usize, mx: f32, my: f32, shift: bool, ctrl: bool) -> Intent {
         let g = self.sidebar_geometry();
+        let sb = self.list_rect();
+        let list = g.list(sb);
+        if !self.showing_tab_rows() || !list_drop_area(list, self.sidebar_right(), self.px(SIDEBAR_EDGE)).contains(mx, my) {
+            self.tab_drag.nest = None;
+            let verb = if shift { Verb::Join } else if ctrl { Verb::Copy } else { Verb::Move };
+            return Intent::no(verb, "aim at the tab list");
+        }
         // A move takes its stack along, so its rows aren't places; a copy
-        // leaves the original where it is, and its rows are.
+        // leaves the original where it is, and its rows are. Keep offscreen
+        // neighbours for gap_place: just after the last visible tab can be
+        // before a scrolled-out sibling, not the end of the whole list.
         let moving: Vec<usize> = if ctrl { Vec::new() } else { std::iter::once(d).chain(self.subtree(d)).collect() };
-        let rows: Vec<(usize, f32, f32)> = g.rows.iter().copied().filter(|r| !moving.contains(&r.0) && r.1 + r.2 > g.top && r.1 < g.foot_y).collect();
+        let rows: Vec<_> = g.rows.iter().copied().filter(|r| !moving.contains(&r.0) && self.row_visible(r.0)).collect();
         let on = rows.iter().position(|&(_, ry, rh)| my >= ry && my < ry + rh);
         if shift {
             self.tab_drag.nest = None;
@@ -349,7 +363,7 @@ impl App {
         };
         let (depth, parent, before) = gap_place(above.map(|a| (a.0, self.depth(a.0))), below.map(|b| (b.0, self.depth(b.0))), want, |a, level| self.ancestor_at(a, level));
         self.tab_drag.depth = Some(depth);
-        let y = above.map(|a| a.1 + a.2).or(below.map(|b| b.1)).unwrap_or(g.top);
+        let y = above.map(|a| a.1 + a.2).or(below.map(|b| b.1)).unwrap_or(g.top).clamp(list.y, list.bottom());
         let target = Target::Place { parent, before, depth, y };
         let was = self.tabs[d].parent.and_then(|p| self.tabs.iter().position(|t| t.id == p));
         let place = match (before, above) {
@@ -486,10 +500,11 @@ impl App {
         let Some((d, off, _)) = self.drag.take() else { return };
         self.drag_armed = None;
         self.row_host = None;
-        let from = self.ghost_rect(d, off, None);
-        let home = self.sidebar_geometry().rows.iter().find(|r| r.0 == d).map(|&(_, ry, rh)| {
-            let sb = self.sidebar_rect();
-            Rect::new(sb.x + self.px(4.0), ry, sb.w - self.px(8.0), rh.min(self.px(m::ROW_H)))
+        let g = self.sidebar_geometry();
+        let from = self.ghost_rect(d, off, None, Some(&g));
+        let home = g.rows.iter().find(|r| r.0 == d).and_then(|&(_, ry, rh)| {
+            let cell = g.clip(self.list_rect(), ry, rh)?;
+            Some(Rect::new(cell.x + self.px(4.0), cell.y, cell.w - self.px(8.0), cell.h))
         });
         let title = self.tabs.get(d).map(|t| t.title()).unwrap_or_default();
         self.tab_drag = TabDrag { swallow_release: true, ..TabDrag::default() };
@@ -579,17 +594,18 @@ impl App {
     /// The ghost: the row in hand. In the list it keeps to the list and
     /// steps in by the depth it would land at; elsewhere it follows the
     /// pointer, held where it was grabbed.
-    fn ghost_rect(&self, d: usize, off: f32, it: Option<&Intent>) -> Rect {
+    fn ghost_rect(&self, d: usize, off: f32, it: Option<&Intent>, geometry: Option<&crate::app::SidebarGeom>) -> Rect {
         let (mx, my) = self.mouse;
-        let sb = self.sidebar_rect();
-        let row_h = self.px(m::ROW_H);
+        let sb = self.list_rect();
+        let row_h = geometry.and_then(|g| g.rows.iter().find(|r| r.0 == d))
+            .map(|r| r.2 - self.ledger_h(&self.tabs[d])).unwrap_or_default().max(self.px(m::ROW_H));
         let w = (sb.w - self.px(8.0)).max(self.px(160.0));
-        if self.over_list(mx, my) && self.drag.is_some_and(|dr| dr.0 == d) {
+        if geometry.is_some_and(|g| list_drop_area(g.list(sb), self.sidebar_right(), self.px(SIDEBAR_EDGE)).contains(mx, my)) && self.drag.is_some_and(|dr| dr.0 == d) {
             let depth = match it.map(|i| &i.target) {
                 Some(Target::Place { depth, .. }) => *depth,
                 _ => self.depth(d),
             };
-            let step = self.px(INDENT) * depth as f32;
+            let step = (self.px(INDENT) * depth as f32).min((w - self.px(48.0)).max(0.0));
             return Rect::new(sb.x + self.px(4.0) + step, my + self.px(GHOST_DROP), w - step, row_h);
         }
         let _ = off;
@@ -619,9 +635,9 @@ impl App {
         scene.layer(None);
 
         // The row in hand is lifted: dimmed where it was (not for a copy).
-        if self.sidebar_visible() {
-            let g = self.sidebar_geometry();
-            let sb = self.sidebar_rect();
+        let geometry = (self.sidebar_visible() && self.showing_tab_rows()).then(|| self.sidebar_geometry());
+        let sb = self.list_rect();
+        if let Some(g) = &geometry {
             let list = g.list(sb);
             if it.verb != Verb::Copy {
                 let mut lifted: Vec<usize> = vec![d];
@@ -645,7 +661,8 @@ impl App {
             scene.outline(p, rule_w, sig);
         }
         // The ghost, and its verb.
-        let g = self.ghost_rect(d, off, Some(&it));
+        let g = self.ghost_rect(d, off, Some(&it), geometry.as_ref());
+        let reach = g.h * 2.0;
         scene.rect(Rect::new(g.x + self.px(4.0), g.y + self.px(4.0), g.w, g.h), fade(ink, 0.35));
         scene.rect(g, self.paper());
         scene.outline(g, rule_w, ink);
@@ -677,9 +694,7 @@ impl App {
         self.fonts.draw(scene, Style { color: fg, ..chip_style }, x, chip.y + ch / 2.0 + self.px(4.0), &verb);
 
         // The marks go over the ghost: where it lands is never hidden.
-        if self.sidebar_visible() {
-            let g = self.sidebar_geometry();
-            let sb = self.sidebar_rect();
+        if let Some(g) = &geometry {
             let list = g.list(sb);
             scene.layer(Some(list));
             match &it.target {
@@ -687,7 +702,6 @@ impl App {
                     // The lanes this gap allows, faint; the rule at the chosen one.
                     let pad = self.px(m::ROW_PAD_X);
                     let lx = |k: usize| sb.x + pad + self.px(5.0) + k as f32 * self.px(INDENT);
-                    let reach = self.px(m::ROW_H) * 2.0;
                     for k in 0..=(*depth).max(1) {
                         let x = lx(k);
                         let mut yy = (*y - reach).max(list.y);
@@ -696,7 +710,7 @@ impl App {
                             yy += self.px(6.0);
                         }
                     }
-                    let x = lx(*depth) - self.px(3.0);
+                    let x = (lx(*depth) - self.px(3.0)).min(sb.right() - self.px(16.0));
                     let r = Rect::new(x, *y - self.px(1.0), sb.right() - self.px(10.0) - x, self.px(2.0));
                     scene.rect(r, sig);
                     scene.rect(Rect::new(x - self.px(3.0), *y - self.px(4.0), self.px(8.0), self.px(8.0)), sig);
@@ -705,16 +719,19 @@ impl App {
                     // The stack it would join: its row and what is under it.
                     let mut stack = vec![*j];
                     stack.extend(self.subtree(*j));
-                    let rows: Vec<(f32, f32)> = g.rows.iter().filter(|r| stack.contains(&r.0)).map(|r| (r.1, r.1 + r.2)).collect();
+                    let rows: Vec<_> = g.rows.iter().filter(|r| stack.contains(&r.0)).filter_map(|r| g.clip(sb, r.1, r.2)).map(|r| (r.y, r.bottom())).collect();
                     if let (Some(top), Some(bot)) = (rows.iter().map(|r| r.0).reduce(f32::min), rows.iter().map(|r| r.1).reduce(f32::max)) {
-                        let r = Rect::new(sb.x + self.px(4.0), top + self.px(1.0), sb.w - self.px(8.0), bot - top - self.px(2.0));
+                        let inset = self.px(1.0).min((bot - top) / 4.0);
+                        let r = Rect::new(sb.x + self.px(4.0), top + inset, sb.w - self.px(8.0), bot - top - 2.0 * inset);
                         scene.rect(r, fade(sig, 0.14));
                         scene.outline(r, rule_w, sig);
                     }
                 }
                 Target::Join { tab, preview: None, .. } => {
-                    if let Some(&(_, ry, rh)) = g.rows.iter().find(|r| r.0 == *tab) {
-                        let r = Rect::new(sb.x + self.px(4.0), ry + self.px(1.0), sb.w - self.px(8.0), rh.min(self.px(m::ROW_H)) - self.px(2.0));
+                    if let Some(cell) = g.rows.iter().find(|r| r.0 == *tab).and_then(|r| g.clip(sb, r.1, r.2)) {
+                        let inset = self.px(1.0).min(cell.h / 4.0);
+                        let r = Rect::new(sb.x + self.px(4.0), cell.y + inset, sb.w - self.px(8.0), cell.h - 2.0 * inset);
+                        scene.layer(Some(cell));
                         scene.outline(r, rule_w, sig);
                         // The plug: where the pane would go.
                         let s = self.px(18.0);
@@ -856,6 +873,23 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn list_drops_respect_the_rail_pins_and_footer_on_both_sides() {
+        let list = Rect::new(30.0, 112.0, 218.0, 148.0);
+        let left = list_drop_area(list, false, 8.0);
+        let right = list_drop_area(list, true, 8.0);
+        assert!(!left.contains(29.0, 160.0));
+        assert!(!right.contains(248.0, 160.0));
+        assert!(left.contains(255.0, 160.0));
+        assert!(right.contains(22.0, 160.0));
+        for area in [left, right] {
+            assert!(!area.contains(60.0, 111.0));
+            assert!(area.contains(60.0, 112.0));
+            assert!(area.contains(60.0, 259.0));
+            assert!(!area.contains(60.0, 260.0));
+        }
+    }
 
     #[test]
     fn titles_are_cut_to_fit_a_sentence() {

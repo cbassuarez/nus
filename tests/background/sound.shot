@@ -1,0 +1,86 @@
+# Each commented trace is checked against the actual native dispatch order.
+# Output stays silent in isolated background checks.
+settingsat 1
+wait 400
+assertchoice SoundOn(false)
+assertchoice SoundEvent(0, true)
+settingsbounds
+shot resonance-off
+agentping run Default off
+pingexit 7
+settingclick Play(0)
+# SOUND_PREVIEW command resonance
+assertchoice SoundOn(false)
+settingclick SoundOn(true)
+wait 180
+assertchoice SoundOn(true)
+settingclick SoundEvent(0, false)
+wait 160
+assertchoice SoundEvent(0, false)
+settingclick Play(0)
+# SOUND_PREVIEW command resonance
+assertchoice SoundEvent(0, false)
+settingclick SoundEvent(0, true)
+wait 150
+assertchoice SoundEvent(0, true)
+sliderdrag Volume 0.55
+wait 150
+settingsbounds
+shot resonance-on
+settingseek SoundEvent(5, false)
+settingclick SoundEvent(5, false)
+wait 140
+assertchoice SoundEvent(5, false)
+agentping run Muted failure
+pingexit 7
+settingclick SoundEvent(5, true)
+wait 160
+assertchoice SoundEvent(5, true)
+key esc
+wait 180
+newshell
+wait 800
+shell printf 'user input'
+wait 900
+agenthook {"agent":"claude","event":"UserPromptSubmit"}
+agenthook {"agent":"claude","event":"PreToolUse","tool":"Bash"}
+agenthook {"agent":"claude","event":"PostToolUse","tool":"Bash"}
+# SOUND_EVENT agent.command resonance
+wait 650
+agenthook {"agent":"claude","event":"PostToolUse","tool":"Bash"}
+agenthook {"agent":"claude","event":"PostToolUse","tool":"Edit","file":"draft.md"}
+# SOUND_EVENT agent.edit resonance
+agenthook {"agent":"claude","event":"Stop"}
+# SOUND_EVENT agent.turn_ended resonance
+wait 180
+agentping request Check this window
+# SOUND_EVENT agent.needs_input resonance
+wait 550
+pingstate waiting
+menudrawer
+wait 400
+menuclick AllowOnce
+# SOUND_EVENT agent.control_granted resonance
+wait 350
+pingstate allowed
+pingexit 7
+# SOUND_EVENT agent.job_failed resonance
+wait 400
+pingstate exited
+menuclick DismissPing
+wait 200
+settingsat 1
+wait 300
+assertchoice SoundOn(true)
+settingclick SoundOn(false)
+wait 180
+assertchoice SoundOn(false)
+trafficsize 600 640
+wait 300
+settingsbounds
+shot resonance-narrow
+settingseek Play(5)
+settingclick Play(5)
+# SOUND_PREVIEW job_failed resonance
+assertchoice SoundOn(false)
+settingsbounds

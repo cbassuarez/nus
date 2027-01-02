@@ -100,6 +100,8 @@ use winit::keyboard::ModifiersState;
 mod assistants;
 #[cfg(target_os = "macos")]
 mod notes_history;
+#[cfg(target_os="macos")]
+mod profile_sync;
 use crate::app::{App, PaletteMode, Pane};
 
 impl Shot {
@@ -120,6 +122,8 @@ pub struct Shot {
     until: Option<Instant>,
     /// The last `eval`, for `assertreply`.
     reply: Option<i32>,
+    /// Profile bytes and the committed workspace before a theme audition.
+    saved_look: Option<(Vec<u8>, serde_json::Value)>,
     ping: Option<serde_json::Value>,
     assistant_reply: Option<std::sync::mpsc::Receiver<serde_json::Value>>,
     bench_started: Option<(String, Instant, u64, Option<(std::path::PathBuf, u64)>)>,
@@ -198,7 +202,7 @@ impl Shot {
         let out = std::env::var_os("NUS_SHOT_OUT").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("docs/media"));
         let face = if std::env::var("NUS_MODE").ok().as_deref() == Some("paper") { "paper" } else { "ink" };
         let no_hover = std::env::var("NUS_SHOT_NO_HOVER").ok().as_deref() == Some("1");
-        Some(Shot { steps, next: 0, until: None, reply: None, ping: None, assistant_reply: None, bench_started: None, out, face, no_hover, pending: None, done: false, rec: None, settle: None })
+        Some(Shot { steps, next: 0, until: None, reply: None, saved_look: None, ping: None, assistant_reply: None, bench_started: None, out, face, no_hover, pending: None, done: false, rec: None, settle: None })
     }
 }
 
@@ -211,6 +215,10 @@ impl App {
             "awaitbundle"=>{assert!(!self.jobs.failed.contains_key(rest),"tool failed: {:?}",self.jobs.failed.get(rest));!self.jobs.running.iter().any(|id|id==rest)},
             "awaithatchexit" => self.hatch_tab().is_none() && self.hatch_state.overview,
             "awaitimport" => self.library.is_loaded() && self.folders_filed && self.library.filing.is_none(),
+            "awaitsyncpage" => self.me_card.step == Some(crate::me::Step::Key)
+                && format!("{:?}", self.me_card.sync_page) == rest,
+            "awaitsyncerror" => !rest.is_empty() && self.me_card.step == Some(crate::me::Step::Key)
+                && self.sync.panel.access_description().contains(rest),
             "awaitfile" => std::path::Path::new(rest).is_file(),
             "awaitdialog" => { self.dirty = true; self.page_dialog_access().is_some() },
             "awaitassistant" => self.assistant_ready(rest),
@@ -303,6 +311,96 @@ impl App {
         }
         self.shot.as_mut().unwrap().next += 1;
         self.shot_step(&step);
+    }
+
+    /// Check the actual grid primitives inside the interactive terminal.
+    /// The shape setting alone cannot prove that a cursor made it to screen.
+    fn assert_cursor_sample(&mut self, spec: &str) {
+        use crate::settings::Hit;
+        use nus_render::Rect;
+        self.redraw();
+        let mut parts = spec.split_whitespace();
+        let shape = parts.next().expect("cursor shape");
+        let sample = &self.studio.cursor;
+        let area = self.settings_hits.iter().find(|(_,h)| *h == Hit::CursorSample)
+            .expect("terminal preview must stay pinned").0;
+        let core = sample.bounds.expect("terminal preview was not painted");
+        if let Some(word) = parts.next() {
+            let column = match word {
+                "end" => crate::cursor_terminal::LAST_COLUMN,
+                "replay" => if self.motion.reduced() { 4 } else { 14 },
+                _ => word.parse().expect("cursor column"),
+            };
+            assert_eq!(sample.column, column, "preview position after {spec}");
+        }
+        let same = |a: Rect, b: Rect| (a.x-b.x).abs() < 0.1 && (a.y-b.y).abs() < 0.1
+            && (a.w-b.w).abs() < 0.1 && (a.h-b.h).abs() < 0.1;
+        let painted: Vec<_> = self.scene.instances().iter()
+            .filter(|i| i.kind == 20 && i.color[3] > 0.0)
+            .map(|i| Rect::new(i.pos[0],i.pos[1],i.size[0],i.size[1]).inset(i.uv[0]))
+            .filter(|r| area.contains(r.x+r.w/2.0, r.y+r.h/2.0)).collect();
+        if shape == "hidden" {
+            assert!(core.w == 0.0 && core.h == 0.0 && painted.is_empty(), "hidden: {core:?} {painted:?}");
+            return;
+        }
+        assert!(core.w > 0.0 && core.h > 0.0 && same(core.intersect(&area),core),
+            "cursor {spec} clipped or missing: {core:?} inside {area:?}");
+        if shape == "hollow" {
+            assert!(painted.is_empty(), "inactive cursor has a filled core");
+            for edge in [Rect::new(core.x,core.y,core.w,1.0), Rect::new(core.x,core.bottom()-1.0,core.w,1.0),
+                Rect::new(core.x,core.y,1.0,core.h), Rect::new(core.right()-1.0,core.y,1.0,core.h)] {
+                assert!(self.scene.instances().iter().any(|i| i.kind == 0 && i.color[3] > 0.0
+                    && same(Rect::new(i.pos[0],i.pos[1],i.size[0],i.size[1]),edge)), "missing hollow edge {edge:?}");
+            }
+            return;
+        }
+        assert!(painted.len() == 1 && same(painted[0],core), "expected one {core:?}, drew {painted:?}");
+        let weight = self.px(self.cursor.weight).max(1.0);
+        let ok = match shape {
+            "block" => core.w > weight && core.h > weight,
+            "bar" => core.w == weight && core.h > weight,
+            "underline" => core.h == weight && core.w > weight,
+            _ => panic!("unknown cursor shape {shape}"),
+        };
+        assert!(ok, "{shape} has incorrect geometry: {core:?} with thickness {weight}");
+    }
+
+    fn check_look_snapshot(&mut self, verb: &str) {
+        let bytes = std::fs::read("profile/settings.json").expect("saved settings");
+        let workspace = serde_json::json!([
+            self.preset_name, self.theme_edit, self.surface, self.tab_colours, self.cursor,
+            crate::appearance::VisualStyle::capture(self), self.behavior.follow_os_theme,
+        ]);
+        let snapshot = &mut self.shot.as_mut().unwrap().saved_look;
+        if verb == "marklook" {
+            *snapshot = Some((bytes, workspace));
+        } else {
+            let (saved, before) = snapshot.as_ref().expect("marklook first");
+            if verb == "assertlookunchanged" {
+                assert!(&bytes == saved, "audition changed saved preferences");
+            }
+            assert_eq!(&workspace, before, "committed workspace changed");
+        }
+    }
+
+    fn assert_gallery_theme(&self, spec: &str) {
+        let (committed, trial) = spec.split_once(' ').map_or((spec, None), |(name, t)| (name, Some(t)));
+        let saved = crate::prefs::Prefs::load();
+        let behavior = saved.behavior.expect("saved behavior");
+        let slots = saved.system_themes.expect("saved system choices");
+        let follow = committed == "system";
+        let dark = self.window.theme() == Some(winit::window::Theme::Dark);
+        let name = if follow { slots.choice(dark).name } else { committed.to_owned() };
+        assert_eq!(self.studio.gallery.trial.as_ref().map(|t| t.name.as_str()), trial, "pending theme");
+        assert_eq!(self.preset_name, name);
+        assert_eq!(self.paper(), crate::themes::find(&name).unwrap().resolved().paper);
+        assert_eq!(saved.preset_name.as_ref(), Some(&name));
+        assert_eq!(self.behavior.follow_os_theme, follow);
+        assert_eq!(behavior.follow_os_theme, follow);
+        assert_eq!(self.behavior.footer_themes, behavior.footer_themes);
+        for dark in [false, true] {
+            assert_eq!(self.system_themes.choice(dark).name, slots.choice(dark).name);
+        }
     }
 
     /// One step, from the script or from a recording's `at` schedule.
@@ -441,6 +539,41 @@ impl App {
                 self.window.set_minimized(true);
             }
             "input"=>{for c in rest.chars(){self.type_char(c);}},
+            "assertcursor" => self.assert_cursor_sample(rest),
+            "cursorclick" => {
+                use crate::settings::Hit;
+                let r = self.settings_hits.iter().find(|(_,h)| *h == Hit::CursorSample)
+                    .expect("terminal preview").0;
+                let x = match rest {
+                    "start" => r.x + self.px(4.0),
+                    "end" => r.right() - self.px(4.0),
+                    _ => panic!("cursorclick start or end"),
+                };
+                self.mouse_moved(x,r.y+r.h/2.0);
+                self.mouse_button(MouseButton::Left,ElementState::Pressed);
+                self.mouse_button(MouseButton::Left,ElementState::Released);
+                assert_eq!(self.settings_focus.map(|i| self.settings_hits[i].1), Some(Hit::CursorSample));
+            }
+            "assertcursorcompact" => {
+                // Walk the whole inspector, including rows below the fold.
+                use crate::settings::{Hit,Slider};
+                self.assert_cursor_sample("block");
+                for (_,hit) in &self.settings_hits {
+                    assert!(!matches!(hit, Hit::Slider(Slider::CurWeight | Slider::Smear | Slider::BlinkPeriod, ..)),
+                        "irrelevant control {hit:?} for Block, Jump and Never");
+                }
+                let max = self.settings_scroll_max;
+                let page = self.studio.viewport * 0.6;
+                let pane = self.settings_pane_mut().expect("not settings");
+                if pane.scroll < max {
+                    assert!(page > 0.0);
+                    pane.scroll = (pane.scroll + page).min(max);
+                    let script = self.shot.as_mut().unwrap();
+                    script.next -= 1;
+                    script.until = Some(crate::clock::now()+Duration::from_millis(90));
+                    self.dirty = true;
+                }
+            }
             "assertcaret" => {
                 self.redraw();
                 let cores: Vec<_> = self.scene.instances().iter().filter(|i| i.kind == 20 && i.color[3] > 0.0)
@@ -738,7 +871,7 @@ impl App {
                 assert!(s.native_video.is_some(),"expected native video report: native_url={:?} native_loading={} tab_url={:?} diagnostic={:?}",n.url(),n.loading(),s.url,s.native_media_diagnostic);
             },
             "assertnativepip"=>{let Pane::Web(w)=&self.tabs[self.active].left else{panic!("web expected")};let state=w.tab.shared.borrow();let native=state.native.as_ref().expect("WebKit page");assert_eq!(native.in_pip(),rest=="on","native PiP attachment");},
-            "assertvideostate"=>{let Pane::Web(w)=&self.tabs[self.active].left else{panic!("web expected")};let v=w.tab.video().expect("video");assert!(match rest {"paused"=>v.paused,"playing"=>!v.paused&&!v.ended,"muted"=>v.muted,"unmuted"=>!v.muted,_=>panic!("unknown video state")},"video state: paused={} ended={} muted={}",v.paused,v.ended,v.muted);},
+            "assertvideostate"=>{let Pane::Web(w)=self.tabs[self.active].focused_ref() else{panic!("web expected")};let v=w.tab.video().expect("video");assert!(match rest {"paused"=>v.paused,"playing"=>!v.paused&&!v.ended,"muted"=>v.muted,"unmuted"=>!v.muted,_=>panic!("unknown video state")},"video state: paused={} ended={} muted={}",v.paused,v.ended,v.muted);},
             "pipskipburst"=>{
                 for _ in 0..20 { for hit in [crate::pip::Hit::Forward,crate::pip::Hit::Back] {
                     let p=self.pip.as_ref().expect("PiP");let (r,_)=p.hits.iter().find(|(_,h)|*h==hit).expect("skip control");
@@ -840,6 +973,15 @@ impl App {
             "pipretarget"=>{let p=self.pip.as_ref().unwrap();let (id,rect,tab,right)=(p.window.id(),p.cur,p.tab,p.right);assert!(self.retarget_pip(tab,right));let p=self.pip.as_ref().unwrap();assert_eq!(id,p.window.id());assert_eq!(rect,p.cur);},
             "uilabels"=>self.check_ui_labels(),
             "pipfocus"=>self.focus_changed(rest=="on"),
+            "pipdepart" => self.check_fullscreen_departure(match rest {
+                "app" => true,
+                "desktop" => false,
+                _ => panic!("pipdepart requires app or desktop"),
+            }),
+            "pipwindowed" => {
+                assert!(!self.is_page_fullscreen());
+                assert!(!self.fullscreen);
+            }
             "pipassert" => assert_eq!(self.pip.is_some(), rest == "open",
                 "PiP while focused={} minimized={:?} pending={} eligible={} leave_app={}",
                 self.window_focused, self.window.is_minimized(), self.pip_away_pending.is_some(),
@@ -972,6 +1114,9 @@ impl App {
                 let k = rest.trim().parse::<usize>().unwrap_or(0);
                 self.tree_click(k);
             }
+            "awaitsyncpage" | "awaitsyncerror" => {}
+            #[cfg(target_os = "macos")]
+            "syncfixture" => self.shot_sync(rest.trim()),
             "mecard" => match rest.trim() {
                 "avatar" => self.open_me_card_at(crate::me::Step::Face),
                 "import" => self.open_me_card_at(crate::me::Step::Import),
@@ -1406,6 +1551,30 @@ impl App {
                 self.tend_idle_tabs_at(crate::clock::now() + age);
             }
             "activatetab" => self.activate(rest.parse().unwrap()),
+            // Reproduce a hidden, committed document for which the compositor
+            // delivered no usable frame. Keep the real renderer and its DOM.
+            "dormantreturn" if crate::background_check::enabled() => {
+                let i: usize = rest.parse().expect("inactive web tab index");
+                assert_ne!(self.active, i);
+                {
+                    let Pane::Web(w) = self.tabs[i].focused_ref() else { panic!("expected web tab") };
+                    let mut s = w.tab.shared.borrow_mut();
+                    assert!(w.asleep.is_none() && !s.suspended && s.committed && !s.loading);
+                    assert!(s.transcript().is_none());
+                    s.navigation_at = Some(crate::clock::now() - Duration::from_secs(45));
+                    s.opened_at = s.navigation_at;
+                    s.painted_committed = false;
+                    s.bind = None;
+                }
+                self.activate(i);
+            }
+            "assertnotranscript" if crate::background_check::enabled() => {
+                let Pane::Web(w) = self.tabs[self.active].focused_ref() else { panic!("expected web tab") };
+                let s = w.tab.shared.borrow();
+                if let Some(page) = s.transcript() {
+                    panic!("unexpected page transcript after returning to tab: {}", page.body);
+                }
+            }
             // A real AppKit click (through NSApp's sendEvent:) in the middle
             // of the native DevTools window: what a person's click does.
             // Real AppKit input (through NSApp's sendEvent:) in the native
@@ -1677,6 +1846,14 @@ impl App {
                 if visible{let d=self.menu_drawer.window.as_ref().unwrap();assert!(d.target.size.0<=d.monitor.2&&d.target.size.1<=d.monitor.3);let p=d.window.outer_position().unwrap();assert!(p.x>=d.monitor.0&&p.y>=d.monitor.1&&p.x+d.target.size.0 as i32<=d.monitor.0+d.monitor.2 as i32&&p.y+d.target.size.1 as i32<=d.monitor.1+d.monitor.3 as i32,"drawer escaped its display");}
             },
             "menuprivacy"=>{let d=self.menu_drawer.window.as_ref().unwrap();assert!(!d.p.hits.iter().any(|(_,_,label,_)|label.contains(rest)),"private name in drawer accessibility labels");},
+            // The isolated runner has no instance socket. Start at the same
+            // pane router that receives the CLI's normalized hook fields.
+            "agenthook" if crate::background_check::enabled() => {
+                let Pane::Term(t) = &self.tabs[self.active].left else { panic!("agenthook needs an active terminal") };
+                let mut event: serde_json::Value = serde_json::from_str(rest).expect("hook fixture");
+                event["pane"] = t.pane_uid.clone().into();
+                crate::agent::route(std::slice::from_mut(self), &event).expect("hook route");
+            }
             "agentping" if crate::background_check::enabled() => {
                 let (action, message)=rest.split_once(' ').expect("action and reason");
                 let reply=self.remote("ping",&serde_json::json!({"action":action,"agent":"Codex","message":message,"session":"12345678123456781234567812345678"})).unwrap();
@@ -2006,6 +2183,17 @@ impl App {
                 assert_eq!(self.settings_preview.is_some(),matches!(rest,"press"|"keydown"|"touch"));
                 assert!(self.settings_pane().is_some(), "preview lost the open Settings page");
             }
+            "assertframe" => {
+                let (displayed, saved) = rest.split_once(' ').expect("displayed and committed material");
+                assert_eq!(format!("{:?}", self.display_material()), displayed);
+                assert_eq!(format!("{:?}", self.surface.material), saved);
+                assert_eq!(crate::prefs::Prefs::load().surface.unwrap().material, self.surface.material);
+            }
+            "asserttoken" => {
+                let (token, hex) = rest.split_once(' ').expect("token and hex");
+                assert_eq!(format!("{:?}", self.tok_sel), token);
+                assert_eq!(crate::surface::hex(self.tok_color()).to_lowercase(), hex.to_lowercase());
+            }
             "studiokeys" => {
                 use crate::settings::{Hit,LOOK_TABS};
                 let selected=self.look_tab;
@@ -2018,14 +2206,26 @@ impl App {
                 }
                 self.settings_focus=None;
             }
+            "marklook" | "assertlookunchanged" | "assertlookrestored" => self.check_look_snapshot(verb),
+            "asserttheme" => self.assert_gallery_theme(rest),
             "assertlookcatalog" => {
-                use crate::settings::{Hit, SEC_LOOK, SEC_FONTS, LOOK_FONTS};
+                use crate::settings::{Hit, SEC_LOOK, SEC_FONTS, LOOK_FONTS, LOOK_PRESETS};
                 let states = self.setting_states(SEC_LOOK);
                 let count = |kind: fn(&Hit)->bool| states.iter().filter(|(h,_)|kind(h)).count();
-                assert_eq!(count(|h| matches!(h,Hit::Preset(_))),crate::themes::all().len());
-                assert_eq!(count(|h| matches!(h,Hit::FooterTheme(_) | Hit::SystemTheme(..) | Hit::UiFont(_) | Hit::TermFont(_))),0);
+                let themes = crate::themes::all();
+                let pins = self.footer_theme_names();
+                assert_eq!(count(|h| matches!(h,Hit::Preset(_))), themes.len());
+                assert_eq!(count(|h| matches!(h,Hit::FooterTheme(_))), themes.len());
+                assert_eq!(count(|h| matches!(h,Hit::SystemTheme(..) | Hit::UiFont(_) | Hit::TermFont(_))),0);
+                for (i, theme) in themes.iter().enumerate() {
+                    assert!(states.iter().any(|(hit,_)| *hit == Hit::Preset(i)), "missing card {i}");
+                    assert!(states.contains(&(Hit::FooterTheme(i), pins.contains(&theme.name))), "incorrect pin {i}");
+                }
                 let actions = self.settings_rows_for_palette();
                 assert!(!actions.iter().any(|(_,a)| matches!(a,crate::app::Action::SettingsAt(SEC_FONTS,_))));
+                for query in ["appearance", "system light theme", "system dark theme", "theme favorites"] {
+                    assert!(matches!(self.search_settings(query)[0].action,crate::app::Action::SettingsRow(SEC_LOOK,LOOK_PRESETS,_)),"{query}");
+                }
                 for query in ["interface font", "terminal weight", "editor font", "notes font"] {
                     assert!(matches!(self.search_settings(query)[0].action,crate::app::Action::SettingsRow(SEC_LOOK,LOOK_FONTS,_)),"{query}");
                 }
@@ -2041,9 +2241,28 @@ impl App {
                     self.dirty=true;
                 }
             }
+            "cursornudge" => {
+                let (name, amount) = rest.split_once(' ').expect("cursor slider and step");
+                let amount = amount.parse::<f32>().unwrap();
+                let (i, kind) = self.settings_hits.iter().enumerate().find_map(|(i, (_, hit))| match hit {
+                    crate::settings::Hit::Slider(k, ..) if format!("{k:?}") == name && k.cursor_step().is_some() => Some((i, *k)),
+                    _ => None,
+                }).expect("visible cursor slider");
+                let initial = self.slider_value(kind);
+                self.settings_focus = Some(i);
+                self.shot_key("right");
+                assert!((self.slider_value(kind)-initial-amount).abs() < 0.0001, "{name} must advance one detent");
+                self.shot_key("left");
+                assert!((self.slider_value(kind)-initial).abs() < 0.0001, "{name} must return to the starting value");
+                self.settings_focus = None;
+            }
             "sliderdrag" => {
-                let v=rest.parse::<f32>().unwrap();
-                let (rect,kind,x,w)=self.settings_hits.iter().find_map(|(r,h)|match h {crate::settings::Hit::Slider(k,x,w)=>Some((*r,*k,*x,*w)),_=>None}).expect("visible slider");
+                let (name, value) = rest.split_once(' ').unwrap_or(("", rest));
+                let v = value.parse::<f32>().unwrap();
+                let (rect, kind, x, w) = self.settings_hits.iter().find_map(|(r, h)| match h {
+                    crate::settings::Hit::Slider(k, x, w) if name.is_empty() || format!("{k:?}") == name => Some((*r, *k, *x, *w)),
+                    _ => None,
+                }).unwrap_or_else(|| panic!("no visible slider {name}"));
                 self.mouse_moved(rect.x+rect.w/2.0,rect.y+rect.h/2.0);
                 self.mouse_button(MouseButton::Left,ElementState::Pressed);
                 self.mouse_moved(x+w*v,rect.y+rect.h/2.0);
@@ -2096,9 +2315,10 @@ impl App {
                     self.mouse_button(MouseButton::Left,ElementState::Released);
                 }
             }
-            "assertchoice" => {
+            "assertchoice" | "assertunselected" => {
                 let p=self.settings_pane().expect("not settings");
-                assert!(self.setting_states(p.section).iter().any(|(hit,on)|format!("{hit:?}")==rest && *on),"choice is not selected: {rest}");
+                let selected = verb == "assertchoice";
+                assert!(self.setting_states(p.section).iter().any(|(hit,on)|format!("{hit:?}")==rest && *on==selected),"{rest} should have selected={selected}");
             }
             "awaitchoice" => {
                 let p=self.settings_pane().expect("not settings");
@@ -2127,7 +2347,7 @@ impl App {
                 self.mouse_button(MouseButton::Left,ElementState::Released);
             }
             "searchcheck" => {
-                for (query,expected) in [("locatoin","YOUR LOCATION"),("new tab","START PAGE"),("font wieght","WEIGHT"),("rounded corners","RADIUS"),("theme favorites","FOOTER"),("replay","REPLAY"),("areal","FONT")] {
+                for (query,expected) in [("locatoin","YOUR LOCATION"),("new tab","START PAGE"),("font wieght","WEIGHT"),("rounded corners","RADIUS"),("theme favorites","PINNED THEMES"),("replay","REPLAY"),("areal","FONT")] {
                     let rows=self.search_settings(query);
                     assert!(rows.iter().take(3).any(|r|r.text.to_uppercase().contains(expected)),"{query}: {:?}",rows.iter().map(|r|r.text.clone()).collect::<Vec<_>>());
                 }
@@ -2190,14 +2410,19 @@ impl App {
                 let r=self.look_rect.expect("footer menu open");let sb=self.sidebar_rect();
                 assert!(r.x>=sb.x && r.right()<=sb.right()+1.0,"footer exceeds sidebar");
                 let hits:Vec<_>=self.side_hits.iter().filter(|(_,h)|matches!(h,crate::app::SideHit::LookPreset(_))).collect();
-                assert_eq!(hits.len(),9,"nine visible slots");
+                if rest == "scrolled" {
+                    assert!(self.look_scroll > 0.0, "footer scroll did not move after easing");
+                    assert!(hits.iter().any(|(_,h)| matches!(h,crate::app::SideHit::LookPreset(i) if *i >= 9)), "last row did not enter the viewport");
+                } else {
+                    assert_eq!(hits.len(),9,"nine visible slots");
+                }
                 for (tile,_) in hits { assert_eq!(tile.intersect(&r),*tile,"tile escapes menu"); }
             }
             "themeoutsideclick"=>{let sb=self.sidebar_rect();let (r,index)=self.side_hits.iter().find_map(|(r,h)|if let crate::app::SideHit::LookPreset(i)=h{(!sb.contains(r.x+r.w*0.5,r.y+r.h*0.5)).then_some((*r,*i))}else{None}).expect("theme card outside narrow sidebar");let name=crate::themes::all()[index].name.clone();self.mouse_moved(r.x+r.w*0.5,r.y+r.h*0.5);self.mouse_button(MouseButton::Left,ElementState::Pressed);self.mouse_button(MouseButton::Left,ElementState::Released);assert_eq!(self.preset_name,name);}
             "footerscroll" => {
                 let r=self.look_rect.expect("footer menu");self.mouse=(r.x+r.w/2.0,r.y+r.h/2.0);
                 self.wheel(winit::event::MouseScrollDelta::LineDelta(0.0,-6.0));
-                assert!(self.look_scroll>0.0,"footer scroll did not move");
+                assert!(self.look_scroll>0.0 || self.gliding(crate::scrolling::Glider::Look), "footer scroll did not start");
             }
             "radius" => {self.surface.shell_radius=rest.parse().unwrap();self.save_prefs();self.dirty=true;}
             // `opacity 0.6 chrome`: LOOK's OPACITY and what it thins (panes, chrome, window).
@@ -2279,6 +2504,68 @@ impl App {
                 ("state",Some(want))=>{let got=format!("{:?}",self.download_dial()).to_lowercase();assert!(got.contains(want),"dial {got}, wanted {want}");},
                 (other,_)=>panic!("peekassert {other}?"),
             }}
+            "tabdragbefore" => {
+                let (from, to) = rest.split_once(' ').expect("tabdragbefore FROM TO");
+                let (from, to) = (from.parse::<usize>().unwrap(), to.parse::<usize>().unwrap());
+                let (source, target) = (self.tabs[from].id, self.tabs[to].id);
+                let g = self.sidebar_geometry();
+                let at = |k| {
+                    let &(_, y, h) = g.rows.iter().find(|r| r.0 == k).expect("visible row");
+                    g.clip(self.list_rect(), y, h).expect("row in viewport")
+                };
+                let (a, b) = (at(from), at(to));
+                let x = a.x + a.w * 0.4;
+                self.mouse_moved(x, a.y + a.h * 0.5);
+                self.mouse_button(MouseButton::Left, ElementState::Pressed);
+                self.mouse_moved(x, b.y + b.h * 0.1);
+                self.mouse_button(MouseButton::Left, ElementState::Released);
+                assert!(self.tabs.windows(2).any(|pair| pair[0].id == source && pair[1].id == target), "drag missed insertion");
+                assert_eq!(self.tabs[self.active].id, source);
+            }
+            "tabcheck" => {
+                use crate::app::SideHit;
+                let g = self.sidebar_geometry();
+                let sb = self.list_rect();
+                let list = g.list(sb);
+                let dense = match rest {
+                    "scrolled" => {
+                        assert!(g.scroll_max() > 0.0);
+                        assert!(self.sidebar_scroll < 1.0, "manual scroll snapped back");
+                        return;
+                    }
+                    "index" => false,
+                    "dense" => true,
+                    _ => panic!("tabcheck index | dense"),
+                };
+                assert_eq!(g.metrics.dense, dense, "tabcheck {rest}, list {list:?}, rows {:?}", g.rows);
+                assert!(!self.sidebar_icons() && self.tab_state_on());
+                let mut active = 0;
+                let mut edge = g.top - self.sidebar_scroll;
+                for &(i, y, h) in &g.rows {
+                    assert!((y - edge).abs() < 1.0, "gap or overlap before tab {i}");
+                    edge = y + h;
+                    let expected = if dense { 33.0 } else if self.tabs[i].parent.is_some() { 35.0 } else { 47.0 };
+                    assert_eq!(h, self.px(expected) + self.ledger_h(&self.tabs[i]), "tab {i} height");
+                    if i == self.active {
+                        active += 1;
+                        assert!(y >= g.top - 0.5 && y + h <= g.foot_y + 0.5, "active tab {i} outside {list:?}");
+                    }
+                    let Some(row) = g.clip(sb, y, h) else { continue };
+                    let hit = |target| self.side_hits.iter().find(|(_, hit)| *hit == target).map(|(r, _)| *r);
+                    let fold = hit(SideHit::Fold(i));
+                    let close = hit(SideHit::Close(i));
+                    if i == self.active { assert!(close.is_some(), "active tab missing close"); }
+                    if self.tabs.iter().any(|t| t.parent == Some(self.tabs[i].id)) { assert!(fold.is_some(), "missing fold"); }
+                    if let (Some(a), Some(b)) = (fold, close) {
+                        assert_eq!(a.intersect(&b).w, 0.0, "fold and close overlap");
+                    }
+                    for r in [fold, close].into_iter().flatten() {
+                        assert_eq!(r.intersect(&row), r);
+                        assert_eq!(g.tab_at(sb, r.x + r.w / 2.0, r.y + r.h / 2.0), Some(i));
+                    }
+                }
+                assert_eq!(active, 1, "active tab must have a single row");
+            }
             "sideclick" => {
                 let r = self.side_hits.iter().rev().find(|(_, h)| format!("{h:?}") == rest).expect("sidebar action").0;
                 self.mouse_moved(r.x + r.w * 0.5, r.y + r.h * 0.5);
@@ -2300,6 +2587,7 @@ impl App {
             "sidebarwidth"=>{self.sidebar=true;self.sidebar_hover=true;self.sidebar_leave=None;self.sidebar_shift=0.0;self.sidebar_rules.compact=false;self.sidebar_rules.width=rest.parse().unwrap();self.layout();self.save_prefs();}
             "smallsidetype"=>{self.sidebar_rules.small_tabs=match rest{"icons"=>crate::sidebar::SmallTabs::Icons,"preview"=>crate::sidebar::SmallTabs::Preview,_=>crate::sidebar::SmallTabs::Favicons};self.layout();}
             "sidebardrag"=>{let sb=self.sidebar_rect();let x=if self.sidebar_right(){sb.x}else{sb.right()};self.mouse_moved(x,sb.y+self.px(120.0));self.mouse_button(MouseButton::Left,ElementState::Pressed);assert!(self.sidebar_resize.is_some());let width=rest.parse::<f32>().unwrap()*self.scale;let x=if self.sidebar_right(){sb.right()-width}else{sb.x+width};self.mouse_moved(x,sb.y+self.px(120.0));self.mouse_button(MouseButton::Left,ElementState::Released);assert!(self.sidebar_resize.is_none());assert!((self.sidebar_w()-width).abs()<1.1);}
+            "sidebaralpha" => self.check_sidebar_alpha(rest),
             "sidebarcheck"=>{let sb=self.sidebar_rect();for (r,h) in &self.side_hits{if matches!(h,crate::app::SideHit::Profile|crate::app::SideHit::Settings|crate::app::SideHit::Files|crate::app::SideHit::Downloads|crate::app::SideHit::MenuDrawer|crate::app::SideHit::Look){assert!(r.x>=sb.x-1.0&&r.right()<=sb.right()+1.0&&r.y>=sb.y&&r.bottom()<=sb.bottom()+1.0,"footer target escapes: {h:?} {r:?}");}}assert!(self.download_ui.anchor.is_some());}
             "footerdrag"=>{let sb=self.sidebar_rect();let y=sb.bottom()-self.sidebar_footer_h();self.mouse_moved(sb.x+sb.w*0.5,y);self.mouse_button(MouseButton::Left,ElementState::Pressed);assert_eq!(self.sidebar_resize,Some(crate::sidebar::Resize::Footer));self.mouse_moved(sb.x+sb.w*0.5,y-self.px(12.0));self.mouse_button(MouseButton::Left,ElementState::Released);assert!(self.sidebar_rules.footer_row>32.0);}
             "gridcheck"=>{let tab=&self.tabs[self.active];let Some(right)=&tab.right else{panic!("expected split")};let a=tab.left.rect();let b=right.rect();assert_eq!(a.y,b.y);assert_eq!(a.bottom(),b.bottom());for p in [&tab.left,right]{let r=p.rect();assert_eq!(r.x,r.x.round());assert_eq!(r.y,r.y.round());match p{Pane::Term(t)=>assert_eq!(t.origin.1-self.px(16.0),r.y+self.header_h()),Pane::Web(w)=>{assert_eq!(w.page.y,r.y+self.header_h());assert_eq!(w.page.bottom()+self.px(nus_render::theme::metric::PANE_FOOTER),r.bottom());},_=>{}}}}
@@ -2507,8 +2795,7 @@ impl App {
             "mercurycheck" => {
                 assert!(crate::mercury::earned());
                 assert!(std::path::Path::new("profile/mercury.json").is_file());
-                assert!(crate::mercury::label().to_lowercase().contains("earned"));
-                assert_eq!(crate::mercury::date(crate::mercury::CUTOFF),"2027-01-01");
+                assert!(crate::mercury::label().contains("0.x"));
             },
             "vaultcheck" => {
                 let path=std::env::current_dir().unwrap().join("profile/memory.md");
@@ -2570,6 +2857,28 @@ impl App {
                 let Pane::Web(w)=self.tabs[self.active].focused_ref() else {panic!("web page")};
                 assert!(t.rect.y>=w.page.y && t.rect.bottom()<=w.page.bottom(), "toast must be inside the page viewport");
             },
+            "assertautofill" => {
+                assert!(crate::background_check::enabled(), "autofill checks require a disposable profile");
+                use crate::{autofill::Pick, page_menu::Source};
+                let first = self.page_menu.as_ref().and_then(|menu| match &menu.source {
+                    Source::Autofill { picks, .. } => picks.first(),
+                    _ => None,
+                });
+                let actual = match first {
+                    Some(Pick::Login(_)) => "login",
+                    Some(Pick::Username(_)) => "username",
+                    Some(Pick::Passwords) => "passwords",
+                    Some(Pick::Strong(_)) => "strong",
+                    Some(Pick::Card(_)) => "card",
+                    Some(Pick::Address(_)) => "address",
+                    Some(Pick::Safari) => "safari",
+                    None => "none",
+                };
+                let expected = if rest == "empty" {
+                    if crate::passwords::has_passwords_app() { "passwords" } else { "none" }
+                } else { rest };
+                assert_eq!(actual, expected, "first autofill choice");
+            },
             "asserttoast"=>{let t=self.toast.as_ref().expect("toast expected");assert!(format!("{} {}",t.words,t.detail).contains(rest),"toast: {} {}",t.words,t.detail);},
             "noticefixture"=>self.notice(nus_render::text::icons::CHECK,rest,""),
             "toastfixture"=>{
@@ -2592,8 +2901,57 @@ impl App {
             "assertcmd"=>{let t=self.focused_term().expect("a shell");let m=*t.term.marks.iter().rev().find(|m|m.kind==nus_vt::MarkKind::CommandStart).expect("a prompt with marks");let cols=t.term.cols();let got=t.term.text_range((m.line,m.col),(m.line,cols-1));assert_eq!(got.trim_end(),rest.trim(),"the command line");},
             "assertloadidle"=>{let Pane::Web(w)=self.tabs[self.active].focused_ref()else{panic!("web")};assert!(!w.tab.shared.borrow().loading);assert!(w.load_fade.value()<=0.001);assert!(w.load_since.is_none());assert_eq!(w.load.target,0.0);},
             "iconsettings"=>{self.open_settings();self.look_tab=crate::settings::LOOK_APP_ICON;if let Some(p) = self.settings_pane_mut(){p.section=crate::settings::SEC_LOOK;p.scroll=0.0;}self.dirty=true;},
-            "iconchoose"=>{let choice=crate::app_icon::Choice::ALL.into_iter().find(|c|c.name()==rest).unwrap();let r=self.settings_hits.iter().find(|(_,h)|*h==crate::settings::Hit::AppIcon(choice)).expect("icon card visible").0;self.mouse_moved(r.x+r.w/2.0,r.y+r.h/2.0);self.mouse_button(MouseButton::Left,ElementState::Pressed);self.mouse_button(MouseButton::Left,ElementState::Released);assert_eq!(self.behavior.app_icon,choice);assert_eq!(crate::app_icon::selected(),choice);},
-            "asserticon"=>assert_eq!(self.behavior.app_icon.name(),rest),
+            "iconhover" => {
+                use crate::{app_icon::Choice, settings::Hit};
+                let face = Choice::STANDARD.into_iter().find(|c| c.name()==rest).unwrap();
+                let rect = |target| self.settings_hits.iter().find(|(_,h)| *h == target).unwrap().0;
+                let card = rect(Hit::IconMenu);
+                let row = rect(Hit::IconFace(face));
+                for f in Choice::STANDARD {
+                    let item = rect(Hit::IconFace(f));
+                    assert_eq!((item.x,item.w), (card.x,card.w), "each preview spans the entire card");
+                }
+                let selected = crate::app_icon::selected();
+                self.mouse_moved(row.x+row.w*0.5,row.y+row.h*0.5);
+                assert_eq!(self.studio.icon_menu, Some(face));
+                assert_eq!(crate::app_icon::selected(), selected);
+            },
+            "iconmenu" | "iconchoose" => {
+                use crate::{app_icon::Choice, settings::Hit};
+                let hit = match verb {
+                    "iconmenu" => Hit::IconMenu,
+                    _ => {
+                        let choice = Choice::ALL.into_iter().find(|c| c.name() == rest).expect("icon name");
+                        if self.studio.icon_menu.is_some() { Hit::IconFace(choice) } else { Hit::AppIcon(choice) }
+                    }
+                };
+                let r = self.settings_hits.iter().find(|(_,h)| *h == hit)
+                    .unwrap_or_else(|| panic!("{hit:?} should be visible")).0;
+                let previous = self.behavior.app_icon;
+                let (x,y) = match (hit, rest) {
+                    (Hit::IconMenu, "title") => (0.08, 0.10),
+                    (Hit::IconMenu, "caret") => (0.95, 0.90),
+                    (Hit::IconMenu, "edge") => (0.97, 0.46),
+                    _ => (0.5, 0.5),
+                };
+                self.mouse_moved(r.x+r.w*x,r.y+r.h*y);
+                self.mouse_button(MouseButton::Left,ElementState::Pressed);
+                self.mouse_button(MouseButton::Left,ElementState::Released);
+                if let Hit::IconFace(choice) | Hit::AppIcon(choice) = hit {
+                    assert_eq!(self.behavior.app_icon,choice);
+                    assert_eq!(crate::app_icon::selected(),choice);
+                    assert!(self.studio.icon_menu.is_none());
+                } else {
+                    assert!(self.studio.icon_menu.is_some());
+                    assert_eq!(self.behavior.app_icon, previous, "opening the card must not select it");
+                    assert!(r.h >= self.px(100.), "only a small part of Standard is clickable");
+                }
+            },
+            "asserticon" => assert_eq!(self.behavior.app_icon.resolved().name(),rest),
+            "asserticonkit" => {
+                assert!(self.settings_hits.iter().any(|(_,h)| *h==crate::settings::Hit::IconKit));
+                assert_eq!(crate::app_icon::KIT_URL,"https://cbassuarez.com/nus.dev/icons/");
+            },
             "sidebarside"=>{self.sidebar_rules.side=if rest=="right" {crate::surface::Side::Right} else {crate::surface::Side::Left};self.sidebar_hover=false;self.sidebar_leave=None;self.layout();self.dirty=true;},
             "sidebarhoverprobe"=>{
                 self.sidebar=false;self.focus=false;self.sidebar_rules.hover_from=crate::surface::HoverFrom::InsideWindow;self.sidebar_rules.side=crate::surface::Side::Left;self.sidebar_hover=false;self.sidebar_leave=None;self.layout();
@@ -2633,6 +2991,7 @@ impl App {
                     }
                 }
                 let typing = c.typing();
+                let choice = matches!(c.step, Some(crate::me::Step::Hello | crate::me::Step::Sync));
                 let tree = self.access_tree();
                 assert!(tree.nodes.iter().any(|(_, node)| node.role() == accesskit::Role::Dialog));
                 assert!(!self.access_map.is_empty());
@@ -2641,6 +3000,21 @@ impl App {
                 if typing {
                     assert!(matches!(self.access_map.get(&tree.focus.0), Some(crate::access::Target::ProfileField)));
                 }
+                if choice {
+                    assert!(matches!(self.access_map.get(&tree.focus.0),
+                        Some(crate::access::Target::Profile(hit)) if self.me_card.chosen(*hit)),
+                        "the selected setup option must have accessibility focus");
+                }
+            }
+            "assertintent" => assert_eq!(format!("{:?}", self.me_card.intent), rest),
+            "assertsyncpage" => {
+                assert_eq!(self.me_card.step, Some(crate::me::Step::Key));
+                assert_eq!(format!("{:?}", self.me_card.sync_page), rest);
+            }
+            "assertidentity" => {
+                let expected = (rest != "absent").then_some(rest);
+                assert_eq!(self.me.as_ref().map(|me| me.name.as_str()), expected);
+                assert_eq!(crate::me::Me::load().as_ref().map(|me| me.name.as_str()), expected);
             }
             "assertemojipicker" => {
                 assert_eq!(self.me_card.picker.is_some(), rest == "open");
@@ -2688,6 +3062,13 @@ impl App {
                 } else {
                     assert!(self.me_card.open && self.splash.is_none());
                     let hit = match rest {
+                        "Create" => CardHit::Intent(crate::me::Intent::Create),
+                        "Join" => CardHit::Intent(crate::me::Intent::Join),
+                        "Local" => CardHit::Intent(crate::me::Intent::Local),
+                        "iCloud" => CardHit::Way(3),
+                        "Git" => CardHit::Way(2),
+                        "Folder" => CardHit::Way(1),
+                        "Next" => CardHit::Next,
                         "Avatar" => CardHit::Face(1),
                         "Initial" => CardHit::Face(0),
                         "Nature" => CardHit::EmojiGroup(3),
@@ -3344,6 +3725,73 @@ impl App {
         self.dirty = true;
     }
 
+    /// Read the actual PNG, including the window clear, texture layers and
+    /// final fade. A normal (source-over) fill over a page fails this check.
+    fn check_sidebar_alpha(&self, args: &str) {
+        use nus_render::Rect;
+        let mut words = args.split_whitespace();
+        let name = words.next().expect("sidebaralpha SHOT pinned|overlay ALPHA [PREVIOUS]");
+        let pinned = match words.next() {
+            Some("pinned") => true,
+            Some("overlay") => false,
+            _ => panic!("expected pinned or overlay"),
+        };
+        assert_eq!(self.sidebar_pinned(), pinned);
+        assert_eq!(self.sidebar_over.is_some(), !pinned);
+        let expected = words.next().unwrap().parse::<u8>().unwrap();
+        let expected = if self.target.translucent() { expected } else { 255 };
+        let shot = self.shot.as_ref().unwrap();
+        let (w, h) = self.target.size;
+        let read = |id: &str| {
+            assert!(id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'));
+            let file = shot.out.join(format!("{id}-{}.png", shot.face));
+            let mut decoder = png::Decoder::new(std::fs::File::open(file).unwrap()).read_info().unwrap();
+            let mut rgba = vec![0; decoder.output_buffer_size()];
+            let info = decoder.next_frame(&mut rgba).unwrap();
+            assert_eq!((info.width, info.height, info.color_type), (w, h, png::ColorType::Rgba));
+            rgba
+        };
+        let rgba = read(name);
+        let offset = |x: u32, y: u32| ((y * w + x) * 4) as usize;
+        let check = |area: &str, rect: Rect| {
+            let mut ground = 0;
+            let mut total = 0;
+            for y in rect.y.ceil() as u32..rect.bottom() as u32 {
+                for x in rect.x.ceil() as u32..rect.right() as u32 {
+                    let alpha = rgba[offset(x, y) + 3];
+                    ground += usize::from(alpha.abs_diff(expected) <= 1);
+                    total += 1;
+                }
+            }
+            // Text, rules, badges and other controls retain their own alpha.
+            assert!(ground * 2 > total, "{name} {area}: {ground}/{total} at alpha {expected}");
+        };
+        let sb = self.sidebar_rect();
+        let g = self.sidebar_geometry();
+        let active = g.opening(sb, self.active).expect("active row visible");
+        let edge = self.px(nus_render::theme::metric::STRUCTURE);
+        let x = if self.sidebar_right() { sb.x - edge } else { sb.right() };
+        check("header", Rect::new(sb.x, sb.y, sb.w, self.side_header_h()));
+        check("list", g.list(sb));
+        check("active", active);
+        check("join", Rect::new(x, active.y, edge, active.h));
+        let foot = self.sidebar_foot_h();
+        check("footer", Rect::new(sb.x, sb.bottom() - foot, sb.w, foot));
+        if let Some(r) = self.download_ui.peek.shelf_rect {
+            check("shelf", r);
+        }
+        if let Some(previous) = words.next() {
+            let before = read(previous);
+            let center = offset(w / 2, h / 2);
+            assert_ne!(&rgba[center..center+3], &before[center..center+3], "page must change");
+            for y in sb.y as u32..sb.bottom() as u32 {
+                let l = offset(sb.x.min(x) as u32, y);
+                let r = offset(sb.right().max(x + edge) as u32, y);
+                assert!(rgba[l..r] == before[l..r], "covered page changed sidebar at y={y}");
+            }
+        }
+    }
+
     /// The colour behind the frame, as the draw computes it.
     fn shot_clear(&self) -> [f32; 4] {
         let p = self.paper();
@@ -3640,7 +4088,7 @@ impl App {
     pub(crate) fn snapshot_png(&mut self, clear: [f32; 4], crop: Option<(u32, u32, u32, u32)>, path: &std::path::Path) -> Result<(u32, u32), String> {
         let (w, h) = self.target.size;
         // A see-through window keeps its alpha too: what the desktop would show.
-        let see_through = self.target.translucent() && self.surface.opacity < 1.0;
+        let see_through = self.target.translucent() && (self.surface.opacity < 1.0 || self.display_material().has_transmission());
         let rgba = if self.arriving() || see_through { self.gpu.snapshot_alpha((w, h), &self.scene, clear) }
             else { self.gpu.snapshot((w, h), &self.scene, clear) };
         let (x0, y0, cw, ch) = match crop {

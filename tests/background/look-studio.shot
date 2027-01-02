@@ -16,6 +16,20 @@ assertchoice LookTab(0)
 settingclick LookTab(2)
 wait 350
 assertchoice LookTab(2)
+settingclick Appearance
+wait 200
+settingsbounds
+shot colors-appearance
+settingclick ThemeSlot(false)
+wait 180
+settingseek SystemTheme(false, 3)
+settingsbounds
+key esc
+wait 170
+settingseek ThemeSlot(true)
+key esc
+wait 170
+assertchoice LookTab(2)
 settingclick TokSel(Signal)
 wait 320
 settingsbounds
@@ -25,6 +39,8 @@ wait 380
 assertchoice LookTab(3)
 settingsbounds
 shot fonts-overview
+settingclick Font(Pairings)
+wait 160
 settingseek Workspace(Pairing(3))
 settingclick Workspace(Pairing(3))
 wait 350
@@ -32,6 +48,8 @@ assertchoice UiFont(Areal)
 assertchoice TermFont(Victor)
 assertchoice Workspace(EditorFont(Victor))
 assertchoice UiWeight(Regular)
+settingclick Font(Role(0))
+wait 160
 settingseek UiWeight(Bold)
 settingclick UiWeight(Bold)
 wait 280
@@ -72,3 +90,45 @@ settingclick LookTab(0)
 wait 280
 assertchoice LookTab(0)
 assertlookcatalog
+
+# At compact width the pin and card must still have distinct click targets.
+theme folio
+trafficsize 560 650
+wait 340
+settingsbounds
+shot compact
+settingseek FooterTheme(1)
+settingclick FooterTheme(1)
+wait 180
+asserttheme folio
+assertunselected FooterTheme(1)
+settingsscroll 0
+wait 180
+marklook
+settingseek Preset(1)
+settingclick Preset(1)
+wait 220
+asserttheme folio canopy
+assertlookunchanged
+assertunselected FooterTheme(1)
+settingsbounds
+shot compact-trial
+settingclick LookTab(1)
+wait 200
+asserttheme folio
+assertlookunchanged
+settingclick Appearance
+wait 200
+settingsbounds
+shot compact-appearance
+settingclick ThemeSlot(true)
+wait 180
+settingseek SystemTheme(true, 2)
+settingsbounds
+shot compact-dark
+settingclick SystemTheme(true, 2)
+wait 180
+settingclick Theme(Some(true))
+wait 200
+asserttheme carbon
+assertchoice LookTab(1)

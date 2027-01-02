@@ -263,6 +263,7 @@ impl App {
         }
         match self.behavior.then {
             Then::Palette => {
+                if !launch { self.end_page_presentation(); }
                 self.open_palette(PaletteMode::Go);
                 return;
             }
@@ -319,9 +320,15 @@ impl App {
             }
             Then::Prompt | Then::Restore => {}
         }
-        // There is only ever one home: a new tab goes back to it, and
-        // back from there closes it again, as a new tab's page does.
-        if !launch {
+        // A player can share a split with Home. Reusing that Home would
+        // leave the video focused. Preserve the player and any Home draft.
+        let watching = !launch && (self.is_page_fullscreen() || [false, true].into_iter().any(|right| {
+            self.pane_video(self.active, right).is_some_and(|v| !v.paused && !v.ended)
+                || self.web_pane_ref(self.active, right).is_some_and(|w| {
+                    w.tab.shared.borrow().native.as_ref().is_some_and(|n| n.fullscreen())
+                })
+        }));
+        if !launch && !watching {
             self.palette = None;
             self.open_home();
             if let Some(t) = self.tabs.get_mut(self.active).filter(|t| matches!(t.left, Pane::Home(_)) && t.right.is_none()) {
@@ -356,9 +363,14 @@ impl App {
         }
     }
 
+    pub(crate) fn reusable_home(&self) -> Option<usize> {
+        self.tabs.iter().position(|t| !t.hatch && t.peek.is_none() && t.right.is_none()
+            && t.held_right.is_none() && matches!(&t.left, Pane::Home(h) if !h.library))
+    }
+
     /// A tab whose pane is the prompt, in front.
     pub(crate) fn open_home(&mut self) {
-        if let Some(i) = self.tabs.iter().position(|t| !t.hatch && t.peek.is_none() && matches!(&t.left, Pane::Home(h) if !h.library)) {
+        if let Some(i) = self.reusable_home() {
             self.activate(i);
             return;
         }

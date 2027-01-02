@@ -1,9 +1,8 @@
 //! Stock themes. A theme is the whole look, audited across everything
 //! the app draws from prefs:
 //!
-//!   · the surface — signal, ramp stops, base tint, texture (kind, scale,
-//!     strength, where, motion), carapace (shell, width, radius), angle,
-//!     drift, breath, opacity;
+//!   · the surface — signal, ramp stops, base tint, carapace (shell,
+//!     material, width, radius), angle, drift, breath, opacity;
 //!   · one authored appearance with a contrast-graded ANSI 16; legacy
 //!     paper / ink fields preserve imported variants and saved palettes;
 //!   · a caret and a selection colour per face (the ink unless said);
@@ -23,7 +22,7 @@ use nus_render::Color;
 
 use crate::anim::{BarColor, BarStyle};
 use crate::settings::CursorColor;
-use crate::surface::{Shell, Surface, TextureKind, TextureOn};
+use crate::surface::{Shell, Surface};
 
 /// One face of a theme: the mode's tokens and its sixteen.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -87,17 +86,13 @@ fn face(paper: u32, ink: u32, page: u32, a: Option<[Color; 16]>) -> Face {
     Face { paper: hex(paper), ink: hex(ink), page: hex(page), ansi: a, caret: None, selection: None }
 }
 
-fn surface(signal: u32, stops: &[u32], shell: Shell, width: f32, radius: f32, tex: TextureKind, strength: f32, scale: f32) -> Surface {
+fn surface(signal: u32, stops: &[u32], shell: Shell, width: f32, radius: f32) -> Surface {
     Surface {
         signal: hex(signal),
         stops: stops.iter().map(|&s| hex(s)).collect(),
         shell,
         shell_width: width,
         shell_radius: radius,
-        texture: strength,
-        texture_kind: tex,
-        texture_scale: scale,
-        texture_on: TextureOn::Carapace,
         ..Surface::default()
     }
 }
@@ -169,37 +164,37 @@ pub fn legacy() -> Vec<StockTheme> {
         ),
         theme(
             "newsprint",
-            "The Sunday edition: grey stock, soft black, brick red, heavy grain on the band.",
+            "Grey stock, soft black and a brick-red band for the Sunday edition.",
             face(0xe9e6df, 0x232323, 0xf7f5f0, ansi(NEWSPRINT_PAPER)),
             face(0x1a1a1a, 0xd9d6cf, 0xf7f5f0, None),
-            surface(0xa83232, &[0xa83232, 0x5a5a5a], Shell::Band, 6.0, 0.0, TextureKind::Grain, 0.22, 2.0),
+            surface(0xa83232, &[0xa83232, 0x5a5a5a], Shell::Band, 6.0, 0.0),
             C::Theme, BarStyle::Rule, BarColor::Ink,
             &[("launch", "arrival"), ("page.ready", "tick")], "same", false,
         ),
         theme(
             "manuscript",
-            "The archive: cream, sepia ink, oxblood; linen on a frame.",
+            "Cream paper and sepia ink in an oxblood frame.",
             face(0xf6efe3, 0x3b2f2f, 0xfbf7ef, ansi(MANUSCRIPT_PAPER)),
             face(0x241d1a, 0xe4d8c4, 0xfbf7ef, None),
-            surface(0x7a1f1f, &[0x7a1f1f, 0xb08a4a], Shell::Stroke, 4.0, 6.0, TextureKind::Linen, 0.14, 4.0),
+            surface(0x7a1f1f, &[0x7a1f1f, 0xb08a4a], Shell::Stroke, 4.0, 6.0),
             C::Signal, BarStyle::Rule, BarColor::Signal,
             &[("launch", "whisper"), ("tab.switch", "page")], "family", false,
         ),
         theme(
             "kyoto",
-            "Woodblock: rice paper, sumi, shu vermilion; stitching on the band, the ramp runs to gold.",
+            "Rice paper, sumi and shu vermilion, with a ramp that runs to gold.",
             face(0xf2eee6, 0x1c1a17, 0xfaf8f3, ansi(KYOTO_PAPER)),
             face(0x1c1a17, 0xe8e2d4, 0xfaf8f3, ansi(KYOTO_INK)),
-            surface(0xe34234, &[0xe34234, 0x1c1a17, 0xd4a017], Shell::Band, 8.0, 0.0, TextureKind::Stitch, 0.16, 6.0),
+            surface(0xe34234, &[0xe34234, 0x1c1a17, 0xd4a017], Shell::Band, 8.0, 0.0),
             C::Signal, BarStyle::Radiance, BarColor::Signal,
             &[("launch", "chime"), ("bell", "pulse")], "family", false,
         ),
         theme(
             "blueprint",
-            "The drawing room: prussian blue, chalk lines, cyan; linen, and the aurora drifts slowly.",
+            "Prussian blue, chalk lines and a slowly drifting cyan aurora.",
             face(0xe6eef7, 0x0b2a4a, 0xffffff, ansi(BLUEPRINT_PAPER)),
             face(0x0b2a4a, 0xdbe7f3, 0xffffff, ansi(BLUEPRINT_INK)),
-            Surface { drift: 0.05, breath: 0.2, angle: 30.0, ..surface(0x2fb8d8, &[0x2fb8d8, 0x0b2a4a, 0x7fc4ff], Shell::Aurora, 4.0, 10.0, TextureKind::Linen, 0.1, 5.0) },
+            Surface { drift: 0.05, breath: 0.2, angle: 30.0, ..surface(0x2fb8d8, &[0x2fb8d8, 0x0b2a4a, 0x7fc4ff], Shell::Aurora, 4.0, 10.0) },
             C::Signal, BarStyle::Radiance, BarColor::Signal,
             &[("launch", "scan"), ("page.ready", "ready")], "wheel", true,
         ),
@@ -208,25 +203,25 @@ pub fn legacy() -> Vec<StockTheme> {
             "The print lab: black, dim white, a safelight red that never lights the content.",
             face(0xefefef, 0x1a1a1a, 0xffffff, None),
             face(0x0a0a0a, 0xc8c8c8, 0xffffff, None),
-            surface(0xd7263d, &[0xd7263d, 0x5a0f18], Shell::Stroke, 3.0, 0.0, TextureKind::None, 0.0, 3.0),
+            surface(0xd7263d, &[0xd7263d, 0x5a0f18], Shell::Stroke, 3.0, 0.0),
             C::Signal, BarStyle::Rule, BarColor::Signal,
             &[("launch", "droplet")], "same", true,
         ),
         theme(
             "phosphor",
-            "The VT220: black glass, P1 green, amber warnings, halftone scanlines on the band.",
+            "P1 green on VT220 black glass with amber warnings.",
             face(0xe8f2e8, 0x0f2a14, 0xf4faf4, None),
             face(0x0a0f0a, 0x33ff66, 0xf4faf4, ansi(PHOSPHOR)),
-            Surface { texture_motion: true, ..surface(0x33ff66, &[0x33ff66, 0x0a3d1a], Shell::Band, 6.0, 0.0, TextureKind::Halftone, 0.2, 3.0) },
+            surface(0x33ff66, &[0x33ff66, 0x0a3d1a], Shell::Band, 6.0, 0.0),
             C::Theme, BarStyle::Rule, BarColor::Ink,
             &[("launch", "scan"), ("bell", "error"), ("command.done", "tick")], "same", true,
         ),
         theme(
             "amber",
-            "The Wyse: P3 amber on black, green for what went right, halftone on the band.",
+            "Wyse P3 amber on black with green for what went right.",
             face(0xf8f0dc, 0x3a2a08, 0xfffaf0, None),
             face(0x120b02, 0xffb000, 0xfffaf0, ansi(AMBER)),
-            Surface { texture_motion: true, ..surface(0xffb000, &[0xffb000, 0x4a3410], Shell::Band, 6.0, 0.0, TextureKind::Halftone, 0.18, 3.0) },
+            surface(0xffb000, &[0xffb000, 0x4a3410], Shell::Band, 6.0, 0.0),
             C::Theme, BarStyle::Rule, BarColor::Ink,
             &[("launch", "scan"), ("bell", "error")], "same", true,
         ),
@@ -235,16 +230,16 @@ pub fn legacy() -> Vec<StockTheme> {
             "Ink and paper under an aurora: blue to violet to teal, breathing.",
             face(0xffffff, 0x141414, 0xffffff, None),
             face(0x121420, 0xe6e4ee, 0xffffff, None),
-            Surface { base: Some(hex(0x1f5fbf)), tint: 0.22, breath: 0.35, ..surface(0x1f5fbf, &[0x1f5fbf, 0x6b3fa0, 0x1a7f8a], Shell::Aurora, 4.0, 12.0, TextureKind::Linen, 0.05, 5.0) },
+            Surface { base: Some(hex(0x1f5fbf)), tint: 0.22, breath: 0.35, ..surface(0x1f5fbf, &[0x1f5fbf, 0x6b3fa0, 0x1a7f8a], Shell::Aurora, 4.0, 12.0) },
             C::Signal, BarStyle::Radiance, BarColor::Tab,
             &[("launch", "bloom")], "wheel", true,
         ),
         theme(
             "ledger",
-            "Green paper, a stitched stroke, the ramp from green to gold.",
+            "Green paper with a green frame and a ramp to gold.",
             face(0xeef2e6, 0x1a1f16, 0xffffff, None),
             face(0x141814, 0xe0e6d6, 0xffffff, None),
-            surface(0x2e7d32, &[0x2e7d32, 0xc48a00], Shell::Stroke, 3.0, 4.0, TextureKind::Stitch, 0.12, 6.0),
+            surface(0x2e7d32, &[0x2e7d32, 0xc48a00], Shell::Stroke, 3.0, 4.0),
             C::Theme, BarStyle::Rule, BarColor::Signal,
             &[("tab.switch", "tick")], "family", false,
         ),
@@ -253,7 +248,7 @@ pub fn legacy() -> Vec<StockTheme> {
             "The poster: paper, black, and the primaries as stops on a thick frame.",
             face(0xf4f1ea, 0x111111, 0xffffff, ansi(BAUHAUS_PAPER)),
             face(0x111111, 0xf4f1ea, 0xffffff, None),
-            surface(0xd7263d, &[0xd7263d, 0x1f4ea1, 0xf2c200], Shell::Gradient, 8.0, 0.0, TextureKind::None, 0.0, 3.0),
+            surface(0xd7263d, &[0xd7263d, 0x1f4ea1, 0xf2c200], Shell::Gradient, 8.0, 0.0),
             C::Theme, BarStyle::Carapace, BarColor::Signal,
             &[("launch", "press"), ("tab.switch", "press")], "wheel", false,
         ),
@@ -262,7 +257,7 @@ pub fn legacy() -> Vec<StockTheme> {
             "Monochrome: pure black, white, no color at all — the signal is white.",
             face(0xffffff, 0x000000, 0xffffff, ansi(ONYX_PAPER)),
             face(0x000000, 0xffffff, 0xffffff, ansi(ONYX)),
-            surface(0xffffff, &[0xffffff, 0x555555], Shell::Stroke, 1.0, 0.0, TextureKind::None, 0.0, 3.0),
+            surface(0xffffff, &[0xffffff, 0x555555], Shell::Stroke, 1.0, 0.0),
             C::Theme, BarStyle::Rule, BarColor::Ink,
             &[], "same", true,
         ),
@@ -271,7 +266,7 @@ pub fn legacy() -> Vec<StockTheme> {
             "Accessibility: black on white at AAA, thick strokes, nothing subtle.",
             face(0xffffff, 0x000000, 0xffffff, ansi(CONTRAST_PAPER)),
             face(0x000000, 0xffffff, 0xffffff, ansi(CONTRAST_INK)),
-            surface(0xb30000, &[0xb30000, 0x000000], Shell::Stroke, 6.0, 0.0, TextureKind::None, 0.0, 3.0),
+            surface(0xb30000, &[0xb30000, 0x000000], Shell::Stroke, 6.0, 0.0),
             C::Theme, BarStyle::Rule, BarColor::Signal,
             &[], "same", false,
         ),
@@ -282,13 +277,13 @@ pub fn legacy() -> Vec<StockTheme> {
         t.port = true;
         v.push(t);
     };
-    port("solarized", "Ethan Schoonover's Solarized, both faces; the stroke in blue.", face(0xfdf6e3, 0x586e75, 0xfdf6e3, ansi(SOLARIZED_LIGHT)), face(0x002b36, 0x93a1a1, 0xfdf6e3, ansi(SOLARIZED_DARK)), surface(0x268bd2, &[0x268bd2, 0x2aa198], Shell::Stroke, 3.0, 4.0, TextureKind::None, 0.0, 3.0), true);
-    port("gruvbox", "Pavel Pertsev's Gruvbox, dark and light; a stitched band in orange.", face(0xfbf1c7, 0x3c3836, 0xfbf1c7, ansi(GRUVBOX_LIGHT)), face(0x282828, 0xebdbb2, 0xfbf1c7, ansi(GRUVBOX_DARK)), surface(0xd65d0e, &[0xd65d0e, 0xfabd2f], Shell::Band, 6.0, 0.0, TextureKind::Stitch, 0.12, 6.0), true);
-    port("nord", "Arctic Ice Studio's Nord; frost blue on a hairline frame, linen.", face(0xeceff4, 0x2e3440, 0xeceff4, ansi(NORD_LIGHT)), face(0x2e3440, 0xd8dee9, 0xeceff4, ansi(NORD_DARK)), surface(0x88c0d0, &[0x88c0d0, 0x5e81ac, 0xb48ead], Shell::Gradient, 3.0, 8.0, TextureKind::Linen, 0.08, 5.0), true);
-    port("catppuccin", "Catppuccin Mocha and Latte; the aurora runs mauve to blue to teal.", face(0xeff1f5, 0x4c4f69, 0xeff1f5, ansi(LATTE)), face(0x1e1e2e, 0xcdd6f4, 0xeff1f5, ansi(MOCHA)), Surface { drift: 0.06, breath: 0.25, ..surface(0xcba6f7, &[0xcba6f7, 0x89b4fa, 0x94e2d5], Shell::Aurora, 4.0, 14.0, TextureKind::None, 0.0, 3.0) }, true);
-    port("tokyo night", "Enkia's Tokyo Night and Day; a blue band, grain.", face(0xe1e2e7, 0x3760bf, 0xe1e2e7, ansi(TOKYO_DAY)), face(0x1a1b26, 0xc0caf5, 0xe1e2e7, ansi(TOKYO_NIGHT)), surface(0x7aa2f7, &[0x7aa2f7, 0xbb9af7], Shell::Band, 6.0, 0.0, TextureKind::Grain, 0.1, 2.0), true);
-    port("rosé pine", "Rosé Pine main and dawn; rose and gold on a soft frame.", face(0xfaf4ed, 0x575279, 0xfaf4ed, ansi(ROSE_DAWN)), face(0x191724, 0xe0def4, 0xfaf4ed, ansi(ROSE_MAIN)), surface(0xebbcba, &[0xebbcba, 0xf6c177, 0xc4a7e7], Shell::Gradient, 3.0, 10.0, TextureKind::Linen, 0.06, 5.0), true);
-    port("dracula", "Zeno Rocha's Dracula, with Alucard for daylight; purple band.", face(0xfffbeb, 0x1f1f1f, 0xfffbeb, ansi(ALUCARD)), face(0x282a36, 0xf8f8f2, 0xfffbeb, ansi(DRACULA)), surface(0xbd93f9, &[0xbd93f9, 0xff79c6], Shell::Band, 6.0, 0.0, TextureKind::None, 0.0, 3.0), true);
+    port("solarized", "Ethan Schoonover's Solarized, both faces; the stroke in blue.", face(0xfdf6e3, 0x586e75, 0xfdf6e3, ansi(SOLARIZED_LIGHT)), face(0x002b36, 0x93a1a1, 0xfdf6e3, ansi(SOLARIZED_DARK)), surface(0x268bd2, &[0x268bd2, 0x2aa198], Shell::Stroke, 3.0, 4.0), true);
+    port("gruvbox", "Pavel Pertsev's Gruvbox, dark and light, with an orange band.", face(0xfbf1c7, 0x3c3836, 0xfbf1c7, ansi(GRUVBOX_LIGHT)), face(0x282828, 0xebdbb2, 0xfbf1c7, ansi(GRUVBOX_DARK)), surface(0xd65d0e, &[0xd65d0e, 0xfabd2f], Shell::Band, 6.0, 0.0), true);
+    port("nord", "Arctic Ice Studio's Nord with a frost-blue frame.", face(0xeceff4, 0x2e3440, 0xeceff4, ansi(NORD_LIGHT)), face(0x2e3440, 0xd8dee9, 0xeceff4, ansi(NORD_DARK)), surface(0x88c0d0, &[0x88c0d0, 0x5e81ac, 0xb48ead], Shell::Gradient, 3.0, 8.0), true);
+    port("catppuccin", "Catppuccin Mocha and Latte; the aurora runs mauve to blue to teal.", face(0xeff1f5, 0x4c4f69, 0xeff1f5, ansi(LATTE)), face(0x1e1e2e, 0xcdd6f4, 0xeff1f5, ansi(MOCHA)), Surface { drift: 0.06, breath: 0.25, ..surface(0xcba6f7, &[0xcba6f7, 0x89b4fa, 0x94e2d5], Shell::Aurora, 4.0, 14.0) }, true);
+    port("tokyo night", "Enkia's Tokyo Night and Day with a blue band.", face(0xe1e2e7, 0x3760bf, 0xe1e2e7, ansi(TOKYO_DAY)), face(0x1a1b26, 0xc0caf5, 0xe1e2e7, ansi(TOKYO_NIGHT)), surface(0x7aa2f7, &[0x7aa2f7, 0xbb9af7], Shell::Band, 6.0, 0.0), true);
+    port("rosé pine", "Rosé Pine main and dawn; rose and gold on a soft frame.", face(0xfaf4ed, 0x575279, 0xfaf4ed, ansi(ROSE_DAWN)), face(0x191724, 0xe0def4, 0xfaf4ed, ansi(ROSE_MAIN)), surface(0xebbcba, &[0xebbcba, 0xf6c177, 0xc4a7e7], Shell::Gradient, 3.0, 10.0), true);
+    port("dracula", "Zeno Rocha's Dracula, with Alucard for daylight; purple band.", face(0xfffbeb, 0x1f1f1f, 0xfffbeb, ansi(ALUCARD)), face(0x282a36, 0xf8f8f2, 0xfffbeb, ansi(DRACULA)), surface(0xbd93f9, &[0xbd93f9, 0xff79c6], Shell::Band, 6.0, 0.0), true);
     v
 }
 
@@ -304,14 +299,14 @@ fn curated_stock() -> Vec<StockTheme> {
     let specs = [
         ("blueprint", "Cobalt, chalk and gold. The drawing room, with open white corners.", 0x1f5fbf, 0xffffff, 0xffffff, 0xffce54, [0xffb4bc,0xb8e8bd,0xffdf91,0xb8d9ff,0xe0ceff,0xa9e7ed], Material::OpenCorners),
         ("canopy", "Forest, cream and lime. A quiet botanical workspace.", 0x125746, 0xf0f4cf, 0xe5ee89, 0xe5ee89, [0xffc6b8,0xc8efb7,0xffe09a,0xadcee9,0xe2bcef,0x88c6a1], Material::Enamel),
-        ("carbon", "True OLED black, cool white and ice-blue focus. Color carries syntax and status.", 0x000000, 0xf2f4f8, 0x83d7ff, 0x83d7ff, [0xff9699,0x9ddcab,0xffd18a,0x83d7ff,0xc7b3ff,0x8edbd6], Material::SingleSeam),
-        ("citron", "Citron stock, aubergine ink and orange. Bold cut-paper geometry.", 0xefcf4b, 0x342532, 0x85331f, 0x51304d, [0x8c2138,0x285032,0x693700,0x294c87,0x68386c,0x20585b], Material::Overprint),
-        ("folio", "Apricot paper, walnut text and oxblood marks. A working copy for long-form editing.", 0xefd0a8, 0x3f2a24, 0x822e40, 0x763b42, [0x97302e,0x30542e,0x744014,0x365980,0x624680,0x245f63], Material::SingleSeam),
-        ("indigo", "Indigo, ivory and honey. Distinct syntax colors for coding and debugging.", 0x292543, 0xedeaf4, 0xf2d08c, 0xd1b4f3, [0xf3a7b9,0xabd7a0,0xf2d08c,0xa6c5f4,0xd1b4f3,0xa5d6de], Material::SingleSeam),
-        ("iris", "Lilac, plum and rust. Fine orbital lines and colored afterimages.", 0xc6b2e4, 0x392448, 0x853b23, 0x51325d, [0x8c244e,0x285237,0x724117,0x304f80,0x634087,0x245e61], Material::Interference),
+        ("carbon", "True OLED black, cool white and ice-blue focus. Color carries syntax and status.", 0x000000, 0xf2f4f8, 0x83d7ff, 0x83d7ff, [0xff9699,0x9ddcab,0xffd18a,0x83d7ff,0xc7b3ff,0x8edbd6], Material::Plain),
+        ("citron", "Citron stock, aubergine ink and orange. Bold cut-paper geometry.", 0xefcf4b, 0x342532, 0x85331f, 0x51304d, [0x8c2138,0x285032,0x693700,0x294c87,0x68386c,0x20585b], Material::Plain),
+        ("folio", "Apricot paper, walnut text and oxblood marks. A working copy for long-form editing.", 0xefd0a8, 0x3f2a24, 0x822e40, 0x763b42, [0x97302e,0x30542e,0x744014,0x365980,0x624680,0x245f63], Material::Plain),
+        ("indigo", "Indigo, ivory and honey. Distinct syntax colors for coding and debugging.", 0x292543, 0xedeaf4, 0xf2d08c, 0xd1b4f3, [0xf3a7b9,0xabd7a0,0xf2d08c,0xa6c5f4,0xd1b4f3,0xa5d6de], Material::Plain),
+        ("iris", "Lilac, plum and rust. Fine orbital lines and colored afterimages.", 0xc6b2e4, 0x392448, 0x853b23, 0x51325d, [0x8c244e,0x285237,0x724117,0x304f80,0x634087,0x245e61], Material::Plain),
         ("lagoon", "Aqua, petrol and coral. Clean tidal contours around the work.", 0x89d7ca, 0x143d48, 0x862f28, 0x1c5965, [0x8d2944,0x205634,0x754018,0x285080,0x603767,0x25606c], Material::Enamel),
-        ("ledger", "Celadon, forest and cobalt. Clear hierarchy for logs and dense information.", 0xd4dfa9, 0x263c29, 0x36588a, 0x385c43, [0x953646,0x265c3c,0x77461a,0x36588a,0x703d69,0x2b684d], Material::SingleSeam),
-        ("vermilion", "Lacquer red, cream and pink. The print shop, in two impressions.", 0xa92e34, 0xfff3db, 0xffe28b, 0xffe28b, [0xffc4c9,0xd5f0b2,0xffe28b,0xc1dcff,0xf0cfff,0xb9e5df], Material::Overprint),
+        ("ledger", "Celadon, forest and cobalt. Clear hierarchy for logs and dense information.", 0xd4dfa9, 0x263c29, 0x36588a, 0x385c43, [0x953646,0x265c3c,0x77461a,0x36588a,0x703d69,0x2b684d], Material::Plain),
+        ("vermilion", "Lacquer red, cream and pink. The print shop, in two impressions.", 0xa92e34, 0xfff3db, 0xffe28b, 0xffe28b, [0xffc4c9,0xd5f0b2,0xffe28b,0xc1dcff,0xf0cfff,0xb9e5df], Material::Plain),
     ];
     let mut result = Vec::new();
     for (name, story, bg, fg, signal, selection, colors, material) in specs {
@@ -328,12 +323,11 @@ fn curated_stock() -> Vec<StockTheme> {
         f.selection = Some(hex(selection));
         let quiet = matches!(name, "carbon" | "indigo" | "folio" | "ledger");
         let s = Surface { material, reaction: if quiet { Reaction::Still } else { Reaction::Expressive },
-            ..surface(signal, &[], Shell::Stroke, if name == "blueprint" { 3.0 } else { 1.5 }, 0.0, TextureKind::None, 0.0, 1.0) };
+            ..surface(signal, &[], Shell::Stroke, if name == "blueprint" { 3.0 } else { 1.5 }, 0.0) };
         let mut t = theme(name, story, f.clone(), f, s, CursorColor::Theme, BarStyle::Rule, BarColor::Signal, &[], "family", dark);
         if name == "blueprint" {
             t.bar = BarStyle::Radiance; t.tab_colours = "wheel".into();
             t.surface.drift = 0.05; t.surface.breath = 0.2; t.surface.angle = 30.0;
-            t.surface.texture_scale = 5.0;
             t.surface.stops = [0x2fb8d8, 0x0b2a4a, 0x7fc4ff].map(hex).to_vec();
         }
         t.authored = true;
@@ -481,7 +475,6 @@ mod tests {
         assert_eq!(blueprint.resolved().paper, hex(0x1f5fbf));
         assert_eq!(blueprint.surface.signal, hex(0xffffff));
         assert_eq!(blueprint.surface.material, crate::surface::Material::OpenCorners);
-        assert_eq!(blueprint.surface.texture, 0.0);
     }
 
     #[test]
@@ -517,14 +510,17 @@ mod tests {
     }
 
     #[test]
-    fn saved_theme_keeps_material_activity_and_grain() {
+    fn saved_theme_keeps_material_controls_and_activity() {
         let mut theme = stock().remove(0);
-        theme.surface.material = crate::surface::Material::InkPool;
+        theme.surface.material = crate::surface::Material::Dither;
+        theme.surface.dither_pattern = crate::surface::DitherPattern::Dots;
+        theme.surface.dither_size = 2.5;
+        theme.surface.dither_density = 0.37;
+        theme.surface.dither_spread = 8.5;
+        theme.surface.glass_fluting = 0.63;
         theme.surface.reaction = crate::surface::Reaction::Expressive;
         theme.surface.react_to.typing = true;
         theme.surface.react_to.attention = false;
-        theme.surface.texture_kind = TextureKind::Grain;
-        theme.surface.texture = 0.07;
         let saved = serde_json::to_value(&theme).unwrap();
         let restored: StockTheme = serde_json::from_value(saved.clone()).unwrap();
         assert_eq!(serde_json::to_value(restored).unwrap(), saved);
@@ -534,13 +530,13 @@ mod tests {
     fn old_themes_gain_material_defaults_without_changing_their_surface() {
         for theme in stock() {
             let mut saved = serde_json::to_value(&theme).unwrap();
-            for field in ["material", "reaction", "react_to"] {
+            for field in ["material", "reaction", "react_to", "dither_spread"] {
                 saved["surface"].as_object_mut().unwrap().remove(field);
             }
             let restored: StockTheme = serde_json::from_value(saved).unwrap();
             assert_eq!(restored.surface.material, crate::surface::Material::Plain);
-            assert_eq!(restored.surface.texture_kind, theme.surface.texture_kind);
-            assert_eq!(restored.surface.texture, theme.surface.texture);
+            assert_eq!(restored.surface.dither_spread, 6.0);
+            assert_eq!(restored.surface.stops, theme.surface.stops);
             assert_eq!(restored.surface.shell, theme.surface.shell);
         }
     }

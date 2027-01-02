@@ -96,8 +96,8 @@ impl App {
         let nodes = [
             Node { at: at(c, inner, 270.0), label: "THIS DEVICE", value: crate::me::device(), set: true, hit: Hit::MeEdit(2), tip: "Rename this device · it marks the changes it syncs".into() },
             Node { at: at(c, inner, 150.0), label: "PROFILE/", value: "settings · rules · journal".into(), set: true, hit: Hit::MeFolder, tip: "Open the profile folder · everything nus keeps is in it".into() },
-            Node { at: at(c, inner, 30.0), label: "YOUR KEY", value: if key { "on this device".into() } else { "none yet".into() }, set: key, hit: Hit::SyncKey, tip: if key { "Show and copy your key · paste it on another device".into() } else { "Create the key that seals what leaves this device".into() } },
-            Node { at: at(c, outer, if wide { 340.0 } else { 320.0 }), label: "SYNCED FOLDER", value: if folder { short(&b.sync_folder) } else { "connect →".into() }, set: folder, hit: Hit::SyncEdit(0), tip: "A folder your system already syncs: iCloud Drive, Dropbox, Syncthing".into() },
+            Node { at: at(c, inner, 30.0), label: "YOUR KEY", value: if key { "on this device".into() } else { "none yet".into() }, set: key, hit: Hit::SyncKey, tip: if key { "Review your recovery words or pair another device".into() } else { "Create the key that seals what leaves this device".into() } },
+            Node { at: at(c, outer, if wide { 340.0 } else { 320.0 }), label: "SYNCED FOLDER", value: if folder { short(&crate::me::sync_panel::folder_label(b.sync_folder.as_ref())) } else { "connect →".into() }, set: folder, hit: Hit::SyncEdit(0), tip: "A folder your system already syncs: iCloud Drive, Dropbox, Syncthing".into() },
             Node { at: at(c, outer, if wide { 62.0 } else { 70.0 }), label: "PRIVATE REPO", value: if repo { short(&b.sync_git) } else { "connect →".into() }, set: repo, hit: Hit::SyncEdit(1), tip: "A private git repository: GitHub, GitLab, Forgejo or Gitea".into() },
         ];
 

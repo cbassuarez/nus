@@ -1,4 +1,4 @@
--- PROPOSED DERIVED INDEX ONLY. Open exactly ':memory:' before executing.
+-- DERIVED INDEX ONLY. Open exactly ':memory:' before executing.
 -- Never open a plaintext file-backed database for personal Notes content.
 PRAGMA foreign_keys = ON;
 PRAGMA temp_store = MEMORY;
@@ -42,7 +42,7 @@ CREATE TABLE note_source (
     label TEXT NOT NULL,
     captured_ms INTEGER NOT NULL,
     PRIMARY KEY(home_id, note_id, source_id),
-    FOREIGN KEY(home_id, note_id) REFERENCES note_document(home_id, note_id) ON DELETE CASCADE
+    FOREIGN KEY(home_id, note_id) REFERENCES note_document(home_id, note_id)
 );
 CREATE INDEX source_owner ON note_source(home_id, note_id);
 CREATE INDEX note_backlinks ON note_source(target_home_id, target_note_id) WHERE kind = 'note';
@@ -54,7 +54,7 @@ CREATE TABLE note_tag (
     tag TEXT NOT NULL,
     normalized_tag TEXT NOT NULL,
     PRIMARY KEY(home_id, note_id, normalized_tag),
-    FOREIGN KEY(home_id, note_id) REFERENCES note_document(home_id, note_id) ON DELETE CASCADE
+    FOREIGN KEY(home_id, note_id) REFERENCES note_document(home_id, note_id)
 );
 CREATE INDEX tag_filter ON note_tag(normalized_tag);
 
@@ -68,32 +68,18 @@ CREATE TABLE note_literal (
     value TEXT NOT NULL,
     normalized_value TEXT NOT NULL,
     PRIMARY KEY(home_id, note_id, kind, normalized_value),
-    FOREIGN KEY(home_id, note_id) REFERENCES note_document(home_id, note_id) ON DELETE CASCADE
+    FOREIGN KEY(home_id, note_id) REFERENCES note_document(home_id, note_id)
 );
 CREATE INDEX literal_match ON note_literal(kind, normalized_value);
 
--- An external-content index keeps one body copy in the ordinary table.
--- Its triggers must be created before importing rows or followed by 'rebuild'.
+-- The external-content index keeps one body copy in the ordinary table.
+-- notes_index.rs maintains FTS and dependent rows in the same transaction.
+-- Avoid row triggers here, including implicit foreign key cascades.
 CREATE VIRTUAL TABLE note_fts USING fts5(
     title, body, tags_text, source_text,
     content = 'note_document', content_rowid = 'row_id',
     tokenize = 'unicode61 remove_diacritics 2', prefix = '2 3 4'
 );
-
-CREATE TRIGGER note_insert AFTER INSERT ON note_document BEGIN
-    INSERT INTO note_fts(rowid, title, body, tags_text, source_text)
-    VALUES (new.row_id, new.title, new.body, new.tags_text, new.source_text);
-END;
-CREATE TRIGGER note_delete AFTER DELETE ON note_document BEGIN
-    INSERT INTO note_fts(note_fts, rowid, title, body, tags_text, source_text)
-    VALUES ('delete', old.row_id, old.title, old.body, old.tags_text, old.source_text);
-END;
-CREATE TRIGGER note_update AFTER UPDATE ON note_document BEGIN
-    INSERT INTO note_fts(note_fts, rowid, title, body, tags_text, source_text)
-    VALUES ('delete', old.row_id, old.title, old.body, old.tags_text, old.source_text);
-    INSERT INTO note_fts(rowid, title, body, tags_text, source_text)
-    VALUES (new.row_id, new.title, new.body, new.tags_text, new.source_text);
-END;
 
 -- Application queries bind values. They also filter deleted=0 and the
 -- authorized scope; private index rows are removed when the vault locks.
@@ -113,6 +99,6 @@ CREATE TABLE note_lookup (
     lookup TEXT NOT NULL,
     reason TEXT NOT NULL,
     PRIMARY KEY(home_id, note_id, lookup),
-    FOREIGN KEY(home_id, note_id) REFERENCES note_document(home_id, note_id) ON DELETE CASCADE
+    FOREIGN KEY(home_id, note_id) REFERENCES note_document(home_id, note_id)
 );
 CREATE INDEX lookup_match ON note_lookup(lookup);

@@ -223,16 +223,10 @@ preferences and keyboard shortcuts. Press F1 to return to the guide.
 
 ## Surface, rules, sidebar rules (settled 2026-09-16, sixth pass)
 
-**Texture stays on the carapace.** Grain goes on the band or stroke, never
-on content and never on the PiP video.
-
-**Surface picker.** Beyond the fixed Broadsheet tokens, the surface is the
-user's: a signal colour (carapace, Space square, ticks, progress), an
-optional base the paper is tinted toward (with a tint amount), texture
-strength, window opacity (terminal panes show the desktop through; the
-chrome stays paper), carapace style, width and corner radius. Every control
-is native chrome — swatches, chips, sliders — and the window is its own
-live preview.
+**Surface picker.** Choose a signal colour for the frame, Space square,
+ticks and progress. Adjust the paper tint and window opacity, then choose
+the frame material, style, width and corner radius. Native swatches,
+chips and sliders update the window as you work.
 
 **Rules.** `rules.luau` (sandboxed Luau; `~/.config/nus/rules.luau` in v1)
 decides what a new tab or Space looks like. `new_tab(ctx)` gets kind,
@@ -316,25 +310,42 @@ edit the address. DevTools panels (console, network, elements) are icons.
 waiting dot, children under a rule. Footer is one row: avatar (drop a
 `profile/avatar.png`), +, history, downloads, settings.
 
-**Surface.** Ramps, not a colour: 2–4 stops, angle, loop, aurora drift and
-breath. Signal, tint, opacity: PANES thins the panes' grounds, CHROME TOO
-the strip and sidebar as well, WHOLE WINDOW the finished frame, words and
-all; pages keep their own white. Only a display that composites no alpha
-draws it solid, and the row says so. Grain remains an independent finish, with scale
-and strength, placed on the **carapace**, chrome, or panes. Saved stipple,
-stitch, linen and halftone looks still load; new choices offer None or Grain.
-The original frame retains its animated texture option. Shell:
-band or frame, width, radius. Presets (Broadsheet, Midnight, Ledger,
-Darkroom) plus `profile/surfaces/*.json`; SAVE PRESET writes one.
+**Surface.** Gradient and Aurora support two to four stops and an angle.
+Aurora also offers drift and pulse. Apply opacity to Panes to see the
+desktop through their backgrounds, or to Panes & Toolbars to include
+the strip and sidebar. Whole Window also affects the frame and text.
+The opacity row notes when the display lacks transparency support.
+Save Preset writes to `profile/surfaces/*.json`. Saved presets appear
+alongside Broadsheet, Midnight, Ledger and Darkroom.
 
-**Carapace materials.** Look → Frame offers Ink pool, Enamel, Interference,
-Single seam, Open corners, Overprint and Edge light alongside Plain. Ink is
-a continuous matte pool with an irregular outline and a few small floating
-blots at one end. Materials support a top band or a perimeter, and grain
-stays inside their silhouettes, including the empty stretches between corners.
-Still, Subtle and Expressive control reaction strength. Work, loading,
-completion and attention are enabled by default; typing and media are opt-in.
-Only focused work supplies continuous activity; background completions and
+**Carapace materials.** In Look → Frame, hover a card to try a material on
+the window. With a card focused, use the left and right arrows to compare
+materials. Hold Space to see the candidate around your actual workspace.
+Click the card or press Enter to keep it.
+
+The cards and window use the same colors. Plain uses Accent for Top Band
+and Solid, and up to four color stops for Gradient and Aurora. Open Corners,
+Enamel and Dither use Accent. Glass uses the first two stops.
+In a theme without explicit stops, these follow Accent and Text until you
+edit them. Frame and Colors edit the same values.
+
+Dither offers Ordered, Dots and Scatter patterns. Pixel Size sets the size
+of the marks. Core Coverage sets their density next to the window content.
+Core Width sets how much of the border keeps that density. Fade to Desktop
+sets how far the marks spread outward as they thin out toward the desktop.
+The default fade is 6 px, adjustable from 0 to 24 px in half-pixel steps.
+At zero, the core reaches the outer edge without fading.
+Glass Fluting changes the surface from smooth to ribbed. On displays that
+support transparency, the desktop shows through Glass and the gaps in Dither.
+
+Older themes and settings load Ink Pool as Dither and Edge Light as Glass.
+Other retired materials load as Plain. Colors, dimensions and activity
+settings carry over.
+
+Open Corners, Enamel, Dither and Glass each offer Top Band and Outline.
+Still, Subtle and Expressive control their reaction strength. Work, loading,
+completion and attention are enabled by default. Typing and media are opt-in.
+Only focused work supplies continuous activity. Background completions and
 requests for attention can signal once or hold an accent. Reported progress
 stays anchored, completion settles, and reduced motion removes travel.
 These choices survive settings reloads and saved themes.
@@ -347,17 +358,27 @@ edits layer over them and RESET returns.
 
 **Rules.** `profile/rules.luau`, sandboxed. `new_tab(ctx)` and
 `new_space(ctx)` return a look (`bg`, `signal`); `on_page(ctx)` returns
-boosts; `on_event(ev)` returns a cue name (or `false` to silence). Five
-starters, live status, syntax-coloured preview, reload on save.
+boosts. `on_event(ev)` still observes application events. Its return value
+has no effect on audio.
 
-**Sound.** cuelume's seventeen recipes ported to a native synth on cpal
-(tone + noise layers, exponential envelopes, glide, detune, biquad,
-shimmer), cached per cue, mixed on one stream. Fourteen events, each
-mapped to a cue or silence, previewable; master volume; rules can override
-per event.
+**Sound.** Resonance is off by default, including on upgrades from profiles
+with the old app sounds enabled. The six short cues are derived from
+Seb S’s *amplifications*. Each has its own preview and on/off choice.
+An explicit preview works with the master switch off and leaves it off.
+Volume is shared. Your own commands, typing, navigation, terminal bells
+and unattributed output are silent.
 
-**Startup.** Window: remembered / maximised / fullscreen. Splash: icon,
-icon + sound, none; hold. Then: last session / atlas / new tab / nothing.
+Claude hook reports can mark the first command and file edit of a turn.
+Across all windows, routine cues are at least 520 ms apart with a maximum
+of two in five seconds. Requests for input, page or window grants, turn
+endings and nonzero job exits bypass that budget. Repeated announcements
+of the same kind are grouped for 1.5 seconds. Codex currently reports
+turn endings only. An ending signals that a turn finished, regardless of
+its outcome. A failed job must report a nonzero exit code.
+
+**Startup.** Remember the window or start maximised or fullscreen.
+Choose the splash and hold duration, then the last session, atlas,
+a new tab or nothing.
 Atlas: on demand, on launch, persistent. Outside links: little nus or a
 tab. Start on login; make default browser.
 
@@ -406,8 +427,9 @@ opens the look pages. Settings are grouped LOOK · FEEL · WORK · SYSTEM.
 
 Settings → Look contains Themes, Frame, Colors, Fonts, Cursor, App Icon
 and Motion. Hold the preview button to see the active workspace at its
-normal scale. Space does the same when no other control has keyboard
-focus. Release to return to the same settings and scroll position.
+normal scale. Hold Space for the same preview when a frame card or the
+preview button has focus, or when no control has keyboard focus. Release
+to return to the same settings and scroll position.
 While previewing, input stays with Settings. The tool strip stays visible
 as rows scroll. With a tool focused, use the left and right arrows to
 switch tools. The underline moves at the chosen animation speed and
@@ -423,10 +445,9 @@ themes without replacing imports.
 
 **Colors.** Select a color tile to see hue, saturation and lightness
 controls and suggested colors. This page also holds the background tint,
-gradient stops for the plain frame, contrast readings and ANSI palette.
-Frame controls the window outline, material, texture and transparency.
-Its samples use the window material shader. Changing frames or themes
-can retire a selected gradient stop. In that case Colors edits Accent.
+frame color stops, contrast readings and ANSI palette. Look → Frame
+repeats the color controls for the selected material alongside the window
+outline and transparency controls.
 
 **Fonts.** Compare the actual typefaces and weights before choosing one.
 Picking a pairing also resets sizes, spacing and weights. Choose individual
@@ -486,16 +507,14 @@ soft wraps; other terminal input stays with the shell. Shift+Enter pastes
 a newline when supported, or sends a distinct shifted key through the
 negotiated keyboard protocol; it never falls back to a plain Enter.
 
-**Blueprint is the default appearance.** A fresh profile starts in Blueprint,
-in paper or ink according to the existing OS/mode preference. SETTINGS ·
-TERMINAL · APPLY BLUEPRINT gives an existing profile the same appearance:
-Areal Mono Medium at 14 pt, 1.25 line height and 0.25
-tracking; a 3 px underline cursor, Glide, no blinking; shell colour None,
-syntax colour and command lamps on; Stitch texture at 3%, pitch 5, on
-panes. Its light/dark palette and cyan accent are shared with the
-interface; UI/editor fonts, layout and sounds stay as configured. Every
-setting remains individually adjustable; existing profiles change only
-when the preset is applied. Loading partial, empty or damaged saved settings
+**Blueprint is the default appearance.** A fresh profile starts in Blueprint.
+Settings → Terminal → Apply Blueprint gives an existing profile the same
+appearance. It uses Areal Mono Medium at 14 pt, 1.25 line height and 0.25
+tracking, a 3 px underline cursor with Glide and no blinking, shell colour
+None, syntax colour and command lamps on. The Open Corners frame adds white
+marks against a cobalt background. Each setting remains individually
+adjustable. Existing profiles change only when the preset is applied.
+Loading partial, empty or damaged saved settings
 does not treat them as a fresh profile or overwrite their appearance.
 
 **Browser table stakes.** Find in page, downloads (to ~/Downloads, a
@@ -551,7 +570,7 @@ The ten from the research report, in the order asked, all built.
 
 **Stock themes.** Thirteen originals and seven ports, each a theme
 across paper, ink, page, sixteen ANSI colours, the surface, cursor,
-loading bar, sounds and a tab-colour wish for the rules; a contrast
+loading bar and a tab-colour wish for the rules; a contrast
 audit is a test.
 
 **The tab tree.** Stacks nest as deep as they go; a caret folds, Ctrl+
@@ -787,7 +806,7 @@ the monitor, no top border, 2px edges, 40% tall (SIZE: 30–60%), the
 Space's band as a lip along its foot that you drag to resize; the
 masthead reads *quick* · the Space's square · the tab's title, with
 LAND · PIN · ESC on the right; the foot carries the hotkey's status. The CARD: 70% × 60% centred, the carapace as a 22px
-frame around the content (the one surface texture belongs on), a short
+frame around the content, a short
 signal mark in the frame's foot; drag the frame to move, the corner to
 resize. Both ride in on the motion register (the sheet drops, the card
 settles) and hide the same way. AUTOHIDE (default on) hides it when it
@@ -1228,9 +1247,8 @@ in the page's strip when there is media on the page; saving is Chromium's
 save-as, direct media only, into ~/Downloads with the footer's download row.
 
 **Settings, every page.** Prose wraps; chips and buttons wrap when the
-column is narrow; long pages read in parts under small captions; SOUND's
-events are a speaker toggle, the cue's name (click to hear it) and a
-caret; KEYS shows chords as keycaps; the nav has every section (KEYS,
+column is narrow; long pages read in parts under small captions; Sound shows a waveform preview and On/Off
+controls for each agent event. KEYS shows chords as keycaps; the nav has every section (KEYS,
 SYNC, PROFILE and UPDATES under YOU) and tightens when the window is
 short.
 

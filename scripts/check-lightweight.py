@@ -34,7 +34,9 @@ def main():
                     steps+=['activatetab 5','ageinactivetabs 120','wait 800','assertbrowsers 4','activatetab 1','awaitpage Fixture plain','wait 300','assertbrowsers 5',f'memory rewake-{n}']
                 steps+=['perfstats complete']
             else:
-                if a.mode=='mercury-idle':steps+=['looktab 5','wait 250','settingseek Mercury','wait 180','settingclick Mercury','wait 9000','key enter','home','wait 1000']
+                if a.mode=='mercury-idle':
+                    (p/'mercury.json').write_text(json.dumps({'version':'0.0.3'}))
+                    steps+=['looktab 5','wait 250','settingseek AppIcon(Mercury)','wait 180','iconchoose Mercury','wait 9000','mercurystate absent','asserticon Mercury','home','wait 1000']
                 steps+=['perfreset','wait 10000','perfstats idle','memory idle']
             shot=d/'run.shot';shot.write_text('\n'.join(steps)+'\n');env=native.run_environment(d,shot);env['NUS_SHOT_SIZE']='1100x900'
             if a.mode=='mercury-idle':env['NUS_DOCK_TRACE']=str(d/'dock')

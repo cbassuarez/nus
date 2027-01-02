@@ -22,10 +22,17 @@
     }
     return media;
   }
+  // A hidden autoplay preview can still report play while a different player
+  // is fullscreen. Keep collecting its media/DRM state, never its controls.
+  function presented(element) {
+    const doc = element.ownerDocument || document;
+    const root = doc.fullscreenElement || doc.webkitFullscreenElement;
+    return st.pinned !== undefined || !root || root === element || root.contains(element);
+  }
   function pick(media=mediaElements()) {
     let best = null, area = 0, playing = false;
     for (const v of media) {
-      if (v.tagName !== 'VIDEO') continue;
+      if (v.tagName !== 'VIDEO' || !presented(v)) continue;
       // Pausing a movie must not hand its controls or crop to a playing
       // preview. Keep scanning the whole page for playback and DRM below.
       if (st.pinned !== undefined && (v !== st.pinned || !v.isConnected)) continue;
@@ -91,7 +98,7 @@
     const r = {dx:0,dy:0,dw:1,dh:1,...box};
     try {
       while (w !== w.top) {
-        const f = w.frameElement; if (!f) return null;
+        const f = w.frameElement; if (!f || !presented(f)) return null;
         const b = f.getBoundingClientRect(), sx = b.width / f.offsetWidth, sy = b.height / f.offsetHeight;
         if (!(sx > 0 && sy > 0)) return null;
         const left = b.left + f.clientLeft*sx, top = b.top + f.clientTop*sy;
@@ -311,7 +318,7 @@
     reveal() { const v = V(); if (v) v.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' }); report(); },
   };
   watchKeySystemAccess();
-  for (const event of ['loadedmetadata','resize','durationchange','play','pause','seeked','emptied','ended','volumechange','error']) document.addEventListener(event,report,true);
+  for (const event of ['loadedmetadata','resize','durationchange','play','pause','seeked','emptied','ended','volumechange','error','fullscreenchange','webkitfullscreenchange']) document.addEventListener(event,report,true);
   report();
   setInterval(report, 100);
 })();

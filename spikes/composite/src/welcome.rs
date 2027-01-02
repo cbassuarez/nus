@@ -207,12 +207,12 @@ impl App {
             row("CTRL+ALT+P", "Pane mode", "single keys: hjkl focus, HJKL swap, arrows resize, z zoom, s split, t to a tab, w to another window · Ctrl+Alt+Z undoes any layout change", None),
             row("F2", "Name a tab", "right-click a tab for its menu: rename, an emoji or short string as its icon, a color, pin, close", Some(("RENAME THIS TAB", Act::RenameTab))),
             row("", "Stacks", "pages a page opens sit under it, as deep as they go; fold with the caret, Ctrl+Shift+- folds all; drag a tab onto another to nest it", None),
-            row("", "Rules", "profile/rules.luau colors new tabs and windows, boosts pages, picks sounds", Some(("OPEN RULES", Act::Rules))),
+            row("", "Rules", "profile/rules.luau colors new tabs and windows and boosts pages", Some(("OPEN RULES", Act::Rules))),
         ];
         let look = vec![
             row("", "Themes", "Choose a fixed theme or follow the system. Hold the preview button to see your workspace.", Some(("OPEN", Act::Look(LOOK_PRESETS)))),
             row("", "Fonts", "Choose a pairing or change fonts and sizes individually.", Some(("OPEN", Act::Look(LOOK_FONTS)))),
-            row("", "Sound", "seventeen cues on fourteen events, synthesised in the app", Some(("OPEN", Act::Settings(SEC_SOUND)))),
+            row("", "Sound", "Resonance plays six cues for agent activity when enabled", Some(("OPEN", Act::Settings(SEC_SOUND)))),
             row("", "Start/New Tab", "Choose what opens at launch and in a new tab.", Some(("OPEN", Act::Settings(SEC_STARTUP)))),
             row("", "Cursor", "Adjust the text cursor and pointer.", Some(("OPEN", Act::Look(LOOK_CURSOR)))),
             row("F11", "Fullscreen", "the sidebar follows the rule you set for it", None),

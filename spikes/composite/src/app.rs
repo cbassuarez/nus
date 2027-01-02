@@ -16,6 +16,9 @@ use winit::window::Window;
 use crate::browser::{BrowserTab, Shared, SharedRef};
 use crate::UserEvent;
 
+#[path = "tab_index.rs"]
+mod tab_index;
+
 #[path = "tooltip_state.rs"]
 pub(crate) mod tooltip_state;
 
@@ -46,7 +49,6 @@ pub enum PaletteMode {
     /// SYNC: a folder path, a git remote, or a key to join.
     SyncFolder,
     SyncGit,
-    SyncJoin,
     /// STARTUP · PLACE: lat, lon.
     Place,
     Settings,
@@ -130,7 +132,7 @@ pub enum Action {
     Noop,
     SyncNow,
     SyncKey,
-    SyncJoin(String),
+    SyncJoin,
     SyncFolder(String),
     SyncGit(String),
     /// Dedupe: switch to the tab that has this page (and close this one), or keep both.
@@ -308,13 +310,8 @@ pub struct TermPane {
     /// The pane strip (profile · size) shows only when the tab is split;
     /// alone, the header crumb already says it.
     pub show_header: bool,
-    /// Where the drawn cursor is, in cells, easing toward the real one.
-    pub cur_x: Anim,
-    pub cur_y: Anim,
-    /// Recent cursor positions (cells) for the comet, newest last.
-    pub trail: Vec<(f32, f32, Instant)>,
-    /// The smeared caret's four corners (Neovide's cursor, ported).
-    pub smear: crate::smear::Smear,
+    /// Each terminal and the Settings sample own independent cursor motion.
+    cursor_travel: Option<crate::cursor_terminal::Travel>,
     /// An eased scroll in flight (neoscroll-style).
     pub trip: Option<crate::scrolling::Trip>,
     /// What has been typed at the current prompt, for the URL rule.
@@ -666,8 +663,6 @@ pub enum Quick {
     Rotate,
     /// Paper ↔ ink.
     Flip,
-    /// The next texture.
-    Texture,
     /// Back to the preset as saved.
     Reset,
 }
@@ -732,8 +727,7 @@ pub fn tip_for(key: u64) -> Option<&'static str> {
         ("quick", 0, "shuffle the look"),
         ("quick", 1, "rotate the ramp"),
         ("quick", 2, "ink · paper"),
-        ("quick", 3, "texture"),
-        ("quick", 4, "reset the look"),
+        ("quick", 3, "reset the look"),
         ("compact-new", 0, "new tab"),
         ("compact-settings", 0, "settings"),
         ("blockchip", 0, "copy this block's output"),
@@ -768,6 +762,7 @@ pub fn hover_key(name: &str, n: usize) -> u64 {
 }
 
 pub struct SidebarGeom {
+    pub(crate) metrics: tab_index::Metrics,
     pub pinned: Vec<usize>,
     pub pinned_h: f32,
     /// Where the row after the last tab would start.
@@ -1198,7 +1193,6 @@ pub struct App {
     /// Block pages we wrote, by their file URL, for copy-as-markdown and gist.
     pub block_pages: std::collections::HashMap<String, crate::blockpage::BlockPage>,
     pub look_tab: usize,
-    pub theme_target: crate::settings::ThemeTarget,
     /// The theme's tab-colour rule, read by rules.luau as ctx.tab_colours.
     pub tab_colours: String,
     pub look_menu: bool,
@@ -1241,6 +1235,8 @@ pub struct App {
     /// How tall the settings column's content was last frame.
     pub settings_scroll_max: f32,
     pub(crate) studio: crate::settings::studio::Studio,
+    pub(crate) start_workspace: crate::settings::start::Workspace,
+    pub(crate) terminal_workspace: crate::settings::terminal::Workspace,
     pub settings_target: Option<(usize,usize,usize)>,
     pub settings_highlight: Option<(usize,usize,usize,Instant)>,
     pub started: Instant,
@@ -1333,11 +1329,13 @@ pub struct App {
     pub palette_anim: Anim,
     /// 0 … 1 drop for confirmation bands.
     pub band_anim: Anim,
-    /// The active tint's y in the sidebar; it travels between rows.
+    /// The active Index badge settles in place on a tab switch.
     pub tint_anim: Anim,
     /// Crumb title alpha, replayed on every tab switch.
     pub crumb_anim: Anim,
-    /// Per-tab sidebar row heights (previews grow, stacks unfold), by tab id.
+    /// Unscrolled active row and viewport, so manual scrolling stays put.
+    sidebar_anchor: Option<(u64, f32, f32, f32)>,
+    /// Per-tab reveal fractions, independent of row density and scale.
     pub row_anims: std::collections::HashMap<u64, Anim>,
     /// Transient x offset applied to sidebar_rect while the slide-in draws.
     pub sidebar_shift: f32,
@@ -1349,11 +1347,13 @@ pub struct App {
     /// Picture in picture pinned over a shell instead (pip_dock.rs).
     pub docked: Option<crate::pip_dock::Docked>,
     /// Stable tab id and pane. Tabs can move before the host consumes this.
-    pub pip_request: Option<crate::pip::PipSource>,
+    pub(crate) pip_request: Option<crate::pip::PipRequest>,
     pip_notice_pressed: bool,
     pub viewer_config_seen: Option<crate::file_viewer::Config>,
     pub pip_away_pending: Option<Instant>,
     pub pip_was_minimized: bool,
+    #[cfg(target_os = "macos")]
+    pub(crate) pip_fullscreen_active: bool,
     pub update_revision: u64,
     pub update_details: [bool; 2],
     /// Deferred DevTools open (tab, right pane), created from the main loop.
@@ -1661,7 +1661,6 @@ impl App {
             taskbar_shown: None,
             block_pages: std::collections::HashMap::new(),
             look_tab: 0,
-            theme_target: crate::settings::ThemeTarget::Current,
             tab_colours: "family".into(),
             look_menu: false,
             look_anim: Anim::at(0.0),
@@ -1693,6 +1692,8 @@ impl App {
             stop_sel: 0,
             settings_scroll_max: 0.0,
             studio: Default::default(),
+            start_workspace: Default::default(),
+            terminal_workspace: Default::default(),
             settings_target: None,
             settings_highlight: None,
             started: crate::clock::now(),
@@ -1749,7 +1750,8 @@ impl App {
             legible_on: (None, 0.0),
             palette_anim: Anim::at(1.0),
             band_anim: Anim::at(1.0),
-            tint_anim: Anim::at(0.0),
+            tint_anim: Anim::at(1.0),
+            sidebar_anchor: None,
             crumb_anim: Anim::at(1.0),
             row_anims: std::collections::HashMap::new(),
             sidebar_shift: 0.0,
@@ -1763,6 +1765,8 @@ impl App {
             viewer_config_seen: None,
             pip_away_pending: None,
             pip_was_minimized: false,
+            #[cfg(target_os = "macos")]
+            pip_fullscreen_active: false,
             update_revision: 0,
             update_details: [false; 2],
             devtools_request: None,
@@ -2090,10 +2094,7 @@ impl App {
             rect: Rect::new(0.0, 0.0, 1.0, 1.0),
             origin: (0.0, 0.0),
             show_header: split,
-            cur_x: Anim::at(0.0),
-            cur_y: Anim::at(0.0),
-            trail: Vec::new(),
-            smear: crate::smear::Smear::new(),
+            cursor_travel: None,
             trip: None,
             line_col: None,
             cwd: None,
@@ -2286,7 +2287,7 @@ impl App {
 
     /// (top, right, bottom, left) physical px the shell takes from the window.
     fn shell_insets(&self) -> (f32, f32, f32, f32) {
-        let w = self.px(self.surface.shell_width);
+        let w = self.frame_extent_px();
         match self.surface.shell {
             Shell::Band => (w, 0.0, 0.0, 0.0),
             _ => (w, w, w, w),
@@ -2431,6 +2432,13 @@ impl App {
         }
     }
 
+    /// Write the chrome's own paper, discarding any pane or shadow below it.
+    /// Only the background takes this opacity. Text and controls draw on top.
+    pub(crate) fn chrome_ground(&self, scene: &mut Scene, r: Rect, mut color: nus_render::Color) {
+        color[3] = self.ground_alpha(true);
+        scene.ground(r, color);
+    }
+
     /// A pane's background in `color`, at the panes' opacity. A ground
     /// replaces what is beneath, so it may lie over the window's own.
     pub(crate) fn pane_ground(&self, scene: &mut Scene, r: Rect, color: nus_render::Color) {
@@ -2456,6 +2464,34 @@ impl App {
     /// so its label flips with the fill, whatever the fill turns out to be.
     pub(crate) fn on_fill(&self, fill: nus_render::Color) -> nus_render::Color {
         nus_render::oklch::on(fill, self.theme.paper, self.theme.ink, 4.5)
+    }
+
+    pub(crate) fn is_page_fullscreen(&self) -> bool {
+        self.page_fullscreen.is_some()
+    }
+
+    /// When floating away from the app, retire the fullscreen desktop even
+    /// if the main window was already fullscreen before playback began.
+    pub(crate) fn leave_video_fullscreen(&mut self) {
+        if let Some(saved) = self.page_fullscreen.as_mut() {
+            saved.window = false;
+            self.leave_page_fullscreen(true);
+        } else if self.fullscreen {
+            self.toggle_fullscreen();
+        }
+    }
+
+    /// A tab change or palette should uncover the browser, but leave the
+    /// user's own window mode intact. WebKit owns a separate presentation.
+    pub(crate) fn end_page_presentation(&mut self) {
+        self.leave_page_fullscreen(true);
+        for right in [false, true] {
+            if let Some(web) = self.web_pane_ref(self.active, right) {
+                if let Some(native) = &web.tab.shared.borrow().native {
+                    native.leave_fullscreen();
+                }
+            }
+        }
     }
 
     fn leave_page_fullscreen(&mut self, tell_page: bool) {
@@ -2608,6 +2644,7 @@ impl App {
 
     /// Time-based housekeeping, once per loop iteration.
     pub fn tick(&mut self) {
+        self.sound.tick();
         self.tend_anchor();
         // The page's tint moved (a slider, a preset, a rule): the words
         // are made to read on the new paper.
@@ -2746,10 +2783,7 @@ impl App {
         if self.anims_active() {
             self.dirty = true;
         }
-        if !self.motion.reduced() && self.surface.texture_motion && self.surface.texture > 0.0 && self.surface.texture_kind != crate::surface::TextureKind::None
-            && (self.surface.material == crate::surface::Material::Plain || self.surface.texture_on != crate::surface::TextureOn::Carapace) {
-            self.dirty = true;
-        }
+        let frame_material = self.display_material();
         if self.registered_tabs != usize::MAX && self.registered_tabs != self.tabs.len() {
             self.register_window();
         }
@@ -2768,7 +2802,14 @@ impl App {
         self.tend_hands();
         self.tend_ask();
         if let Some(task) = &mut self.managed {
-            if task.poll() { self.dirty = true; }
+            let previous = task.phase;
+            if task.poll() {
+                self.dirty = true;
+                // The checked copy is now waiting for a human review.
+                if previous != task.phase && task.phase == crate::managed::Phase::Ready {
+                    self.sound.agent_event(crate::agent::activity_scope(), crate::sound::Signal::NeedsInput);
+                }
+            }
         }
         self.tend_scrolling();
         self.tend_bundles();
@@ -2833,7 +2874,7 @@ impl App {
                 self.dirty = true;
             }
         }
-        if self.surface.material == crate::surface::Material::Plain && self.surface.shell == Shell::Aurora && !self.motion.reduced() && self.surface.drift.abs() > f32::EPSILON {
+        if frame_material == crate::surface::Material::Plain && self.surface.shell == Shell::Aurora && !self.motion.reduced() && self.surface.drift.abs() > f32::EPSILON {
             // Drift is time based, independent of event-loop and monitor rate.
             self.shell_phase = (crate::clock::since(self.started).as_secs_f32() * self.surface.drift).rem_euclid(1.0);
             self.dirty = true;
@@ -2867,30 +2908,17 @@ impl App {
             self.layout();
             self.dirty = true;
         }
-        // Row heights.
-        let compact = self.px(m::ROW_H);
-        let ids: Vec<(u64, f32)> = (0..self.tabs.len())
-            .map(|i| {
-                let t = &self.tabs[i];
-                let hidden = t.pinned || (t.parent.is_some() && !self.stack_open(self.stack_root(i)));
-                (t.id, if hidden { 0.0 } else { compact })
-            })
-            .collect();
-        for (id, h) in ids {
-            let a = self.row_anims.entry(id).or_insert_with(|| Anim::at(0.0));
-            a.go(h, row_dur);
+        // Animate visibility, never the measurement used to decide density.
+        let ids: Vec<_> = self.tabs.iter().enumerate().map(|(i, tab)| {
+            let show = !tab.pinned && tab.peek.is_none() && !tab.hatch && self.row_visible(i);
+            (tab.id, if show { 1.0 } else { 0.0 })
+        }).collect();
+        for &(id, fraction) in &ids {
+            self.row_anims.entry(id).or_insert_with(|| Anim::at(0.0)).go(fraction, row_dur);
         }
-        let live: std::collections::HashSet<u64> = self.tabs.iter().map(|t| t.id).collect();
-        self.row_anims.retain(|id, _| live.contains(id));
-        // Active tint travels to the active row.
-        let g = self.sidebar_geometry();
-        if let Some(&(_, y, _)) = g.rows.iter().find(|&&(i, _, _)| i == self.active) {
-            let d = self.motion.dur(base::TINT);
-            if self.tint_anim.target() == 0.0 && !self.tint_anim.active() {
-                self.tint_anim = Anim::at(y);
-            } else {
-                self.tint_anim.go(y, d);
-            }
+        if self.row_anims.len() > ids.len() {
+            let live: std::collections::HashSet<_> = ids.iter().map(|p| p.0).collect();
+            self.row_anims.retain(|id, _| live.contains(id));
         }
         // Loading bars chase progress; on arrival they fade out.
         let chase = self.load_bar.chase;
@@ -3375,7 +3403,7 @@ impl App {
 
     /// What a pane's colours go through: the settings' grade and
     /// truecolour rule, then whatever `program(p)` says for what's running.
-    fn pane_policy(&self, program: &str, cwd: &Option<String>) -> nus_render::Policy {
+    pub(crate) fn pane_policy(&self, program: &str, cwd: &Option<String>) -> nus_render::Policy {
         let mut pol = nus_render::Policy { min_contrast: self.behavior.grade.ratio(), snap: self.behavior.truecolour == crate::settings::Truecolour::Snapped, ansi: None, remap: Vec::new() };
         if program.is_empty() {
             return pol;
@@ -3493,114 +3521,11 @@ impl App {
         }
     }
 
-    /// Shells default to cells; explicit terminal-program shapes remain authoritative.
     fn cursor_look(&self, p: &TermPane, focused: bool, tab_signal: Option<nus_render::Color>) -> nus_render::CursorLook {
-        use crate::settings::{CursorColor, CursorShapePref};
-        let shape = match self.cursor.shape {
-            CursorShapePref::Shell if p.term.at_prompt() && self.behavior.shell_integration => Some(nus_vt::CursorShape::Block),
-            CursorShapePref::Shell => None,
-            CursorShapePref::Block => Some(nus_vt::CursorShape::Block),
-            CursorShapePref::Beam => Some(nus_vt::CursorShape::Beam),
-            CursorShapePref::Underline => Some(nus_vt::CursorShape::Underline),
-        };
-        let color = match self.cursor.color {
-            CursorColor::Theme if p.term.palette.override_of(nus_vt::palette::CURSOR).is_some() => None,
-            CursorColor::Theme => Some(self.theme.caret),
-            CursorColor::Signal => Some(self.surface.signal),
-            CursorColor::Tab => tab_signal.or(Some(self.surface.signal)),
-        };
         let visible = self.pane_caret_available() && p.sel.is_none() && p.search.is_none()
             && !p.ask.as_ref().is_some_and(|ask| ask.focus) && !p.prompt_history.active() && p.confirm_close.is_none()
             && p.confirm_paste.is_none() && p.block_filter.is_none() && p.hints.is_none() && p.link_ask.is_none() && !p.replay;
-        let live = visible && focused && shape.unwrap_or(p.term.cursor_style().shape) != nus_vt::CursorShape::Hidden && p.term.modes().contains(nus_vt::Modes::SHOW_CURSOR) && p.term.grid().display_offset == 0;
-        let opacity = if live { self.caret_sample(self.last_key).opacity } else { 1.0 };
-        nus_render::CursorLook {
-            shape, color, weight: self.px(self.cursor.weight), visible,
-            hollow_unfocused: self.cursor.hollow_unfocused, opacity,
-            glow: if live { self.cursor.glow } else { 0.0 },
-            hdr_gain: if live { self.cursor.hdr_gain } else { 1.0 },
-            // Shell readline/TUI replacement is not reliably observable. Never
-            // guess it from the program's shape or VT insert-character mode.
-            replacement: false, offset: (0.0, 0.0),
-        }
-    }
-
-    /// Optional travel adds a quiet trail; the grid still owns the crisp
-    /// core and reversed glyphs, including while crossing cell boundaries.
-    fn draw_moving_cursor(&mut self, scene: &mut Scene, p: &mut TermPane, look: nus_render::CursorLook) -> (f32, f32) {
-        use crate::settings::CursorMotion;
-        if !look.visible || p.term.grid().display_offset != 0 || !p.term.modes().contains(nus_vt::Modes::SHOW_CURSOR) || self.motion.reduced() {
-            p.trail.clear();
-            p.cur_x = Anim::at(p.term.cursor().col as f32);
-            p.cur_y = Anim::at(p.term.cursor().row as f32);
-            return (0.0, 0.0);
-        }
-        let (cw, ch) = p.grid.cell_size();
-        let cur = *p.term.cursor();
-        let cursor_line = p.term.grid().abs_row(cur.row);
-        let Some(row) = p.view().iter().position(|d| matches!(d, nus_vt::grid::Display::Line(line) if *line == cursor_line)) else { return (0.0, 0.0) };
-        let (tx, ty) = (cur.col as f32, row as f32);
-        let dur = self.motion.dur(60.0);
-        if (p.cur_x.target() - tx).abs() > 0.01 || (p.cur_y.target() - ty).abs() > 0.01 {
-            p.cur_x.go(tx, dur);
-            p.cur_y.go(ty, dur);
-            if self.cursor.motion == CursorMotion::Comet {
-                p.trail.push((p.cur_x.value(), p.cur_y.value(), crate::clock::now()));
-                if p.trail.len() > 6 {
-                    p.trail.remove(0);
-                }
-            }
-        }
-        let (x, y) = (p.cur_x.value(), p.cur_y.value());
-        let gliding = p.cur_x.active() || p.cur_y.active();
-        let color = look.color.unwrap_or_else(|| {
-            let rgb = p.term.palette.get(nus_vt::palette::CURSOR);
-            [rgb.r as f32 / 255.0, rgb.g as f32 / 255.0, rgb.b as f32 / 255.0, 1.0]
-        });
-        let color = fade(color, look.opacity);
-        let shape = look.shape.unwrap_or(p.term.cursor_style().shape);
-        let rect_at = |cx: f32, cy: f32| {
-            let px = p.origin.0 + cx * cw;
-            let py = p.origin.1 + cy * ch;
-            match shape {
-                nus_vt::CursorShape::Beam => Rect::new(px, py, look.weight, ch),
-                nus_vt::CursorShape::Underline => Rect::new(px, py + ch - look.weight, cw, look.weight),
-                _ => Rect::new(px, py, cw, ch),
-            }
-        };
-        // Comet: the trail fades over 240ms.
-        if self.cursor.motion == CursorMotion::Comet {
-            p.trail.retain(|(_, _, t)| crate::clock::since(t).as_millis() < 240);
-            for (cx, cy, t) in &p.trail {
-                let a = 1.0 - crate::clock::since(t).as_millis() as f32 / 240.0;
-                scene.rect(rect_at(*cx, *cy), fade(color, 0.35 * a));
-            }
-            if !p.trail.is_empty() {
-                self.dirty = true;
-            }
-        }
-        if self.cursor.motion == CursorMotion::Smear {
-            // Neovide's cursor: four springs, a quad. The trail slider is
-            // its trail_size; the lengths follow the motion register.
-            let (sh, pct) = match shape {
-                nus_vt::CursorShape::Beam => (crate::smear::Shape::Vertical, (look.weight / cw).clamp(0.05, 1.0)),
-                nus_vt::CursorShape::Underline => (crate::smear::Shape::Horizontal, (look.weight / ch).clamp(0.05, 1.0)),
-                _ => (crate::smear::Shape::Block, 1.0),
-            };
-            p.smear.set_destination((p.origin.0 + tx * cw, p.origin.1 + ty * ch));
-            let s = crate::smear::Settings {
-                animation_length: self.motion.dur(150.0).max(0.001),
-                short_animation_length: self.motion.dur(40.0).max(0.001),
-                trail_size: self.cursor.smear.clamp(0.0, 1.0),
-            };
-            let animating = p.smear.animate(&s, sh, pct, (cw, ch), self.motion.reduced());
-            if animating {
-                p.smear.draw(scene, fade(color, 0.22));
-                self.dirty = true;
-            }
-        }
-        if gliding { self.dirty = true; }
-        ((x - tx) * cw, (y - ty) * ch)
+        self.terminal_cursor_look(&p.term, focused, visible, tab_signal, self.scale, self.last_key)
     }
 
     /// Select a complete visual appearance without changing behavior or loading.
@@ -3613,6 +3538,7 @@ impl App {
     }
 
     pub(crate) fn install_theme(&mut self, t: &crate::themes::StockTheme) {
+        self.studio.gallery.clear_trial();
         self.surface = t.surface.clone();
         self.theme_edit = t.palette();
         self.cursor.color = t.cursor;
@@ -3669,10 +3595,10 @@ impl App {
         self.refresh_icon();
     }
 
-    /// A sound for something that happened, after rules.luau has had its say.
+    /// Keep application event callbacks for existing rules. Only the
+    /// attributed agent path can trigger automatic audio.
     pub(crate) fn play_event(&mut self, event: &str) {
-        let over = self.rules.on_event(event);
-        self.sound.event(event, over);
+        self.rules.on_event(event);
     }
 
     /// Browse for a picture for the face. The dialog is the system's;
@@ -3925,8 +3851,21 @@ impl App {
                 if window {
                     let win_w = self.target.size.0 as f32;
                     let fill = [1.0, 1.0, 1.0, 0.55 * alpha];
-                    scene.layer(None);
-                    scene.rect(Rect::new(0.0, 0.0, win_w * v, sw), fill);
+                    let material = self.carapace.workspace_material.unwrap_or(self.surface.material);
+                    if material == crate::surface::Material::Dither {
+                        // Highlight only the lit cells, leaving the gaps clear during a load.
+                        let width = self.px(self.surface.shell_width);
+                        let spread = self.dither_fade_px(material);
+                        let mut look = self.material_look(material, width, self.px(self.surface.shell_radius), spread);
+                        look.signal = fill;
+                        let win = Rect::new(0.0, 0.0, win_w, self.target.size.1 as f32);
+                        scene.layer(Some(Rect::new(0.0, 0.0, win_w * v, width + spread)));
+                        scene.push(nus_render::Instance::carapace(win, look));
+                        scene.layer(None);
+                    } else {
+                        scene.layer(None);
+                        scene.rect(Rect::new(0.0, 0.0, win_w * v, sw), fill);
+                    }
                 } else {
                     scene.rect(Rect::new(page.x, page.y, page.w * v, sw), col(0.55));
                 }
@@ -4242,9 +4181,12 @@ impl App {
         // Each window tends its own pages. The last window created is not
         // necessarily the window whose streaming page is being attached.
         crate::webkit::set_host(&self.window);
+        let (main, hatch) = self.presented_browser_tabs();
+        let narrow = self.width_class() == Width::Narrow;
         for (k, tab) in self.tabs.iter_mut().enumerate() {
             let id = tab.id;
-            let shown = k == self.active;
+            let shown = main == Some(k) || hatch == Some(k);
+            let single = (narrow || tab.solo) && tab.right.is_some();
             for (right, p) in std::iter::once((false, &mut tab.left)).chain(tab.right.as_mut().map(|p| (true, p))) {
                 if let Pane::Web(w) = p {
                     crate::interstitial_ui::tell_last_on_port(w, &self.board.remembered);
@@ -4269,9 +4211,10 @@ impl App {
                     if let Some(outcome) = w.tab.shared.borrow_mut().print_saved.take() {
                         printed.push(outcome);
                     }
-                    if shown && w.asleep.is_none() && w.devtools.is_none() {
-                        w.tab.watch();
-                    }
+                    // Also report when this pane stops being presented. Its
+                    // renderer may finish loading while BeginFrames are paused.
+                    let visible = shown && (!single || right == tab.focus_right);
+                    w.tab.watch(visible && w.asleep.is_none() && w.devtools.is_none());
                     crate::interstitial_ui::settle_waking(w);
                     let paints = w.tab.shared.borrow().paints + w.devtools.as_ref().map(|d| d.shared.borrow().paints).unwrap_or(0);
                     if paints != w.seen_paints {
@@ -4415,12 +4358,18 @@ impl App {
         }
     }
 
+    fn presented_browser_tabs(&self) -> (Option<usize>, Option<usize>) {
+        let main = (!self.hatch_state.main_hidden).then_some(self.active);
+        let hatch = self.hatch.as_ref().filter(|h| h.visible && !self.hatch_state.overview)
+            .and_then(|_| self.hatch_tab());
+        (main, hatch)
+    }
+
     /// CEF's message-pump schedule does not drive our external BeginFrames.
     /// A visible browser needs a frame deadline even when its last paint was
     /// unchanged; otherwise requestAnimationFrame would be capped by idle polling.
     pub fn browser_frame_wait(&self) -> Option<std::time::Duration> {
-        let main=(!self.hatch_state.main_hidden).then_some(self.active);
-        let hatch=self.hatch.as_ref().filter(|h|h.visible&&!self.hatch_state.overview).and_then(|_|self.hatch_tab());
+        let (main, hatch) = self.presented_browser_tabs();
         let visible=main.into_iter().chain(hatch).any(|i| self.tabs.get(i).is_some_and(|tab| {
             std::iter::once(&tab.left).chain(tab.right.as_ref()).any(|pane|matches!(pane,Pane::Web(w) if w.asleep.is_none()))
         }));
@@ -4459,8 +4408,7 @@ impl App {
                 }
             }
         }
-        let main=(!self.hatch_state.main_hidden).then_some(self.active);
-        let hatch=self.hatch.as_ref().filter(|h|h.visible&&!self.hatch_state.overview).and_then(|_|self.hatch_tab());
+        let (main, hatch) = self.presented_browser_tabs();
         for index in main.into_iter().chain(hatch.filter(|h|Some(*h)!=main)) {
         if let Some(tab) = self.tabs.get(index) {
             for p in std::iter::once(&tab.left).chain(tab.right.as_ref()) {
@@ -4512,22 +4460,29 @@ impl App {
         let arrival_frame = self.arriving();
         self.sync_ask_ime();
         // Use the normal pane, split, tab and chrome renderers at native scale.
+        let material = self.display_material();
+        let previous_extent = self.frame_extent_px();
+        self.carapace.workspace_material =
+            (self.settings_preview.is_some() && material != self.surface.material).then_some(material);
+        if previous_extent != self.frame_extent_px() {
+            self.layout();
+        }
+        let trial = self.begin_theme_trial();
+        let material = if trial.is_some() { self.surface.material } else { material };
         let hidden = if self.settings_preview.is_some() { self.settings_view.take() } else { None };
-        self.build();
+        self.build(material);
         if hidden.is_some() { self.settings_view = hidden; }
+        // A resize or scroll can move a card under or away from the pointer
+        // while build refreshes the clipped settings hits, even with motion off.
+        self.dirty |= material != self.display_material();
         self.draw_window_shell();
-        self.sync_traffic_lights();
-        self.sync_webkit();
-        self.scene.finish();
-        crate::app::upload_glyphs(&mut self.fonts, &self.gpu, &mut self.dirty);
-        self.window.pre_present_notify();
         // Outside a rounded shell: the desktop, or the opposite theme's paper
         // where the window cannot be see-through. Elsewhere the chrome's
         // paper, as thin as LOOK makes the chrome; panes thinner than that
         // lay their own ground over it (`build`).
         let clear = if arrival_frame && self.target.translucent() {
             [0.0; 4]
-        } else if self.surface.shell_radius > 0.0 && self.target.translucent() {
+        } else if (self.surface.shell_radius > 0.0 || material.has_transmission()) && self.target.translucent() {
             [0.0; 4]
         } else if self.surface.shell_radius > 0.0 && !self.target.translucent() {
             if self.theme.mode == nus_render::Mode::Ink { Theme::paper().paper } else { Theme::ink().paper }
@@ -4536,6 +4491,12 @@ impl App {
             let a = self.ground_alpha(true);
             [p[0] * a, p[1] * a, p[2] * a, a]
         };
+        self.end_theme_trial(trial);
+        self.sync_traffic_lights();
+        self.sync_webkit();
+        self.scene.finish();
+        crate::app::upload_glyphs(&mut self.fonts, &self.gpu, &mut self.dirty);
+        self.window.pre_present_notify();
         let presented = self.gpu.render(&mut self.target, &self.scene, clear);
         if presented {
         crate::perf::first_frame();
@@ -4663,6 +4624,22 @@ impl App {
                 _ => (false, String::new()),
             }
         };
+        // Echo the row identity in the strip, including every level of a
+        // child label. Keep space for the title and the platform controls.
+        let number = self.tab_label(self.active);
+        let reserve = self.px((if self.width_class() == Width::Narrow { 262.0 } else { 360.0 }) + if cfg!(target_os = "macos") { 0.0 } else { 132.0 });
+        let badge_width = self.fonts.measure(self.label_strong(), &number) + p8;
+        let show_number = !dense && x + badge_width + self.px(92.0) < strip.right() - reserve;
+        if show_number {
+            let fill = self.tabs[self.active].look.signal.unwrap_or(self.surface.signal);
+            let h = self.px(19.0);
+            let badge = Rect::new(x, strip.y + ((strip.h - h) * 0.5).round(), badge_width, h);
+            scene.rect(badge, fill);
+            let st = Style { color: self.on_fill(fill), ..self.label_strong() };
+            self.fonts.draw(scene, st, x + p4, badge.y + (h * 0.5).round() + p4, &number);
+            self.crumb_hits.push((badge, CrumbHit::Tab));
+            x += badge_width + p8;
+        }
         if !dense && focused_web {
             // The crumb is the site: favicon, title, host. Click to edit the URL.
             let (title, fav) = {
@@ -4676,7 +4653,6 @@ impl App {
             let host = url.split("//").nth(1).unwrap_or(&url).split('/').next().unwrap_or("").trim_start_matches("www.").to_string();
             let ui = self.ui();
             let dim_ui = Style { color: t.dim, ..ui };
-            let reserve=self.px((if self.width_class()==Width::Narrow{262.0}else{360.0})+if cfg!(target_os="macos"){0.0}else{132.0});
             let maxw = (strip.w * 0.42).min(self.px(640.0)).min((strip.right()-reserve-x).max(0.0));
             let start = x;
             let _ = fav;
@@ -4719,8 +4695,7 @@ impl App {
                 Pane::Ports(_) => (nus_render::text::icons::PORTS, "ports".into()),
             Pane::Downloads(_) => (nus_render::text::icons::DOWNLOAD, "downloads".into()),
             };
-            let title = format!("{} {}", self.tab_label(self.active), title).caps();
-            let reserve = self.px((if self.width_class() == Width::Narrow { 262.0 } else { 360.0 }) + if cfg!(target_os = "macos") { 0.0 } else { 132.0 });
+            let title = if show_number { title.caps() } else { format!("{number} {title}").caps() };
             let title = self.fit(label, &title, (strip.right()-reserve-x-ic-p8).max(0.0));
             let tw = self.fonts.measure(label, &title);
             let fade = Style { color: Theme::with_alpha(ink, self.crumb_anim.value()), ..label };
@@ -4919,7 +4894,7 @@ impl App {
         let _ = dim;
     }
 
-    fn build(&mut self) {
+    fn build(&mut self, material: crate::surface::Material) {
         self.intel.hits.clear();
         self.beat_want = None;
         self.art_deadline = None;
@@ -4952,92 +4927,33 @@ impl App {
         scene.corner_radius = radius;
         scene.fade = Some(self.window_fade()).filter(|&f| f < 1.0);
         let chrome_a = self.ground_alpha(true);
-        // During first arrival the window clear is transparent. Supply the
-        // normal paper inside the composition so it can be inked into view.
-        if self.arriving() && radius == 0.0 {
-            let mut paper = self.paper();
-            paper[3] = chrome_a;
-            scene.rect(win, paper);
-        }
         let sw = self.px(self.surface.shell_width);
-        if radius > 0.0 {
-            // The paper is a rounded card; the corners outside it show the
-            // clear color. It is as translucent as the flat window's clear
-            // would be, so a radius never makes the window opaque.
+        // Hover keeps the hit targets still. Fit that preview within the
+        // empty toolbar margin. Space and applied frames have the full inset.
+        let inset = self.frame_extent_px();
+        let spread = self.dither_fade_px(material).min((inset - sw).max(self.px(6.0)));
+        let extent = (sw + spread).min(inset);
+        // A transparent pixel in Dither or Glass should expose the desktop,
+        // even with opaque toolbars. Leave just the frame clear and supply
+        // the same chrome ground inside it, including for square windows.
+        let transmissive = material.has_transmission() && self.target.translucent();
+        if transmissive || radius > 0.0 || self.arriving() {
+            let (body, inner_radius) = if !transmissive {
+                (win, radius)
+            } else if self.surface.shell == Shell::Band {
+                (Rect::new(0.0, extent, w, h - extent), 0.0)
+            } else {
+                (win.inset(extent), (radius - extent).max(0.0))
+            };
             let p = self.paper();
-            scene.push(nus_render::Instance::rounded(win, radius, [p[0], p[1], p[2], chrome_a]));
+            scene.push(nus_render::Instance::rounded(body, inner_radius, [p[0], p[1], p[2], chrome_a]));
         }
-        // The panes' own ground, under everything drawn in them (the pane
-        // texture included), when they are thinner than the chrome around.
+        // Panes supply their own ground when thinner than the surrounding chrome.
         if self.ground_alpha(false) < chrome_a {
             let p = self.paper();
             self.pane_ground(&mut scene, self.content_rect(), p);
         }
-        let stops = self.surface.ramp(ink);
-        let angle = self.surface.angle;
-        // Aurora breathes: the stroke swells and thins with the drift.
-        let breath = 1.0 + self.surface.breath * 0.6 * (self.shell_phase * std::f32::consts::TAU * 2.0).sin();
-        let sw_live = if self.surface.shell == Shell::Aurora { (sw * breath).max(1.0) } else { sw };
-        if self.surface.material != crate::surface::Material::Plain {
-            scene.push(nus_render::Instance::carapace(win, self.carapace_look(sw, radius)));
-        } else {
-            match self.surface.shell {
-                Shell::Band => {
-                    if radius > 0.0 {
-                        scene.layer(Some(Rect::new(0.0, 0.0, w, sw)));
-                        scene.push(nus_render::Instance::rounded(win, radius, self.surface.signal));
-                        scene.layer(None);
-                    } else {
-                        scene.rect(Rect::new(0.0, 0.0, w, sw), self.surface.signal);
-                    }
-                }
-                Shell::Stroke => scene.push(nus_render::Instance::stroke(win, radius, sw, self.surface.signal, None, 0.0)),
-                Shell::Gradient => scene.push(nus_render::Instance::stroke_stops(win, radius, sw, &stops, angle, 0.0, false)),
-                Shell::Aurora => scene.push(nus_render::Instance::stroke_stops(win, radius, sw_live, &stops, angle, self.shell_phase, true)),
-            }
-        }
-        // Texture: on the carapace, the chrome, or the panes — never on a page or a video.
-        if let Some(kind) = self.surface.texture_kind.shader_kind() {
-            if self.surface.texture > 0.0 {
-                let g = [1.0, 1.0, 1.0, self.surface.texture];
-                let pitch = self.px(self.surface.texture_scale);
-                let tm = if self.surface.texture_motion { crate::clock::since(self.started).as_secs_f32() % 3600.0 } else { 0.0 };
-                let rects: Vec<Rect> = match self.surface.texture_on {
-                    crate::surface::TextureOn::Carapace if self.surface.material != crate::surface::Material::Plain => Vec::new(),
-                    crate::surface::TextureOn::Carapace => {
-                        // A thin band needs a heavier hand: the texture follows the
-                        // carapace's own rounded stroke and is drawn at triple strength.
-                        let gc = [1.0, 1.0, 1.0, (self.surface.texture * 3.0).min(1.0)];
-                        if self.surface.shell == Shell::Band {
-                            if radius > 0.0 {
-                                scene.layer(Some(Rect::new(0.0, 0.0, w, sw)));
-                                scene.push(nus_render::Instance::texture_stroke(win, kind, gc, pitch, tm, radius, sw));
-                                scene.layer(None);
-                            } else {
-                                scene.push(nus_render::Instance::texture_kind(Rect::new(0.0, 0.0, w, sw), kind, gc, pitch, tm));
-                            }
-                        } else {
-                            scene.push(nus_render::Instance::texture_stroke(win, kind, gc, pitch, tm, radius, sw_live));
-                        }
-                        Vec::new()
-                    }
-                    crate::surface::TextureOn::Chrome => {
-                        let c = self.content_rect();
-                        let st = self.strip_rect();
-                        let mut v = vec![st];
-                        if self.sidebar_pinned() {
-                            v.push(self.sidebar_rect());
-                        }
-                        let _ = c;
-                        v
-                    }
-                    crate::surface::TextureOn::Panes => vec![self.content_rect()],
-                };
-                for r in rects {
-                    scene.push(nus_render::Instance::texture_kind(r, kind, g, pitch, tm));
-                }
-            }
-        }
+        self.draw_frame(&mut scene, win, material, sw, radius, spread);
         if !self.focus {
             self.draw_strip(&mut scene);
         }
@@ -5047,9 +4963,9 @@ impl App {
         let c = self.content_rect();
         let right_side = self.sidebar_right();
         if self.sidebar_pinned() {
-            self.draw_sidebar(&mut scene);
+            let opening = self.draw_sidebar(&mut scene);
             let x = if right_side { c.right() } else { c.x - self.px(m::STRUCTURE) };
-            scene.vline(x, c.y, c.h, self.px(m::STRUCTURE), ink);
+            self.draw_sidebar_rule(&mut scene, x, c, opening);
         } else if !self.sidebar_hover && self.sidebar_hoverable() {
             let x = if right_side { c.right() } else { c.x - self.px(4.0) };
             scene.rect(Rect::new(x, c.y, self.px(4.0), c.h), t.hot);
@@ -5183,13 +5099,13 @@ impl App {
             self.sidebar_over = Some(if self.sidebar_right() { Rect::new(sb.x + shadow - edge, sb.y, sb.w - shadow + edge, sb.h) } else { Rect::new(sb.x, sb.y, sb.w + shadow + edge, sb.h) });
             scene.layer(None);
             scene.rect(Rect::new(sb.x + shadow, sb.y, sb.w, sb.h), Theme::with_alpha(ink, 0.18 * slide));
-            scene.rect(sb, self.paper());
+            self.chrome_ground(&mut scene, sb, self.paper());
             self.sidebar_shift = sb.x - self.sidebar_rect().x;
-            self.draw_sidebar(&mut scene);
+            let opening = self.draw_sidebar(&mut scene);
             self.sidebar_shift = 0.0;
             scene.layer(None);
             let x = if self.sidebar_right() { sb.x - self.px(m::STRUCTURE) } else { sb.right() };
-            scene.vline(x, sb.y, sb.h, self.px(m::STRUCTURE), ink);
+            self.draw_sidebar_rule(&mut scene, x, sb, opening);
         }
         // A download you started: the notch on the edge, and the peek.
         self.draw_download_peek(&mut scene);
@@ -5257,7 +5173,7 @@ impl App {
             };
             let base = r.y + self.px(14.0) + self.px(16.0);
             let mut px = r.x + self.px(18.0);
-            let word = match mode { PaletteMode::Application => "menu", PaletteMode::Go => "go", PaletteMode::New => "new", PaletteMode::Url => "url", PaletteMode::Rename => "name", PaletteMode::SaveLayout => "layout", PaletteMode::SyncFolder | PaletteMode::SyncGit | PaletteMode::SyncJoin => "sync", PaletteMode::Place => "place", PaletteMode::Settings => "settings", PaletteMode::RenameTab(_) => "tab", PaletteMode::IconTab(_) => "icon", PaletteMode::Folder(_) => "folder", PaletteMode::Preference(_) => "choose", PaletteMode::Assistant(id) => crate::assistants::NAMES[id as usize], PaletteMode::PromptPin | PaletteMode::SavedEdit(_) => "save", PaletteMode::SavedName(_) => "name", PaletteMode::ShellAdd => "shell", PaletteMode::NoteCapture | PaletteMode::NoteTitle | PaletteMode::NoteTags | PaletteMode::NoteOpen => "note", PaletteMode::Kept => "kept", PaletteMode::KeepKeyword => "keyword" };
+            let word = match mode { PaletteMode::Application => "menu", PaletteMode::Go => "go", PaletteMode::New => "new", PaletteMode::Url => "url", PaletteMode::Rename => "name", PaletteMode::SaveLayout => "layout", PaletteMode::SyncFolder | PaletteMode::SyncGit => "sync", PaletteMode::Place => "place", PaletteMode::Settings => "settings", PaletteMode::RenameTab(_) => "tab", PaletteMode::IconTab(_) => "icon", PaletteMode::Folder(_) => "folder", PaletteMode::Preference(_) => "choose", PaletteMode::Assistant(id) => crate::assistants::NAMES[id as usize], PaletteMode::PromptPin | PaletteMode::SavedEdit(_) => "save", PaletteMode::SavedName(_) => "name", PaletteMode::ShellAdd => "shell", PaletteMode::NoteCapture | PaletteMode::NoteTitle | PaletteMode::NoteTags | PaletteMode::NoteOpen => "note", PaletteMode::Kept => "kept", PaletteMode::KeepKeyword => "keyword" };
             px += self.fonts.draw(&mut scene, wm, px, base, word) + self.px(12.0);
             let big = Style {
                 font: self.f.ui,
@@ -5707,44 +5623,6 @@ impl App {
         self.window.set_title(&title);
     }
 
-    pub(crate) fn sidebar_geometry(&self) -> SidebarGeom {
-        let sb = self.list_rect();
-        let space_row = self.side_header_h();
-        let pinned: Vec<usize> = (0..self.tabs.len()).filter(|&i| self.tabs[i].pinned && !self.tabs[i].hatch && !self.pins.owns(self.tabs[i].id)).collect();
-        let pinned_h = if pinned.is_empty() { 0.0 } else if self.sidebar_icons() {self.compact_pin_h()*pinned.len() as f32} else {self.header_h()};
-        let row = self.px(if self.sidebar_icons() && self.sidebar_rules.small_tabs==crate::sidebar::SmallTabs::Preview {48.0}else{m::ROW_H});
-        let top = sb.y + space_row + self.pins_height() + pinned_h;
-        let foot_y = sb.bottom() - self.sidebar_footer_h();
-        let mut y = top - self.sidebar_scroll;
-        let mut rows = Vec::new();
-        for i in 0..self.tabs.len() {
-            if self.tabs[i].pinned || self.tabs[i].peek.is_some() || self.tabs[i].hatch {
-                continue;
-            }
-            let hidden = !self.row_visible(i);
-            let want = if hidden { 0.0 } else { row + self.sub_h() + self.ledger_h(&self.tabs[i]) };
-            // Animated height while a stack unfolds; otherwise the target.
-            let h = match self.row_anims.get(&self.tabs[i].id) {
-                Some(a) if a.active() => a.value(),
-                _ => want,
-            };
-            if h < 0.5 {
-                continue;
-            }
-            rows.push((i, y, h));
-            y += h;
-        }
-        // What the list would take unscrolled: the rows, NEW TAB, the folders.
-        let mut reach = y + self.sidebar_scroll - top;
-        if self.header.next_row && !self.sidebar_icons() {
-            reach += row;
-        }
-        if !self.sidebar_icons() {
-            reach += self.folders_reach();
-        }
-        SidebarGeom { pinned, pinned_h, rows, foot_y, next_y: y, top, reach }
-    }
-
     /// Keep the list's scroll within what it has to show — a closed tab or
     /// a folded folder may have shortened it — and say how far it can go.
     pub(crate) fn settle_sidebar_scroll(&mut self) -> f32 {
@@ -5764,7 +5642,7 @@ impl App {
         if !self.sidebar_visible() || !self.sidebar_rect().contains(x, y) || self.dl_menu {
             return false;
         }
-        if self.side_page!=crate::files::SidePage::Files && self.pins_wheel(x,y,dy_px) {return true;}
+        if self.showing_tab_rows() && self.pins_wheel(x, y, dy_px) { return true; }
         let max = self.settle_sidebar_scroll();
         if max > 0.0 {
             let at = self.sidebar_scroll;
@@ -5775,15 +5653,20 @@ impl App {
         true
     }
 
-    fn draw_sidebar(&mut self, scene: &mut Scene) {
+    fn draw_sidebar(&mut self, scene: &mut Scene) -> Option<Rect> {
         self.adopt_pins();
+        let full = self.sidebar_rect();
+        let sb = self.list_rect();
+        let g = self.visible_sidebar();
+        scene.layer(None);
+        if self.showing_tab_rows() {
+            self.draw_index_ground(scene, &g, sb);
+        }
         if self.sidebar_icons() {
-            return self.draw_sidebar_compact(scene);
+            return self.draw_sidebar_compact(scene, &g);
         }
         let t = self.theme.clone();
         let ink = t.ink;
-        let full = self.sidebar_rect();
-        let sb = self.list_rect();
         let label = self.label();
         let strong = self.label_strong();
         let ui = self.ui();
@@ -5795,23 +5678,22 @@ impl App {
         self.draw_sidebar_header(scene, sb);
         let row_h = self.side_header_h();
 
-        self.settle_sidebar_scroll();
-        let g = self.sidebar_geometry();
         if self.side_page == crate::files::SidePage::Files {
             // FILES: the tree takes the list, from under the header to the footer.
             self.draw_tree(scene, sb, sb.y + row_h, g.foot_y);
             self.draw_sidebar_footer(scene, sb, g.foot_y);
             let _ = (label, ui, dim, strong, ui_strong);
             self.draw_sidebar_menus(scene, sb);
-            return;
+            return None;
         }
         if self.side_page == crate::files::SidePage::Notes {
             self.draw_notes_side(scene, sb, sb.y + row_h, g.foot_y);
             self.draw_sidebar_footer(scene, sb, g.foot_y);
             self.draw_sidebar_menus(scene, sb);
-            return;
+            return None;
         }
         self.draw_pins(scene,sb);
+        let expanded: std::collections::HashSet<_> = g.rows.iter().filter_map(|&(i, _, _)| self.tabs[i].parent).collect();
         let tiled_ids: Vec<u64> = self.tiling.as_ref().map(|t| t.ids()).unwrap_or_default();
         let tabs = std::mem::take(&mut self.tabs);
 
@@ -5847,75 +5729,59 @@ impl App {
             scene.hline(sb.x, py + g.pinned_h - self.px(m::STRUCTURE), sb.w, self.px(m::STRUCTURE), ink);
         }
 
-        // Tab rows: icon · title · (hover ×). Waiting shows a signal dot.
+        // Index keeps the active outline, ID and controls in both densities.
         let pad_x = self.px(m::ROW_PAD_X);
-        let labels: Vec<String> = g.rows.iter().map(|&(i, _, _)| self.tab_label_of(&tabs, i)).collect();
-        let depths: Vec<usize> = g.rows.iter().map(|&(i, _, _)| depth_of(&tabs, i)).collect();
         let row_h = self.px(m::ROW_H);
-        for (k, &(i, y, h)) in g.rows.iter().enumerate() {
-            // A row scrolled under the header or the footer is not drawn;
-            // one half out is cut to the list's window.
+        for &(i, y, h) in &g.rows {
             let Some(row_clip) = g.clip(sb, y, h) else { continue };
-            scene.layer(Some(g.list(sb)));
+            scene.layer(Some(row_clip));
             let tab = &tabs[i];
             let child = tab.parent.is_some();
-            let depth = depths[k];
-            let stack: Vec<usize> = (0..tabs.len()).filter(|&j| tabs[j].parent == Some(tab.id)).collect();
-            let folded = self.collapsed.contains(&tab.id);
-            let open = !stack.is_empty() && !folded;
+            let branch = tabs.iter().any(|t| t.parent == Some(tab.id) && !t.pinned && !t.hatch && t.peek.is_none());
+            let open = expanded.contains(&tab.id);
             let active = i == self.active && self.settings_view.is_none();
-            let hovered = self.hover_row == Some(i);
+            let hovered = row_clip.contains(self.mouse.0, self.mouse.1) && self.drag.is_none();
             let selected = self.selected.contains(&i);
-            if active {
-                let ty = if self.tint_anim.active() { self.tint_anim.value() } else { y };
-                scene.rect(Rect::new(sb.x, ty, sb.w, h), t.tint);
-                scene.rect(Rect::new(sb.x, ty, self.px(2.0), h), tab.look.signal.unwrap_or(self.surface.signal));
-            } else if selected {
-                // Held with Ctrl: the tint and the bar, as the active row wears
-                // them, so a selection reads as rows the active one is among.
-                scene.rect(Rect::new(sb.x, y, sb.w, h), fade(t.tint, if hovered { 1.0 } else { 0.75 }));
-                scene.rect(Rect::new(sb.x, y, self.px(2.0), h), tab.look.signal.unwrap_or(self.surface.signal));
-            } else if hovered {
-                scene.rect(Rect::new(sb.x, y, sb.w, h), fade(t.tint, 0.5));
-            }
-            scene.layer(Some(row_clip));
-            let base = y + (row_h + self.px(m::UI_PX)) / 2.0 - self.px(2.0);
-            let mut x = sb.x + pad_x;
-            // A dim numeral for the first nine trees; a rule per level for the rest.
-            let numw = self.px(18.0);
-            if child {
-                for d in 0..depth {
-                    scene.vline(x + self.px(5.0) + d as f32 * self.px(12.0), y, row_h, self.px(m::HAIRLINE), t.dim);
-                }
-                x += numw + (depth.saturating_sub(1)) as f32 * self.px(12.0);
+            let signal = tab.look.signal.unwrap_or(self.surface.signal);
+            let row = Rect::new(sb.x, y, sb.w, h);
+            let row_bg = if active {
+                self.draw_index_outline(scene, row);
+                self.paper()
             } else {
-                let n: usize = labels[k].parse().unwrap_or(99);
-                if n <= 9 {
-                    let ns = Style { color: if active { tab.look.signal.unwrap_or(t.dim) } else { t.dim }, ..label };
-                    self.fonts.draw(scene, ns, x, base - self.px(1.0), &n.to_string());
+                let shade = if selected { 0.16 } else if hovered { 0.095 } else { 0.045 };
+                if selected || hovered {
+                    scene.rect(row, fade(ink, shade - 0.045));
                 }
-                x += numw;
-            }
-            let icon = match &tab.left {
-                Pane::Term(_) => nus_render::text::icons::TERMINAL,
-                Pane::Web(_) => nus_render::text::icons::GLOBE,
-                Pane::Settings(_) => nus_render::text::icons::SETTINGS,
-                Pane::Hints(_) => nus_render::text::icons::HOME,
-                Pane::Home(h) if h.library => nus_render::text::icons::BOOK,
-                Pane::Home(_) => nus_render::text::icons::HOME,
-                Pane::Editor(_) => nus_render::text::icons::CODE,
-                Pane::Ports(_) => nus_render::text::icons::PORTS,
-            Pane::Downloads(_) => nus_render::text::icons::DOWNLOAD,
+                if selected {
+                    let width = self.px(2.0);
+                    let edge = if self.sidebar_right() { sb.right() - width } else { sb.x };
+                    scene.rect(Rect::new(edge, y, width, h), signal);
+                }
+                if g.metrics.dense {
+                    scene.hline(sb.x, y + h - self.px(1.0), sb.w, self.px(1.0), fade(ink, 0.13));
+                }
+                crate::surface::mix(self.paper(), ink, shade)
             };
-            let row_bg = if active { crate::surface::mix(self.paper(), ink, t.tint[3]) } else if selected { crate::surface::mix(self.paper(), ink, t.tint[3] * if hovered { 1.0 } else { 0.75 }) } else if hovered { crate::surface::mix(self.paper(), ink, t.tint[3] * 0.5) } else { self.paper() };
-            let isz = self.px(15.0);
+            let row_h = g.metrics.height(child);
+            let main = Rect::new(sb.x, y, sb.w, row_h);
+            let close = active || hovered || self.touch_pad() > 0.0;
+            let mut right = self.draw_index_controls(scene, i, main, row_clip, close, branch.then_some(open));
+            let number = self.tab_label_of(&tabs, i);
+            let mut x = self.draw_index_label(scene, main, &number, depth_of(&tabs, i), active, signal);
+            let isz = self.px(16.0);
             let iy = y + ((row_h - isz) / 2.0).round();
-            let _ = icon;
+            let center = y + (row_h * 0.5).round();
+            let shut = branch && !open;
+            let state = self.tab_state_on();
+            let members: Option<Vec<usize>> = (state && shut).then(|| std::iter::once(i).chain(subtree_of(&tabs, i)).collect());
+            let bits = if state && !g.metrics.dense && !child { self.tab_where(&tabs, i, members.as_deref()) } else { Vec::new() };
+            let base = center + self.px(if bits.is_empty() { 4.5 } else { -3.0 });
+            let icon_x = x;
             match &tab.emoji {
                 Some(e) => {
                     let st = Style { font: self.f.ui, px: self.px(14.0), color: if active { ink } else { t.dim }, tracking: 0.0 };
                     let ew = self.fonts.measure(st, e);
-                    self.fonts.draw(scene, st, x + ((isz - ew) / 2.0).max(0.0), base, e);
+                    self.fonts.draw(scene, st, x + ((isz - ew) / 2.0).max(0.0), center + self.px(5.0), e);
                 }
                 None => {
                     let (main, other) = tab.panes();
@@ -5929,22 +5795,26 @@ impl App {
                     }
                 }
             }
-            x += isz + self.px(10.0);
-            // Right side: the state cell at the end (tab_state.rs), then
-            // × on hover, else a signal dot when waiting, else a stack's count.
-            let mut right = sb.right() - pad_x;
-            let state = self.tab_state_on();
-            // A folded stack speaks for its members.
-            // Folded by hand, or closed because none of it is in front:
-            // either way none of its members has a row.
-            let shut = !stack.is_empty() && !stack.iter().any(|c| g.rows.iter().any(|r| r.0 == *c));
-            let members: Option<Vec<usize>> = (state && shut).then(|| std::iter::once(i).chain(subtree_of(&tabs, i)).collect());
+            x += isz + self.px(9.0);
+            let extras = if tiled_ids.contains(&tab.id) { self.px(17.0) } else { 0.0 };
+            if shut && bits.is_empty() {
+                let count = subtree_of(&tabs, i).len().to_string();
+                let width = self.fonts.measure(label, &count);
+                if right - x >= width + self.px(52.0) {
+                    right -= width;
+                    self.fonts.draw(scene, dim, right, center + self.px(4.0), &count);
+                    right -= self.px(6.0);
+                }
+            }
             if state {
                 let (cell, n) = match &members {
                     Some(ms) => self.stack_cell(&tabs, ms),
                     None => (self.tab_cell(tab), 1),
                 };
-                if cell != crate::tab_state::Cell::Quiet {
+                let full = right - x - extras >= self.px(crate::tab_state::CELL_W + 64.0);
+                if !full {
+                    self.draw_corner(scene, &cell, Rect::new(icon_x, iy, isz + self.px(3.0), isz + self.px(3.0)));
+                } else if cell != crate::tab_state::Cell::Quiet {
                     let cx = self.draw_cell(scene, &cell, n, right, y + row_h / 2.0, active);
                     // What a page said, in words, on the cell (notices.rs).
                     let cr = Rect::new(cx, y, right - cx, row_h);
@@ -5957,7 +5827,7 @@ impl App {
                 }
                 // A site you listen to: the broadcast mark, before the cell.
                 let listening = members.is_none() && matches!(&tab.left, Pane::Web(w) if w.asleep.is_none() && crate::notices::listening(&w.tab.shared.borrow().url));
-                if listening {
+                if listening && right - x - extras > self.px(52.0) {
                     let lsz = self.px(10.0);
                     let lr = Rect::new(right - lsz, y + (row_h - lsz) / 2.0, lsz, lsz);
                     self.fonts.draw_icon(scene, nus_render::text::icons::BROADCAST, lsz, lr.x, lr.y, if active { ink } else { t.dim });
@@ -5967,17 +5837,12 @@ impl App {
                     right -= lsz + self.px(6.0);
                 }
             }
-            if tiled_ids.contains(&tab.id) {
+            if extras > 0.0 && right - x > self.px(48.0) {
                 let tsz = self.px(11.0);
                 self.fonts.draw_icon(scene, nus_render::text::icons::TILES, tsz, right - tsz, y + (row_h - tsz) / 2.0, if active { ink } else { t.dim });
                 right -= tsz + self.px(8.0);
             }
-            if hovered {
-                let cx = right - isz;
-                self.fonts.draw_icon(scene, nus_render::text::icons::CLOSE, isz, cx, iy, ink);
-                self.side_hits.push((Rect::new(cx - self.px(6.0), y, isz + self.px(12.0), row_h), SideHit::Close(i)));
-                right = cx - self.px(8.0);
-            } else if let Some((name, is_waiting)) = tab.attention().filter(|_| !self.ledger_shows(tab) && !state) {
+            if let Some((name, is_waiting)) = tab.attention().filter(|_| !self.ledger_shows(tab) && !state && right - x > self.px(28.0)) {
                 // A signal square when waiting for you; an assistant at work
                 // breathes in ink. The words are in the tooltip. (With the
                 // Ledger's lines under the title, they say it instead.)
@@ -5994,23 +5859,10 @@ impl App {
                     self.tip_words(Rect::new(dot.x - self.px(4.0), y, d + self.px(8.0), row_h), &words);
                 }
                 right -= d + self.px(8.0);
-            } else if !stack.is_empty() {
-                // A node: its count and a caret; click the caret to fold or unfold.
-                let all = subtree_of(&tabs, i).len();
-                // A shut stack's second line already counts it.
-                let tag = if members.is_some() { String::new() } else { format!("{all}") };
-                let tw = self.fonts.measure(label, &tag);
-                let csz = self.px(11.0);
-                let icon = if open { nus_render::text::icons::CARET_DOWN } else { nus_render::text::icons::CARET_RIGHT };
-                self.fonts.draw(scene, dim, right - tw, base - self.px(1.0), &tag);
-                let cx = right - tw - csz - self.px(2.0);
-                self.fonts.draw_icon(scene, icon, csz, cx, y + (row_h - csz) / 2.0, t.dim);
-                self.side_hits.push((Rect::new(cx - self.px(8.0), y, tw + csz + self.px(16.0), row_h), SideHit::Fold(i)));
-                right -= tw + csz + self.px(10.0);
             }
             // A page in a container: its colour as a small square before the title.
             if let Pane::Web(w) = &tab.left {
-                if w.container != crate::containers::PERSONAL {
+                if w.container != crate::containers::PERSONAL && right - x > self.px(24.0) {
                     let c = self.colour_of(&w.container);
                     let d = self.px(6.0);
                     scene.rect(Rect::new(x, y + ((row_h - d) / 2.0).round(), d, d), c);
@@ -6043,22 +5895,20 @@ impl App {
             }
             let tab_id = tab.id;
             self.marquee(scene, st, x, base, right - x, &title, active || hovered, row_bg, hover_key("row", tab_id as usize));
-            // Where the tab is, under its title.
-            let sub = self.sub_h();
-            if sub > 0.0 {
-                let bits = self.tab_where(&tabs, i, members.as_deref());
-                self.draw_where(scene, &bits, x, y + row_h + self.px(5.0), sb.right() - pad_x, active);
+            if !bits.is_empty() {
+                self.draw_where(scene, &bits, x, center + self.px(12.0), right, active);
             }
-            // The Ledger: the assistant's lines, under the title.
-            if h > row_h + sub + 1.0 {
-                self.draw_ledger(scene, tab, i, x, y + row_h + sub - self.px(4.0), sb.right() - pad_x - x);
+            // The assistant's answers are independent of the location line.
+            if h > row_h + 1.0 {
+                let lx = x.min(sb.x + self.px(28.0));
+                self.draw_ledger(scene, tab, i, lx, y + row_h - self.px(4.0), sb.right() - pad_x - lx);
             }
             // The shell's progress (OSC 9;4): a line under the title (in the
             // cell instead, when there is one).
             if let (Some((state, pct)), true, false) = (tab.progress(), self.behavior.progress_sidebar, state) {
                 let (v, color) = self.progress_look(state, pct);
                 let py = y + row_h - self.px(3.0);
-                scene.rect(Rect::new(x, py, (right - x) * v, self.px(2.0)), color);
+                scene.rect(Rect::new(x, py, (right - x).max(0.0) * v, self.px(2.0)), color);
             }
             scene.layer(None);
         }
@@ -6107,6 +5957,7 @@ impl App {
         self.draw_sidebar_footer(scene, sb, g.foot_y);
         let _ = (label, ui, dim, pad_x);
         self.draw_sidebar_menus(scene, sb);
+        g.opening(sb, self.active)
     }
 
     /// The footer: one row of verbs. Avatar · new tab · the look · files ·
@@ -6268,17 +6119,11 @@ impl App {
                 self.close_menus();
                 self.open_palette(PaletteMode::Rename);
             }
-            SideHit::LookStudio => {
-                self.close_menus();
-                self.open_settings_at(crate::settings::SEC_LOOK, Some(crate::settings::LOOK_PRESETS));
-                self.theme_target = crate::settings::ThemeTarget::Footer;
-            }
-            SideHit::Look => {
+            SideHit::LookStudio | SideHit::Look => {
                 self.close_menus();
                 self.open_settings_at(crate::settings::SEC_LOOK, Some(crate::settings::LOOK_PRESETS));
             }
             SideHit::LookPreset(k) => {
-                // The callout lists originals only; map to the full list.
                 let all = crate::themes::all();
                 if let Some(t) = all.get(k).cloned() {
                     self.apply_theme(&t);
@@ -6959,14 +6804,6 @@ impl App {
                 let ink = self.theme.mode == nus_render::Mode::Ink;
                 self.apply_setting(Hit::Theme(Some(!ink)), 0.0);
             }
-            Quick::Texture => {
-                let all = crate::surface::TextureKind::OFFERED;
-                let i = all.iter().position(|&k| k == self.surface.texture_kind).map(|i| (i + 1) % all.len()).unwrap_or(0);
-                self.apply_setting(Hit::TexKind(all[i]), 0.0);
-                if self.surface.texture <= 0.0 {
-                    self.surface.texture = 0.12;
-                }
-            }
             Quick::Reset => {
                 let all = crate::themes::all();
                 if let Some(t) = all.iter().find(|t| t.name == self.preset_name).or(all.first()).cloned() {
@@ -7037,14 +6874,18 @@ impl App {
         use crate::settings::*;
         let (sec, tab) = if sec == SEC_FONTS { (SEC_LOOK, Some(LOOK_FONTS)) } else { (sec, tab) };
         if sec >= SECTIONS.len() { return; }
+        self.studio.icon_menu = None;
+        self.leave_font_picker();
         self.settings_focus = None;
         self.glide_stop(crate::scrolling::Glider::Settings(0));
         self.settings_target = None;
         self.settings_highlight = None;
         self.settings_drag = None;
+        self.start_workspace = Default::default();
+        self.terminal_workspace = Default::default();
         if sec == SEC_VIEWERS { crate::default_browser::files::refresh(); }
         if sec == SEC_BROWSER { self.refresh_register_note(); }
-        if sec == SEC_LOOK { self.theme_target = ThemeTarget::Current; }
+        self.studio.gallery = Default::default();
         if sec == SEC_LOOK { self.look_tab = tab.unwrap_or(LOOK_PRESETS).min(LOOK_TABS.len()-1); }
         else if tab.is_some() { self.look_tab = 0; }
         if let Some(p) = self.settings_pane_mut() {
@@ -7146,7 +6987,8 @@ impl App {
         self.settings_preview = None;
         if self.settings_view.take().is_none() { return; }
         self.studio = Default::default();
-        self.theme_target = crate::settings::ThemeTarget::Current;
+        self.start_workspace = Default::default();
+        self.terminal_workspace = Default::default();
         self.settings_target = None;
         self.settings_highlight = None;
         self.close_page_menu();
@@ -7432,7 +7274,6 @@ impl App {
                 let pane_paper = look.bg.unwrap_or(self.paper());
                 let keyboard_focus = focused && self.caret_enabled.get() && (self.window_focused || self.painting_hatch);
                 let look = self.cursor_look(p, keyboard_focus, look.signal);
-                let mut lk = look;
                 // The timeline: the scratch term stands in for the live one while drawing.
                 let swapped = p.replay && self.timeline.is_some();
                 if swapped {
@@ -7444,10 +7285,8 @@ impl App {
                 let view = p.view().to_vec();
                 p.tend_program();
                 p.grid.policy = self.pane_policy(&p.program, &p.cwd);
-                if look.visible && keyboard_focus && !matches!(self.cursor.motion, crate::settings::CursorMotion::Jump) {
-                    lk.offset = self.draw_moving_cursor(scene, p, look);
-                }
-                p.grid.draw_view(scene, &mut self.fonts, &p.term, p.origin, keyboard_focus, lk, &view);
+                self.draw_terminal_grid(scene, &mut p.grid, &p.term, p.origin, keyboard_focus,
+                    look, &view, &mut p.cursor_travel);
                 self.draw_term_images(scene, p);
                 self.draw_block_layer(scene, p, r);
                 self.draw_cutoff(scene, p, r);
@@ -7677,6 +7516,7 @@ impl App {
     /// marquee's phase across frames.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn marquee(&mut self, scene: &mut Scene, style: Style, x: f32, base: f32, max_w: f32, text: &str, live: bool, bg: nus_render::Color, key: u64) {
+        if max_w <= 0.0 { return; }
         let w = self.fonts.measure(style, text);
         if w <= max_w {
             self.fonts.draw(scene, style, x, base, text);
@@ -7684,7 +7524,8 @@ impl App {
         }
         let over = w - max_w;
         let clip = Rect::new(x, base - style.px * 1.4, max_w, style.px * 2.0);
-        scene.layer(Some(clip));
+        let outer = scene.clip();
+        scene.layer(Some(outer.map_or(clip, |r| r.intersect(&clip))));
         let off = if live && !self.motion.reduced() {
             // Crawl: pause, slide left over the overflow, pause, slide back.
             let speed = 28.0 * self.motion.register.max(0.2); // px/s, slower when cinematic
@@ -7706,7 +7547,7 @@ impl App {
         if off > 0.5 {
             scene.push(nus_render::Instance::rounded_stops(Rect::new(x, clip.y, fw, clip.h), 0.0, &[bg, clear], 0.0, 0.0, false));
         }
-        scene.layer(None);
+        scene.layer(outer);
     }
 
     pub(crate) fn fit<'a>(&self, style: Style, text: impl Into<std::borrow::Cow<'a, str>>, max_w: f32) -> std::borrow::Cow<'a, str> {
@@ -7904,8 +7745,8 @@ impl App {
                 }
                 if hit("sync") {
                     rows.push(row("::", "sync now".into(), Action::SyncNow));
-                    rows.push(row("::", "sync · show this device's key".into(), Action::SyncKey));
-                    rows.push(row("::", "sync · join with a key from another device".into(), Action::OpenPalette(PaletteMode::SyncJoin)));
+                    rows.push(row("::", "sync · recovery words".into(), Action::SyncKey));
+                    rows.push(row("::", "sync · create or join a profile".into(), Action::SyncJoin));
                     rows.push(row("::", "sync · the folder".into(), Action::OpenPalette(PaletteMode::SyncFolder)));
                     rows.push(row("::", "sync · the git remote".into(), Action::OpenPalette(PaletteMode::SyncGit)));
                 }
@@ -8078,7 +7919,7 @@ impl App {
                 if q.is_empty() {
                     rows.push(row("·", "a folder your OS already syncs (iCloud Drive, OneDrive, Dropbox, a stick)".into(), Action::Noop));
                     if !self.behavior.sync_folder.is_empty() {
-                        rows.push(row("×", format!("stop carrying through {}", self.behavior.sync_folder), Action::SyncFolder(String::new())));
+                        rows.push(row("×", format!("stop carrying through {}", crate::me::sync_panel::folder_label(self.behavior.sync_folder.as_ref())), Action::SyncFolder(String::new())));
                     }
                 } else {
                     rows.push(row("→", format!("carry the profile through {q}"), Action::SyncFolder(q.to_string())));
@@ -8092,15 +7933,6 @@ impl App {
                     }
                 } else {
                     rows.push(row("→", format!("carry the profile through {q}"), Action::SyncGit(q.to_string())));
-                }
-            }
-            PaletteMode::SyncJoin => {
-                if q.is_empty() {
-                    rows.push(row("·", "paste the key from the other device (nus5-…)".into(), Action::Noop));
-                } else if nus_sync::decode_key(&q).is_some() {
-                    rows.push(row("→", "join with this key".into(), Action::SyncJoin(q.to_string())));
-                } else {
-                    rows.push(row("·", "that isn't a nus key".into(), Action::Noop));
                 }
             }
             PaletteMode::SaveLayout => {
@@ -8298,34 +8130,10 @@ impl App {
             Action::Application(command) => self.application_command(command),
             Action::Noop => {}
             Action::SyncNow => self.sync_now(),
-            Action::SyncKey => {
-                let word = match crate::syncui::make_key() {
-                    Ok(word) => word,
-                    Err(e) => { self.notice_problem("Could not make sync key", e); return; }
-                };
-                if let Ok(mut cb) = arboard::Clipboard::new() {
-                    let _ = cb.set_text(word.clone());
-                }
-                self.notice(nus_render::text::icons::COPY, "Copied", format!("sync key · {word}"));
-            }
-            Action::SyncJoin(word) => {
-                if let Err(e) = crate::syncui::write_key(&word) {
-                    self.notice_problem("Could not join sync", e);
-                    return;
-                }
-                self.notice(nus_render::text::icons::CHECK, "Joined Sync", "this device has the key");
-                self.sync_now();
-            }
-            Action::SyncFolder(p) => {
-                self.behavior.sync_folder = p;
-                self.save_prefs();
-                self.sync_now();
-            }
-            Action::SyncGit(g) => {
-                self.behavior.sync_git = g;
-                self.save_prefs();
-                self.sync_now();
-            }
+            Action::SyncKey => self.sync_tool(crate::me::sync_panel::Tool::Recovery),
+            Action::SyncJoin => self.open_me_card_at(crate::me::Step::Sync),
+            Action::SyncFolder(p) => self.sync_change(Some(p),None),
+            Action::SyncGit(g) => self.sync_change(None,Some(g)),
             Action::DedupeSwitch(here, there) => {
                 if there < self.tabs.len() && here < self.tabs.len() {
                     self.selected.clear();
@@ -8477,11 +8285,7 @@ impl App {
                 self.notice(nus_render::text::icons::SEARCH, "Search Engine Set", format!("{} · ? and the search row go there", crate::links::host(&self.behavior.prompt.search_url)));
             }
             Action::SetLaunchTabs => {
-                self.save_layout("launch");
-                self.behavior.then = crate::settings::Then::Layout;
-                self.behavior.then_layout = "launch".into();
-                self.save_prefs();
-                self.notice(nus_render::text::icons::CHECK, "Layout Saved", "Start/New Tab opens it at launch and in new tabs");
+                if self.save_start_layout() { self.save_prefs(); }
             }
             Action::ShareReplay => match self.share_replay(self.active) {
                 Ok(p) => {
@@ -8499,13 +8303,10 @@ impl App {
             Action::SettingsAt(sec, tab) => self.open_settings_at(sec, tab),
             Action::SettingsRow(sec, tab, row) => {
                 if sec == 14 {self.update_details=[true;2];}
-                let target = self.theme_target;
                 self.open_settings_at(sec,Some(tab));
-                if sec == crate::settings::SEC_LOOK && tab == crate::settings::LOOK_PRESETS {
-                    // Search indexed this exact gallery, including conditional rows.
-                    self.theme_target = target;
+                if !(sec == crate::settings::SEC_LOOK && tab == crate::settings::LOOK_PRESETS && self.open_appearance_row(row)) {
+                    self.settings_target=Some((sec,tab,row));
                 }
-                self.settings_target=Some((sec,tab,row));
             }
             Action::Tile => self.tile_selected(),
             Action::Untile => self.untile(),
@@ -8717,7 +8518,19 @@ impl App {
                 }
                 return;
             }
+            if self.terminal_workspace.prompt.focused() && self.terminal_prompt_key(ev) {
+                return;
+            }
             if pressed && matches!(ev.logical_key, WKey::Named(NamedKey::Escape)) {
+                if self.dismiss_start_preview() || self.dismiss_appearance() || self.dismiss_font_picker() {
+                    self.page_menu_keys.insert(ev.physical_key);
+                    return;
+                }
+                if self.studio.icon_menu.is_some() {
+                    self.page_menu_keys.insert(ev.physical_key);
+                    self.dismiss_icon_menu();
+                    return;
+                }
                 // A held key that closes Settings cannot also answer the
                 // newly revealed page's question or close another surface.
                 self.page_menu_keys.insert(ev.physical_key);
@@ -9014,7 +8827,7 @@ impl App {
         if !cfg!(target_os = "macos") && pressed && ctrl && !alt && !sup
             && self.behavior.then == crate::settings::Then::Palette
             && matches!(code, Some(KeyCode::KeyT) | Some(KeyCode::KeyK)) {
-            return self.open_palette(PaletteMode::Go);
+            return self.open_start_page(false);
         }
         // A browser's Ctrl+T, wherever it cannot be a shell's (readline
         // transposes with it): on a page, the prompt, an editor, settings.
@@ -9539,7 +9352,8 @@ impl App {
     /// active one (stacks unfold only while one of their members is active).
     pub(crate) fn row_visible(&self, i: usize) -> bool {
         let mut cur = i;
-        while let Some(pid) = self.tabs[cur].parent {
+        for _ in 0..64 {
+            let Some(pid) = self.tabs[cur].parent else { break };
             let Some(p) = self.tabs.iter().position(|t| t.id == pid) else { break };
             if self.collapsed.contains(&pid) {
                 return false;
@@ -9552,10 +9366,20 @@ impl App {
         self.tabs[i].parent.is_none() || self.stack_open(self.stack_root(i))
     }
 
+    pub(crate) fn branch_open(&self, i: usize) -> bool {
+        self.tabs.get(i).is_some_and(|tab| self.tabs.iter().enumerate().any(|(j, t)| {
+            t.parent == Some(tab.id) && !t.pinned && !t.hatch && t.peek.is_none() && self.row_visible(j)
+        }))
+    }
+
     /// Fold or unfold a node's subtree.
     pub(crate) fn toggle_fold(&mut self, i: usize) {
         let id = self.tabs[i].id;
-        if !self.collapsed.remove(&id) {
+        if !self.branch_open(i) {
+            self.collapsed.remove(&id);
+            // An inactive tree is implicitly folded. Its first click must open it.
+            if self.stack_root(self.active) != self.stack_root(i) { self.activate(i); }
+        } else {
             self.collapsed.insert(id);
             // Folding away the active tab lands on the fold.
             if self.subtree(i).contains(&self.active) {
@@ -9685,12 +9509,12 @@ impl App {
             format!("{n:02}")
         } else {
             // Letters down the branch: 01·b·a.
-            let mut chain: Vec<char> = Vec::new();
+            let mut chain = Vec::new();
             let mut cur = i;
             for _ in 0..8 {
                 let Some(pid) = tabs[cur].parent else { break };
                 let k = (0..tabs.len()).filter(|&j| tabs[j].parent == Some(pid)).position(|j| j == cur).unwrap_or(0);
-                chain.push((b'a' + (k % 26) as u8) as char);
+                chain.push(tab_index::child_mark(k));
                 match tabs.iter().position(|t| t.id == pid) {
                     Some(p) if p != cur => cur = p,
                     _ => break,
@@ -9700,7 +9524,7 @@ impl App {
             let mut s = format!("{n:02}");
             for c in chain {
                 s.push('·');
-                s.push(c);
+                s.push_str(&c);
             }
             s
         }
@@ -9998,10 +9822,12 @@ impl App {
         let docked_src = self.docked.as_ref().is_some_and(|d| self.tabs.get(prev).is_some_and(|t| t.id == d.src_tab));
         if leaving && prev != i && self.pip.is_none() && !together && !docked_src && self.behavior.pip_policy.leave_tab {
             if let Some(right) = self.playing_video(prev) {
-                self.request_pip(prev, right);
+                self.request_tab_departure_pip(prev, right);
             }
         }
         if prev != i {
+            // Select the playing pane for PiP before clearing fullscreen.
+            if leaving { self.end_page_presentation(); }
             // A late wheel reply must not fire when the tab next comes back.
             if let Some(old) = self.tabs.get_mut(prev) {
                 for pane in std::iter::once(&mut old.left).chain(old.right.as_mut()) {
@@ -10013,9 +9839,17 @@ impl App {
                 }
             }
             self.crumb_anim.replay(0.0, 1.0, self.motion.dur(base::CRUMB));
+            self.tint_anim.replay(0.0, 1.0, self.motion.dur(base::TINT));
             self.play_event("tab.switch");
         }
         self.active = i;
+        // A shortcut or history jump may target a child of a folded branch.
+        let mut parent = self.tabs[i].parent;
+        for _ in 0..64 {
+            let Some(id) = parent else { break };
+            self.collapsed.remove(&id);
+            parent = self.tabs.iter().find(|t| t.id == id).and_then(|t| t.parent);
+        }
         let tab = &mut self.tabs[i];
         for p in std::iter::once(&mut tab.left).chain(tab.right.as_mut()) {
             match p {
@@ -10519,10 +10353,7 @@ impl App {
         if !focused {
             self.pip_away_pending = self.behavior.pip_policy.leave_app.then(crate::clock::now);
         } else {
-            self.pip_away_pending = None;
-            // A queued automatic request must not arrive after focus returned.
-            self.pip_request = None;
-            if self.behavior.pip_policy.focus_app { self.close_pip(); }
+            self.cancel_departure_on_focus();
         }
         self.dirty = true;
     }
@@ -10650,6 +10481,7 @@ impl App {
         if self.page_menu_motion(x, y) { return; }
         if self.win_menu && self.side_hits.iter().any(|(r, h)| r.contains(x, y) && matches!(h, SideHit::Window | SideHit::WinFront(_) | SideHit::Rename | SideHit::NewWindow)) { return; }
         if self.settings_pane().is_some_and(|s| s.rect.contains(x, y)) && !(self.sidebar_visible() && self.sidebar_rect().contains(x, y)) {
+            if was != self.mouse && self.palette.is_none() { self.preview_icon_at(x, y); }
             if let Some(hit) = self.settings_drag { self.apply_setting(hit, x); }
             return;
         }
@@ -10717,9 +10549,9 @@ impl App {
                 None => self.pointer_reset = true,
             }
         }
-        if self.sidebar_visible() {
+        if self.sidebar_visible() && self.showing_tab_rows() {
             let g = self.sidebar_geometry();
-            let row = g.rows.iter().find(|&&(_, ry, rh)| self.sidebar_rect().contains(x, y) && y >= ry.max(g.top) && y < (ry + rh).min(g.foot_y)).map(|&(i, _, _)| i);
+            let row = g.tab_at(self.list_rect(), x, y);
             if row != self.hover_row {
                 self.hover_row = row;
                 self.dirty = true;
@@ -10973,6 +10805,7 @@ impl App {
         }
         // Right-click on NEW TAB fans out the kinds; on a row, the tab's menu.
         if pressed && button == MouseButton::Right && self.sidebar_visible() && self.sidebar_rect().contains(x, y) {
+            if !self.showing_tab_rows() { return; }
             if self.pins.rect.contains(x,y) {
                 let live=self.side_hits.iter().find_map(|(r,h)|match h {
                     SideHit::Pinned(crate::pins::Act::Open(k)) if r.contains(x,y)=>self.pins.items.get(*k).and_then(|p|self.pins.live.get(&p.id)).and_then(|id|self.tabs.iter().position(|t|&t.id==id)).map(|i|(i,r.bottom())),_=>None,
@@ -10986,7 +10819,7 @@ impl App {
                 return;
             }
             let g = self.sidebar_geometry();
-            if let Some(&(i, ry, rh)) = g.rows.iter().find(|&&(_, ry, rh)| y >= ry && y < ry + rh) {
+            if let Some(&(i, ry, rh)) = g.rows.iter().find(|&&(_, ry, rh)| g.clip(self.list_rect(), ry, rh).is_some_and(|r| r.contains(x, y))) {
                 self.close_menus();
                 self.tab_menu = Some((i, ry + rh));
                 self.tab_menu_anim.replay(0.0, 1.0, self.motion.dur(140.0));
@@ -11012,25 +10845,30 @@ impl App {
         }
         // Sidebar: pinned cells, tab rows, footer. Ctrl-click selects, Shift-click ranges.
         if pressed && button == MouseButton::Left && self.sidebar_visible() && self.sidebar_rect().contains(x, y) {
-            let sb = self.sidebar_rect();
+            let sb = self.list_rect();
             let g = self.sidebar_geometry();
             let pad = self.touch_pad();
-            if let Some(&(_, hit)) = self.side_hits.iter().rev().find(|(r, _)| crate::touch::grown(*r, pad).contains(x, y)) {
+            let exact = self.side_hits.iter().rev().find(|(r, _)| r.contains(x, y));
+            let target = exact.or_else(|| self.side_hits.iter().rev().find(|(r, hit)| {
+                !matches!(hit, SideHit::Fold(_) | SideHit::Close(_) | SideHit::Answer(..))
+                    && crate::touch::grown(*r, pad).contains(x, y)
+            }));
+            if let Some(&(_, hit)) = target {
                 if let SideHit::Pinned(crate::pins::Act::Open(k))=hit {self.pins.drag=Some((k,(x,y),false));}
                 else {self.side_action(hit, true);}
                 self.dirty = true;
                 return;
             }
-            if y > g.foot_y {
+            if y >= g.foot_y || !self.showing_tab_rows() || !self.list_rect().contains(x, y) {
                 return;
             }
             let space_row = self.side_header_h();
             let pinned_y = sb.y + space_row + self.pins_height();
             let hit = if !g.pinned.is_empty() && y >= pinned_y && y < pinned_y + g.pinned_h {
-                let k = if self.sidebar_icons(){((y-pinned_y)/self.px(32.0)) as usize}else{((x - sb.x) / (sb.w / g.pinned.len() as f32).floor()) as usize};
+                let k = if self.sidebar_icons(){((y-pinned_y)/self.compact_pin_h()) as usize}else{((x - sb.x) / (sb.w / g.pinned.len() as f32).floor()) as usize};
                 g.pinned.get(k).copied()
             } else {
-                g.rows.iter().find(|&&(_, ry, rh)| y >= ry.max(g.top) && y < (ry + rh).min(g.foot_y)).map(|&(i, _, _)| i)
+                g.tab_at(sb, x, y)
             };
             if let Some(i) = hit {
                 if self.mods.control_key() || self.mods.super_key() {
@@ -11453,6 +11291,7 @@ impl App {
             self.dirty = true;
             return;
         }
+        if self.terminal_trial_wheel(x, y, delta) { return; }
         if let Some(s) = self.settings_pane().filter(|s| s.rect.contains(x, y)) {
             let (at, max) = (s.scroll, self.settings_scroll_max);
             let value = self.glide(crate::scrolling::Glider::Settings(0), at, -dy_px, max);
@@ -12197,7 +12036,12 @@ impl App {
                     scene.layer(clip);
                     return;
                 }
-                self.draw_site_monogram(scene, &w.tab.shared.borrow().url, Rect::new(x, y, size, size), color);
+                let page = w.tab.shared.borrow();
+                if let Some(icon) = crate::tab_state::document_icon(&page.url) {
+                    self.fonts.draw_icon(scene, icon, size, x, y, color);
+                } else {
+                    self.draw_site_monogram(scene, &page.url, Rect::new(x, y, size, size), color);
+                }
             }
             Pane::Term(_) => {
                 self.fonts.draw_icon(scene, nus_render::text::icons::TERMINAL, size, x, y, color);

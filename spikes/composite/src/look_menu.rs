@@ -62,15 +62,15 @@ impl App {
             let thumb=grid_h*grid_h/(grid_h+self.look_scroll_max);
             scene.rect(Rect::new(r.right()-self.px(4.0),grid.y+(grid_h-thumb)*self.look_scroll/self.look_scroll_max,self.px(2.0),thumb),ink);
         }
-        let qy=grid.bottom()+self.px(8.0);let cell=(w-2.0*pad)/5.0;
-        for (i,(icon,q)) in [(icons::SHUFFLE,Quick::Shuffle),(icons::RELOAD,Quick::Rotate),(if self.theme.mode==nus_render::Mode::Ink {icons::SUN}else{icons::MOON},Quick::Flip),(icons::BRUSH,Quick::Texture),(icons::UNDO,Quick::Reset)].into_iter().enumerate() {
+        let qy=grid.bottom()+self.px(8.0);let cell=(w-2.0*pad)/4.0;
+        for (i,(icon,q)) in [(icons::SHUFFLE,Quick::Shuffle),(icons::RELOAD,Quick::Rotate),(if self.theme.mode==nus_render::Mode::Ink {icons::SUN}else{icons::MOON},Quick::Flip),(icons::UNDO,Quick::Reset)].into_iter().enumerate() {
             let hit=Rect::new(r.x+pad+i as f32*cell,qy,cell,self.px(22.0));
             self.icon_button(scene,icon,self.px(14.0),hit.x+(cell-self.px(14.0))/2.0,hit.y+self.px(3.0),ink,hit,hover_key("quick",i),IconMotion::Still);
             if self.look_menu {self.side_hits.push((hit,SideHit::LookQuick(q)));}
         }
         let config=Rect::new(r.x+pad,qy+self.px(25.0),w-2.0*pad,self.px(22.0));
         let style=Style{px:self.px(10.0),..self.label()};
-        let text=self.fit(style,"Choose themes in Settings",config.w);
+        let text=self.fit(style,"Choose pinned themes",config.w);
         self.fonts.draw(scene,style,config.x,config.y+self.px(13.0),&text);
         if self.look_menu {self.side_hits.push((config,SideHit::LookStudio));}
         scene.layer(outer);

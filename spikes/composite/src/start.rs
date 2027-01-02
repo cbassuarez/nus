@@ -609,9 +609,8 @@ impl App {
         }
     }
 
-    /// This window's tabs as a session, without writing it.
-    pub(crate) fn session_snapshot(&self) -> Session {
-        let saved = |p: &Pane| match p {
+    fn session_pane(&self, p: &Pane) -> Option<Saved> {
+        match p {
             Pane::Term(t) => Some(Saved::Shell { profile: self.profiles.get(t.profile).map(|p| p.name.clone()).unwrap_or_default() }),
             Pane::Web(w) => {
                 let s = w.tab.shared.borrow();
@@ -621,7 +620,18 @@ impl App {
             Pane::Ports(_) => Some(Saved::Ports),
             Pane::Downloads(_) => Some(Saved::Downloads),
             _ => None,
-        };
+        }
+    }
+
+    /// Count regular tabs eligible for the next quit snapshot without
+    /// copying terminal scrollback or inspecting the previous launch.
+    pub(crate) fn session_tab_count(&self) -> usize {
+        self.tabs.iter().filter(|t| !t.hatch && t.peek.is_none() && self.session_pane(&t.left).is_some()).count()
+    }
+
+    /// This window's tabs as a session, without writing it.
+    pub(crate) fn session_snapshot(&self) -> Session {
+        let saved = |p: &Pane| self.session_pane(p);
         // A shell's state: cwd, what is running, and its screen as text under
         // profile/session/, so restore can lay it down and offer the cut-off chip.
         let state = |p: &Pane, id: u64, side: &str| match p {

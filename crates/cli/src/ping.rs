@@ -97,7 +97,7 @@ impl Ticket {
             id: v["id"].as_u64()?,
             token: v["token"]
                 .as_str()
-                .filter(|s| !s.trim().is_empty())?
+                .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))?
                 .to_owned(),
         })
     }
@@ -230,7 +230,10 @@ fn submit(job: Job<'_>) -> Result<u8, Failure> {
         body["session"] = json!(scope());
     }
     let reply = rpc(body)?;
-    let ticket = Ticket::new(&reply).ok_or(INVALID)?;
+    let ticket = Ticket::new(&reply).ok_or((
+        1,
+        "invalid job ticket. Update and restart the running nus app",
+    ))?;
     let result = match (job.action, reply["state"].as_str()) {
         ("send", Some("sent")) => return Ok(0),
         ("run", Some("running")) => Ok(()),
@@ -355,8 +358,10 @@ mod tests {
     #[test]
     fn only_a_matching_live_approval_allows_execution() {
         assert!(Ticket::new(&json!({"id":1,"token":""})).is_none());
-        assert!(Ticket::new(&json!({"token":"t"})).is_none());
-        let ticket = Ticket::new(&json!({"id":1,"token":"t"})).unwrap();
+        assert!(Ticket::new(&json!({"id":1,"token":"[!SECRET!]"})).is_none());
+        assert!(Ticket::new(&json!({"id":1,"token":"z".repeat(64)})).is_none());
+        assert!(Ticket::new(&json!({"token":"af".repeat(32)})).is_none());
+        let ticket = Ticket::new(&json!({"id":1,"token":"af".repeat(32)})).unwrap();
         let limit = Duration::from_secs(1);
         let check = |v| ticket.decision(&v, Duration::ZERO, limit);
         assert_eq!(check(json!({"state":"waiting"})), Ok(false));

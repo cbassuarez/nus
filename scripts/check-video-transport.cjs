@@ -98,6 +98,7 @@ child.frameElement=outer;grandchild.frameElement=inner;
 const nested=video({ownerDocument:{defaultView:grandchild},videoWidth:200,videoHeight:100,
   getBoundingClientRect:()=>({left:10,top:5,width:200,height:100})});
 inner.contentDocument={querySelectorAll:()=>[nested]};outer.contentDocument={querySelectorAll:()=>[inner]};
+inner.ownerDocument=outer.contentDocument;outer.ownerDocument=context.document;
 videos=[outer];transport.report();report=reports.at(-1).v;
 assert.equal(transport.selectedVideo(),nested);assert.deepEqual([report.x,report.y,report.w,report.h,report.vw,report.vh],[142,77,200,100,960,540]);
 transport.seek(7);assert.equal(nested.currentTime,37,'main-world command reaches selected nested video');
@@ -118,6 +119,28 @@ v=video({ownerDocument:{defaultView:{top,parent:top,frameElement:null}},paused:f
 assert.equal(reports.at(-1).v,null,'unknown frame offset never crops unrelated top-page pixels');
 assert.equal(reports.at(-1).playing,true);assert.equal(reports.at(-1).drm,true,'unmapped crop still reports protection and playback');
 console.log('PASS nested frames: same-origin discovery, command target, composed crop geometry, detach and cross-origin boundary');
+
+{
+  const movie=video({paused:true}), preview=video({paused:false,muted:true});
+  nested.getBoundingClientRect=()=>({left:10,top:5,width:200,height:100});
+  nested.paused=false;
+  videos=[movie,preview,outer];
+  context.document.fullscreenElement={contains:el=>el===movie};
+  listeners.fullscreenchange();
+  assert.equal(transport.selectedVideo(),movie,'a paused fullscreen movie outranks playing previews and frames');
+  assert.equal(reports.at(-1).v.paused,true);
+  assert.equal(reports.at(-1).playing,true,'the full document still reports playback');
+  context.document.fullscreenElement={contains:el=>el===outer};
+  listeners.fullscreenchange();
+  assert.equal(transport.selectedVideo(),nested,'a fullscreen frame keeps its own video');
+  context.document.fullscreenElement={contains:()=>false};
+  listeners.fullscreenchange();
+  assert.equal(reports.at(-1).v,null,'fullscreen without a video cannot float a background preview');
+  context.document.fullscreenElement=null;
+  listeners.fullscreenchange();
+  assert.equal(transport.selectedVideo(),preview,'ordinary selection resumes on exit');
+  console.log('PASS fullscreen selection: current player, paused movie, iframe, unrelated content and return');
+}
 
 // Automatic PiP eligibility excludes silent preview rollers; manual PiP still
 // uses the same selected video and transport.

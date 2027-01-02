@@ -1,0 +1,86 @@
+# Exercise the local draft in an isolated profile. Neither accepting a
+# completion nor previewing it may create a shell or change preferences.
+wait 300
+settingsat 5
+wait 350
+assertpane settings
+assertchoice Terminal(Group(Typing))
+settingsbounds
+shot typing
+marklook
+settingclick Terminal(Prompt(Focus))
+wait 150
+key tab
+wait 180
+settinghover Terminal(Prompt(Choice(1)))
+key esc
+wait 120
+assertpane settings
+key tab
+wait 150
+key down
+wait 120
+settingsbounds
+shot choices
+key enter
+wait 150
+settinghover Terminal(Prompt(Run))
+shot inserted
+key enter
+wait 180
+shot result
+settingclick Terminal(Prompt(Reset))
+wait 150
+key ctrl+f
+wait 150
+assertpane settings
+key enter
+wait 200
+shot accepted
+assertlookunchanged
+assertnoshells
+
+# Search for a gated preference. It should reveal the integration switch
+# without changing either setting. Reopening the gate retains the choice.
+settingseek Predict(false)
+settingclick Predict(false)
+wait 200
+assertchoice Predict(false)
+settingclick Terminal(Group(Typing))
+wait 180
+settingseek ShellInt(false)
+settingclick ShellInt(false)
+wait 200
+assertchoice ShellInt(false)
+shot plain
+settingclick Terminal(Group(History))
+wait 200
+palette settings inline suggestions
+assertsearch suggestions
+enter
+wait 300
+assertrevealed
+assertchoice Terminal(Group(Typing))
+assertchoice ShellInt(false)
+settinghover ShellInt(true)
+shot revealed
+settingclick ShellInt(true)
+wait 200
+assertchoice Predict(false)
+
+# The formatter example is separate and saving its example has no side effects.
+settingseek FormatOnSave(false)
+settingclick FormatOnSave(false)
+wait 200
+assertchoice FormatOnSave(false)
+marklook
+settingclick Terminal(Prompt(Save))
+wait 150
+settingsbounds
+shot editor
+settingclick Terminal(Prompt(Back))
+wait 160
+assertlookunchanged
+assertpane settings
+asserttabs 1
+assertnoshells

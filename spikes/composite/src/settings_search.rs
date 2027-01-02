@@ -29,17 +29,35 @@ fn aliases(title:&str)->String {
     let title=title.to_lowercase();
     let mut out=String::new();
     for (terms,synonyms) in [
+        ("agent sounds","app sounds resonance mute silence audio agent activity alerts notifications marimba bells"),
         ("recovery","rollback downgrade previous version restore"),
         ("support details","diagnostics version compatibility report"),
         ("location","place latitude longitude timezone privacy gps city"),
         ("font","typeface typography lettering family"),("weight","font bold regular medium thickness"),
-        ("radius","rounded rounding corners carapace window"),("footer","theme switcher picker slots grid favorites favourites"),
-        ("material","carapace frame surface ink blot enamel interference seam corners overprint edge light"),
+        ("radius","rounded rounding corners carapace window"),("pinned themes","footer theme switcher picker slots grid favorites favourites pins shortcuts"),
+        ("material","carapace frame surface dither ordered dots scatter pixel size density coverage spread fade enamel open corners glass fluted fluting"),
         ("reaction","carapace activity animation movement intensity still subtle expressive"),
         ("respond to","carapace activity response sources work loading completion attention typing media"),
-        ("texture","grain noise surface carapace"),("frame","carapace band stroke perimeter border"),
+        ("fade to desktop","dither spread distance falloff"),("core width","frame dither thickness"),("core coverage","dither edge density"),
+        ("frame","carapace band stroke perimeter border"),
         ("start page","new tab cmd t ctrl t launch default homepage"),("home address","homepage url website"),
+        ("terminal or browser","empty prompt return recent items browser first shells"),
+        ("window at launch","placement position size"),("launch animation","intro logo splash"),
+        ("animation duration","hold logo splash seconds"),("session picker","orrery atlas require selection"),
+        ("links from other apps","outside external link little window"),
         ("new window","cmd n ctrl n launch"),("reduce motion","animation accessibility movement"),
+        ("inline suggestions","command prediction predict ghost autocomplete tab"),
+        ("syntax highlighting","command colors command line"),
+        ("completions & diagnostics","language server prompt lsp"),
+        ("manage shells","hide custom profile add edit rescan shells.json"),
+        ("command lamps","blocks status markers"),("shell integration","hooks auto"),
+        ("label remote panes","guarded places ssh edges"),
+        ("program clipboard access","osc52 osc 52 permission read write"),
+        ("command journal","history log remember commands"),
+        ("keep journal entries","history retention days"),("interrupted","cut off restore restart run again"),
+        ("keep running jobs","keep alive hold quit restart"),
+        ("minimum contrast","program colors wcag grade"),("shell color requests","osc 10 11"),
+        ("lines per wheel tick","mouse distance scroll"),
         ("replay","recording history timeline"),("phone","mobile remote access privacy"),
         ("copy selected","clipboard selection"),("clipboard","copy paste"),
         ("close","exit quit confirmation"),("sidebar","navigation side bar"),
@@ -55,7 +73,18 @@ fn rank(query:&str,title:&str,body:&str,context:&str)->Option<i32> {
     let mut qs=words(query);
     if qs.len()>1 {qs.retain(|q|!matches!(q.as_str(),"the"|"my"|"your"|"a"|"an"|"do"|"how"|"i"|"to"|"for"|"set"|"change"|"where"|"can"|"is"));}
     if qs.is_empty() {return Some(0);}
-    let label=words(title);let detail=words(body);let alias=words(&aliases(title));let context=words(context);
+    let label=words(title);let detail=words(body);let mut alias=words(&aliases(title));
+    if context.ends_with(LOOK_TABS[LOOK_CURSOR]) {
+        alias.extend(words("terminal caret"));
+        alias.extend(words(match title {
+            "Thickness" => "weight bar underline",
+            "Movement" => "motion",
+            "Shape" => "automatic shell",
+            "When inactive" => "unfocused",
+            _ => "",
+        }));
+    }
+    let context=words(context);
     let mut total=0;
     for q in &qs {
         let score=label.iter().map(|w|token_score(q,w)).max().unwrap_or(0)
@@ -71,13 +100,18 @@ fn rank(query:&str,title:&str,body:&str,context:&str)->Option<i32> {
 
 fn contents(control:&Control)->String {
     match control {
-        Control::Mercury => "Claim replay silver liquid metal app icon early edition".into(),
+        Control::AppIcons => {
+            let mut words = String::from("Standard app icon n Newsreader Plex Italic Silkscreen Bungee Rubik Mono design submit icon kit");
+            if crate::mercury::earned() { words.push_str(" Mercury replay silver liquid metal early edition"); }
+            words
+        },
         Control::Info(s)|Control::Help(s)|Control::Slider(_,_,s)=>s.clone(),
+        Control::Cue(_,_,note)=>format!("Resonance agent audio preview play mute {note}"),
         Control::Choice(v)|Control::Strip(v)=>v.iter().map(|v|v.0.as_str()).collect::<Vec<_>>().join(" "),
         Control::Pics(v)=>v.iter().map(|v|format!("{} {}",v.0,v.1)).collect::<Vec<_>>().join(" "),
         Control::Actions(v)=>v.iter().map(|v|format!("{} {}",v.0,v.1)).collect::<Vec<_>>().join(" "),
         Control::Tokens(v,_)=>v.iter().map(|v|v.0.as_str()).collect::<Vec<_>>().join(" "),
-        Control::Cards(v)=>v.iter().map(|v|v.name.as_str()).collect::<Vec<_>>().join(" "),
+        Control::Cards(v)=>v.iter().map(|v|v.theme.name.as_str()).collect::<Vec<_>>().join(" "),
         Control::Buttons(v)=>v.iter().map(|v|v.0.as_str()).collect::<Vec<_>>().join(" "),
         Control::Art(v)=>v.iter().map(|v|format!("{} {}",v.1,v.2)).collect::<Vec<_>>().join(" "),
         Control::Keys(keys,note)=>format!("{} {}",keys.join(" "),note),
@@ -100,9 +134,8 @@ impl App {
                     if matches!(control,Control::Caption|Control::Section) {continue;}
                     if matches!(control,Control::Strip(items) if items.iter().any(|(_,h,_)|matches!(h,Hit::LookTab(_)))) {continue;}
                     let body=contents(control);
-                    let title = if matches!(control, Control::Choice(items) if items.iter().any(|(_,h,_)| matches!(h,Hit::ThemeTarget(_)))) {
-                        "THEMES · LIGHT, DARK & FOOTER"
-                    } else {title.as_str()};
+                    let body = if section==SEC_TERMINAL {format!("{title} {body}")} else {body};
+                    let title = if section==SEC_TERMINAL {terminal::search_title(control).unwrap_or(title.as_str())} else if matches!(control, Control::Cards(_)) { "THEMES" } else { title.as_str() };
                     let title=if title.is_empty() {
                         if matches!(control,Control::Info(_)|Control::Help(_)) {continue;}
                         body.split_whitespace().take(6).collect::<Vec<_>>().join(" ")
@@ -129,8 +162,27 @@ impl App {
 #[cfg(test)] mod tests {
     use super::*;
     #[test] fn matches_user_language_and_typing_errors() {
-        for (query,title,context) in [("locatoin","Your location","Startup"),("new tab","Start page","Startup"),("rounded corners","Radius","Look"),("theme favorites","Footer theme slots","Look"),("bold interface","Interface weight","Look"),("font wieght","Terminal weight","Font") ,("side bar","Sidebar","Layout")] {
+        for (query,title,context) in [("locatoin","Your location","Startup"),("new tab","Start page","Startup"),("rounded corners","Radius","Look"),("theme favorites","Pinned themes","Look"),("bold interface","Interface weight","Look"),("font wieght","Terminal weight","Font") ,("side bar","Sidebar","Layout")] {
             assert!(rank(query,title,"",context).is_some(),"{query} → {title}");
+        }
+    }
+    #[test] fn resonance_search_finds_master_and_per_event_controls() {
+        for query in ["app sounds", "resonance", "mute agents"] {
+            assert!(rank(query, "AGENT SOUNDS", "agents", "SOUND").is_some(), "{query}");
+        }
+        let detail = contents(&Control::Cue(0, false, "First command per turn".into()));
+        assert!(rank("preview command", "Command ran", &detail, "SOUND").is_some());
+        assert!(rank("mute first command", "Command ran", &detail, "SOUND").is_some());
+    }
+    #[test] fn pinned_themes_keep_the_gallery_search_terms() {
+        for query in ["pinned", "pins", "footer", "theme favourites", "footer theme shortcuts"] {
+            assert!(rank(query, "PINNED THEMES", "", "LOOK · THEMES").is_some(), "{query}");
+        }
+        assert!(rank("theme favorites", "FOOTER", "", "SIDEBAR").is_none());
+    }
+    #[test] fn cursor_studio_keeps_previous_search_terms() {
+        for (query,title) in [("cursor weight","Thickness"),("terminal motion","Movement"),("caret blink","Blink"),("automatic","Shape"),("unfocused","When inactive")] {
+            assert!(rank(query,title,"","LOOK · CURSOR").is_some(), "{query} → {title}");
         }
     }
     #[test] fn exact_labels_win_and_unrelated_words_do_not_leak() {
@@ -140,7 +192,7 @@ impl App {
         assert!(rank("on","Location","Latitude longitude","Startup").is_none());
     }
     #[test] fn carapace_controls_match_material_and_activity_language() {
-        for (query,title) in [("ink blot","Material"),("grain","Texture"),("activity intensity","Reaction"),("typing response","Respond to"),("perimeter","Frame")] {
+        for (query,title) in [("dither","Material"),("glass","Material"),("dither spread","Fade to Desktop"),("edge coverage","Core Coverage"),("activity intensity","Reaction"),("typing response","Respond to"),("perimeter","Frame")] {
             assert!(rank(query,title,"", "Look · Surface").is_some(), "{query} → {title}");
         }
     }

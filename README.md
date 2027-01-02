@@ -114,7 +114,7 @@ macOS app in the Blueprint theme. Click any screenshot for its original pixels.
 
 ## Status
 
-[Download the latest stable release](https://github.com/cbassuarez/nus/releases/latest) or read [what changed in 0.0.4](docs/releases/v0.0.4.md).
+[Download the latest stable release](https://github.com/cbassuarez/nus/releases/latest) or read [what changed in 0.0.5](docs/releases/v0.0.5.md).
 
 | Platform | Target | Stable installation |
 | --- | --- | --- |

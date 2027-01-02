@@ -1086,7 +1086,7 @@ dependencies = [
 
 [[package]]
 name = "composite"
-version = "0.0.4"
+version = "0.0.5"
 dependencies = [
  "accesskit",
  "accesskit_winit",
@@ -1119,6 +1119,7 @@ dependencies = [
  "png 0.17.16",
  "psl",
  "pulldown-cmark",
+ "qrcode",
  "rcgen",
  "regex",
  "rfd",
@@ -3164,7 +3165,7 @@ dependencies = [
 
 [[package]]
 name = "nus-astro"
-version = "0.0.4"
+version = "0.0.5"
 dependencies = [
  "libc",
  "windows-sys 0.61.2",
@@ -3172,7 +3173,7 @@ dependencies = [
 
 [[package]]
 name = "nus-compat"
-version = "0.0.4"
+version = "0.0.5"
 dependencies = [
  "libc",
  "semver",
@@ -3183,7 +3184,7 @@ dependencies = [
 
 [[package]]
 name = "nus-lsp"
-version = "0.0.4"
+version = "0.0.5"
 dependencies = [
  "anyhow",
  "lsp-types",
@@ -3196,7 +3197,7 @@ dependencies = [
 
 [[package]]
 name = "nus-pty"
-version = "0.0.4"
+version = "0.0.5"
 dependencies = [
  "anyhow",
  "libc",
@@ -3212,7 +3213,7 @@ dependencies = [
 
 [[package]]
 name = "nus-render"
-version = "0.0.4"
+version = "0.0.5"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -3230,7 +3231,7 @@ dependencies = [
 
 [[package]]
 name = "nus-sync"
-version = "0.0.4"
+version = "0.0.5"
 dependencies = [
  "anyhow",
  "bip39",
@@ -3250,7 +3251,7 @@ dependencies = [
 
 [[package]]
 name = "nus-vault"
-version = "0.0.4"
+version = "0.0.5"
 dependencies = [
  "chacha20poly1305",
  "getrandom 0.4.3",
@@ -3262,7 +3263,7 @@ dependencies = [
 
 [[package]]
 name = "nus-vt"
-version = "0.0.4"
+version = "0.0.5"
 dependencies = [
  "bitflags 2.13.2",
  "png 0.17.16",
@@ -4079,6 +4080,12 @@ name = "pxfm"
 version = "0.1.30"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d55d956fa96f5ec02be2e13af0e20391a5aa83d6a074e3ad368959d0fab299ea"
+
+[[package]]
+name = "qrcode"
+version = "0.14.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d68782463e408eb1e668cf6152704bd856c78c5b6417adaee3203d8f4c1fc9ec"
 
 [[package]]
 name = "quick-error"

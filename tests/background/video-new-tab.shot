@@ -1,0 +1,35 @@
+# Preserve the initial Home and a fullscreen video when opening a new tab.
+startpage prompt
+tab {fixture}/media.html
+awaitpage Background check
+wait 1300
+assertvideostate playing
+# A background-only app never received an initial foreground event.
+pipfocus on
+pipassert closed
+eval document.querySelector('input').onclick=()=>v.requestFullscreen();'ready'
+awaitreply ready
+pagepoint 60 40
+wait 1350
+assertautopip eligible
+key cmd+t
+wait 1050
+pipwindowed
+assertlayout tabs=3 active=2 left=home split=no
+activatetab 1
+wait 900
+assertvideostate playing
+eval document.fullscreenElement===null?'windowed':'fullscreen'
+awaitreply windowed
+# The same shortcut when Home and video share a tab.
+pane join 0
+wait 750
+assertlayout tabs=2 active=0 left=home right=web focus=right
+assertvideostate playing
+key cmd+t
+wait 750
+assertlayout tabs=3 left=home split=no
+activatetab 0
+wait 600
+assertlayout split=yes left=home right=web focus=right solo=no
+assertvideostate playing

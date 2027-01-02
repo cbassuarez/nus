@@ -27,8 +27,8 @@ impl App {
                 &serde_json::to_vec(&catalog).unwrap(),
             )
             .unwrap();
-        self.behavior.sync_folder = root.to_string_lossy().into_owned();
         self.behavior.sync_every_min = 0;
+        self.sync_destinations(Some(root.to_string_lossy().into_owned()), None).unwrap();
         self.apply_setting(crate::settings::Hit::SyncNotes(true), 0.);
     }
 

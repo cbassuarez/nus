@@ -31,7 +31,7 @@ pub enum Source {
     /// asked from and its site, and each row's pick, detail and icon. The
     /// page keeps its keys and clicks; the list takes only the arrows,
     /// Enter on a chosen row, and Escape.
-    Autofill { context: i64, origin: String, picks: Vec<crate::autofill::Pick>, details: Vec<String>, icons: Vec<(&'static str, &'static str)> },
+    Autofill { context: i64, token: i64, field_height: f32, origin: String, picks: Vec<crate::autofill::Pick>, details: Vec<String>, icons: Vec<(&'static str, &'static str)> },
 }
 
 /// The shell menu's rows.
@@ -278,14 +278,19 @@ impl App {
 
     /// The autofill list under a field, or the open one brought up to
     /// date as you type (no rise again).
-    pub(crate) fn open_autofill_menu(&mut self, tab: u64, right: bool, at: (f32, f32), context: i64, origin: String, rows: Vec<crate::autofill::Row>) {
+    pub(crate) fn open_autofill_menu(&mut self, tab: u64, right: bool, at: (f32, f32), field_height: f32, context: i64, token: i64, origin: String, rows: Vec<crate::autofill::Row>) {
         let items: Vec<model::Item> = rows.iter().enumerate().map(|(i, r)| (i as i32, r.label.clone(), true)).collect();
         let details = rows.iter().map(|r| r.detail.clone()).collect();
         let icons = rows.iter().map(|r| r.icon).collect();
         let picks = rows.into_iter().map(|r| r.pick).collect();
-        let source = Source::Autofill { context, origin, picks, details, icons };
+        let source = Source::Autofill { context, token, field_height, origin, picks, details, icons };
         if let Some(menu) = self.page_menu.as_mut().filter(|m| m.tab == tab && m.right == right && matches!(m.source, Source::Autofill { .. })) {
-            let keep = menu.selected.filter(|s| (*s as usize) < items.len() && menu.keyboard);
+            // A filtered list can put another account or an external action at the old index.
+            let keep = menu.selected.filter(|s| menu.keyboard && matches!((&menu.source, &source),
+                (Source::Autofill { context: a, token: i, picks: old, .. }, Source::Autofill { context: b, token: j, picks: new, .. })
+                    if a == b && i == j && old.get(*s as usize).is_some() && old.get(*s as usize) == new.get(*s as usize)));
+            menu.access_base = ACCESS_IDS.fetch_add(MAX_ITEMS as u64 + 1, Ordering::Relaxed);
+            menu.keyboard = keep.is_some();
             menu.items = items; menu.source = source; menu.at = at;
             menu.selected = keep; menu.hits.clear(); menu.scroll = 0.0;
             self.dirty = true;
@@ -449,9 +454,9 @@ impl App {
                     _ => {}
                 }
             },
-            Source::Autofill { context, origin, picks, .. } => {
+            Source::Autofill { context, token, origin, picks, .. } => {
                 if let Some(pick) = usize::try_from(id).ok().and_then(|i| picks.get(i)).cloned() {
-                    self.autofill_pick(menu.tab, menu.right, context, &origin, pick);
+                    self.autofill_pick(menu.tab, menu.right, context, token, &origin, pick);
                 }
             },
         }
@@ -524,7 +529,7 @@ impl App {
             // into the reader, terminal or page before its matching release.
             return ev.repeat && self.page_menu_keys.contains(&ev.physical_key);
         };
-        if ev.state != ElementState::Pressed { return true; }
+        if ev.state != ElementState::Pressed { return !matches!(menu.source, Source::Autofill { .. }); }
         if matches!(menu.source, Source::Autofill { .. }) {
             // The field keeps typing; the list takes only what moves in it.
             let mut close = false;
@@ -554,7 +559,8 @@ impl App {
 
     fn context_menu_owner_exists(&self) -> bool {
         let Some(menu) = &self.page_menu else { return false; };
-        self.tabs.get(self.active).filter(|t| t.id == menu.tab)
+        self.tabs.get(self.active).filter(|t| t.id == menu.tab
+            && (!matches!(menu.source, Source::Autofill { .. }) || (t.focus_right && t.right.is_some()) == menu.right))
             .and_then(|t| if menu.right { t.right.as_ref() } else { Some(&t.left) })
             .is_some_and(|pane| match &menu.source {
                 Source::Reading { .. } => matches!(pane, Pane::Home(h) if h.library),
@@ -562,7 +568,7 @@ impl App {
                 Source::Page(_) | Source::Media(_) => matches!(pane, Pane::Web(w) if w.reader.is_none()),
                 Source::Shell { .. } => matches!(pane, Pane::Term(_)),
                 Source::Autofill { context, origin, .. } => matches!(pane, Pane::Web(w) if w.reader.is_none()
-                    && w.tab.shared.borrow().contexts.get(context) == Some(origin)),
+                    && w.container != crate::containers::ASSISTANT && w.tab.shared.borrow().contexts.get(context) == Some(origin)),
             })
     }
 
@@ -689,7 +695,8 @@ impl App {
         }
         let x = if at.0.is_finite() { at.0.round() } else { margin }.clamp(margin, win_w - width - margin);
         let y = if at.1.is_finite() { at.1.round() } else { margin };
-        let y = if y + height > win_h - margin { y - height } else { y }.clamp(margin, win_h - height - margin);
+        let lift = match &menu.source { Source::Autofill { field_height, .. } => *field_height + px(4.0), _ => 0.0 };
+        let y = if y + height > win_h - margin { y - height - lift } else { y }.clamp(margin, win_h - height - margin);
         let panel = Rect::new(x, y, width, height);
         let shown = Rect::new(x, y, width, height * k.clamp(0.0, 1.0));
         let outer = scene.clip();

@@ -45,15 +45,27 @@ impl Rect {
 pub type Color = [f32; 4];
 
 /// Pigment and light confined to a carapace's border. Material identifiers are
-/// 1 ink pool, 2 enamel, 3 interference, 4 single seam, 5 open corners,
-/// 6 overprint, and 7 edge light. Grain is an independent, static finish.
+/// 1 dither, 2 enamel, 5 open corners and 7 glass. Other IDs are reserved.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CarapaceLook {
     pub material: u32,
     pub radius: f32,
     pub width: f32,
     pub signal: Color,
-    pub paper: Color,
+    /// Second pigment for glass. The primary
+    /// pigment's alpha applies to the entire frame.
+    pub secondary: Color,
+    /// Dither screen: 0 ordered, 1 clustered dots, 2 scatter.
+    pub dither_pattern: u32,
+    /// Screen cell size in physical pixels.
+    pub dither_size: f32,
+    /// Coverage of the primary pigment, from 0.05 to 0.95.
+    pub dither_density: f32,
+    /// Physical pixels between the full-density core and the desktop.
+    /// Coverage falls to zero at the outer edge. Zero disables the fade.
+    pub dither_spread: f32,
+    /// Zero for a smooth pane, one for deeply fluted glass.
+    pub glass_fluting: f32,
     /// Activity phase in turns. It has no effect when `energy` is zero.
     pub phase: f32,
     pub energy: f32,
@@ -62,10 +74,6 @@ pub struct CarapaceLook {
     pub progress: Option<f32>,
     pub attention: bool,
     pub band: bool,
-    /// Grain opacity, from zero to 0.3, masked by the material itself.
-    pub grain: f32,
-    /// Grain cell size in physical pixels.
-    pub grain_scale: f32,
 }
 
 impl Default for CarapaceLook {
@@ -75,14 +83,17 @@ impl Default for CarapaceLook {
             radius: 10.0,
             width: 6.0,
             signal: [0.21, 0.40, 0.46, 1.0],
-            paper: [0.95, 0.94, 0.91, 1.0],
+            secondary: [0.95, 0.94, 0.91, 1.0],
+            dither_pattern: 0,
+            dither_size: 1.0,
+            dither_density: 0.5,
+            dither_spread: 0.0,
+            glass_fluting: 0.0,
             phase: 0.0,
             energy: 0.0,
             progress: None,
             attention: false,
             band: false,
-            grain: 0.0,
-            grain_scale: 1.0,
         }
     }
 }
@@ -97,7 +108,7 @@ pub struct Instance {
     pub kind: u32,
     /// Second color, packed RGBA8 (kinds 3/4); 0 = none.
     pub color2: u32,
-    /// Gradient phase in turns (kinds 3/4); texture scale (kinds 6–10).
+    /// Gradient phase in turns (kinds 3/4).
     pub phase: f32,
     /// Kinds 3/4: gradient stops beyond two — bits 0–7 stop count (0 = the
     /// legacy two-colour diagonal), bits 8–17 angle in degrees, bit 18 loop
@@ -107,8 +118,8 @@ pub struct Instance {
 
 impl Instance {
     /// One material instance, preserving the ordinary 64-byte quad layout.
-    /// Both activity and grain are evaluated inside the material's coverage,
-    /// so holes, floating blots, and open spans remain genuinely transparent.
+    /// Activity is evaluated inside the material's coverage, so dither
+    /// holes and open spans remain genuinely transparent.
     pub fn carapace(r: Rect, look: CarapaceLook) -> Instance {
         let finite = |v: f32, fallback: f32| {
             if v.is_finite() {
@@ -120,11 +131,24 @@ impl Instance {
         let color = |c: Color| c.map(|v| finite(v, 0.0).clamp(0.0, 1.0));
         let short = finite(r.w.min(r.h), 0.0).max(0.0);
         let energy = finite(look.energy, 0.0).clamp(0.0, 1.0);
-        let grain = (finite(look.grain, 0.0).clamp(0.0, 0.3) * (255.0 / 0.3)).round() as u32;
-        let scale = (finite(look.grain_scale, 1.0).clamp(0.25, 256.0) * 64.0).round() as u32;
         let mut i = Self::rect(r, color(look.signal));
         i.kind = 22;
-        i.color2 = pack(color(look.paper));
+        // Dither uses one pigment, so its spare RGB bytes carry the whole
+        // screen definition. For glass the spare alpha stores the fluting.
+        i.color2 = match look.material {
+            1 => {
+                let cell = finite(look.dither_size, 1.0).round().clamp(1.0, 255.0) as u32;
+                let density = finite(look.dither_density, 0.5).clamp(0.05, 0.95);
+                cell | (look.dither_pattern.min(2) << 8)
+                    | (((density * 255.0).round() as u32) << 24)
+            }
+            7 => {
+                let mut secondary = color(look.secondary);
+                secondary[3] = finite(look.glass_fluting, 0.0).clamp(0.0, 1.0);
+                pack(secondary)
+            }
+            _ => 0,
+        };
         i.uv = [
             finite(look.radius, 0.0).clamp(0.0, short * 0.5),
             finite(look.width, 0.0).clamp(0.0, short * 0.5),
@@ -140,9 +164,13 @@ impl Instance {
         };
         i.extra = look.material.clamp(1, 7)
             | (u32::from(look.attention) << 4)
-            | (u32::from(look.band) << 5)
-            | (grain << 8)
-            | (scale << 16);
+            | (u32::from(look.band) << 5);
+        if look.material == 1 {
+            // Confine opposing fades to their own half, including on cards.
+            let limit = (short * 0.5 - i.uv[1]).min(65535.0);
+            let spread = finite(look.dither_spread, 0.0).clamp(0.0, limit);
+            i.extra |= ((spread * 64.0).round() as u32) << 8;
+        }
         i
     }
 
@@ -353,22 +381,6 @@ impl Instance {
 }
 
 impl Instance {
-    /// Grain overlay: speckles of `color` (its alpha = strength), `grain` px each.
-    pub fn grain(r: Rect, color: Color, grain: f32) -> Instance {
-        Instance {
-            pos: [r.x, r.y],
-            size: [r.w, r.h],
-            uv: [0.0; 4],
-            color,
-            kind: 6,
-            color2: 0,
-            phase: grain,
-            extra: 0,
-        }
-    }
-}
-
-impl Instance {
     /// Rounded stroke through up to four `stops`, running at `angle`
     /// degrees (0 = left→right, 90 = top→bottom); `looping` wraps the
     /// ramp so `phase` can drift it forever (aurora).
@@ -414,32 +426,6 @@ impl Instance {
         }
         let a = (angle.rem_euclid(360.0)) as u32;
         self.extra = n | (a << 8) | ((looping as u32) << 18);
-    }
-
-    /// Texture overlay: `kind` 6 grain, 7 stipple, 8 stitch, 9 linen,
-    /// 10 halftone; `color.a` is the strength, `scale` the pattern pitch,
-    /// `time` (seconds, 0 = still) animates it.
-    pub fn texture_kind(r: Rect, kind: u32, color: Color, scale: f32, time: f32) -> Instance {
-        let mut i = Instance::grain(r, color, scale);
-        i.kind = kind;
-        i.extra = (time * 1000.0) as u32;
-        i
-    }
-
-    /// A texture masked to a rounded stroke of `thickness` inside `r` — the
-    /// carapace's own shape.
-    pub fn texture_stroke(
-        r: Rect,
-        kind: u32,
-        color: Color,
-        scale: f32,
-        time: f32,
-        radius: f32,
-        thickness: f32,
-    ) -> Instance {
-        let mut i = Instance::texture_kind(r, kind, color, scale, time);
-        i.uv = [radius, thickness, 0.0, 0.0];
-        i
     }
 }
 
@@ -1095,6 +1081,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn quad_shader_validates() {
+        let source = include_str!("quad.wgsl");
+        let module = naga::front::wgsl::parse_str(source)
+            .unwrap_or_else(|e| panic!("{}", e.emit_to_string(source)));
+        naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::all(),
+        )
+        .validate(&module)
+        .unwrap_or_else(|e| panic!("{}", e.emit_to_string(source)));
+    }
+
+    #[test]
     fn carapace_still_ignores_clock_and_rejects_nonfinite_controls() {
         let r = Rect::new(4.0, 8.0, 300.0, 200.0);
         let still = Instance::carapace(
@@ -1115,8 +1114,10 @@ mod tests {
                 energy: f32::NAN,
                 phase: f32::INFINITY,
                 progress: Some(f32::NAN),
-                grain: f32::INFINITY,
-                grain_scale: f32::NAN,
+                dither_spread: f32::INFINITY,
+                dither_pattern: u32::MAX,
+                dither_size: f32::INFINITY,
+                dither_density: f32::NAN,
                 signal: [f32::NAN, -1.0, 3.0, 1.0],
                 ..Default::default()
             },
@@ -1126,6 +1127,19 @@ mod tests {
         assert!(invalid.phase.is_finite());
         assert_eq!(invalid.color, [0.0, 0.0, 1.0, 1.0]);
         assert_eq!(invalid.uv[3], -1.0);
+        assert_eq!((invalid.color2 >> 8) & 3, 2);
+        assert_eq!(invalid.color2 & 255, 1);
+        assert_eq!(invalid.color2 >> 24, 128);
+        assert_eq!(invalid.extra >> 8, 0);
+        let wide = Instance::carapace(
+            r,
+            CarapaceLook {
+                width: 2.0,
+                dither_spread: 500.0,
+                ..Default::default()
+            },
+        );
+        assert_eq!(wide.extra >> 8, 98 * 64);
     }
 
     #[test]

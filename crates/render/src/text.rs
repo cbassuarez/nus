@@ -429,10 +429,30 @@ impl FontSystem {
     }
 
     pub fn system_families(&self) -> Vec<(String, bool)> {
+        self.families(false)
+    }
+
+    /// Families the OS can resolve, excluding faces private to this renderer.
+    /// A family with both an installed and a private copy remains available.
+    pub fn installed_families(&self) -> Vec<(String, bool)> {
+        self.families(true)
+    }
+
+    fn families(&self, installed_only: bool) -> Vec<(String, bool)> {
         let database = self.database();
         let db = database.borrow();
         let mut families = std::collections::BTreeMap::new();
         for face in db.faces() {
+            if installed_only {
+                match &face.source {
+                    fontdb::Source::File(path) | fontdb::Source::SharedFile(path, _) => {
+                        if ADDED_FILES.with_borrow(|added| added.contains(path)) {
+                            continue;
+                        }
+                    }
+                    fontdb::Source::Binary(_) => continue,
+                }
+            }
             for (name, _) in &face.families {
                 families
                     .entry(name.clone())
@@ -1394,8 +1414,10 @@ mod own_font_tests {
         .unwrap();
         std::fs::write(dir.join("notes.txt"), "not a font").unwrap();
         let fonts = super::FontSystem::new();
+        let installed = fonts.installed_families();
         assert_eq!(fonts.add_font_dir(&dir), 1);
         assert_eq!(fonts.add_font_dir(&dir), 0);
+        assert_eq!(fonts.installed_families(), installed);
         assert!(fonts
             .system_families()
             .iter()

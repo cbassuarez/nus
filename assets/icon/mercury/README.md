@@ -1,18 +1,19 @@
 # Mercury
 
-`tidal.png` is the selected Tidal Mercury material study with the two orbital beads from Coalescing Mercury. Generated with the built-in image tool from the two approved references in `output/mercury-icon-options/`. The production asset has alpha transparency; the white cyclorama, shadows and star field belong to the claim modal, not the icon.
+`tidal.png` is the selected Tidal Mercury material study with the two orbital beads from Coalescing Mercury. Generated with the built-in image tool from the two approved references in `output/mercury-icon-options/`. The production asset has alpha transparency. The reveal modal adds the white cyclorama, shadows and star field.
 
-The native application embeds this artwork. **Settings → Look → App icon**
-owns the live preview and Claim/Replay action. Both it and the claim modal use
-continuous GPU reflection flow within the original alpha silhouette. Edges,
-open counters and the two beads retain their authored shape. Reflections travel
-along the stems and orbit; the icon does not wobble or breathe in size. The
-claim fade-in is unchanged. The global reduced-motion preference uses still art.
+The native application embeds this artwork. Eligible profiles can choose
+Mercury in **Settings → Look → App icon** or use **Watch reveal** to see
+the presentation. The modal uses continuous GPU reflection flow within the
+original alpha silhouette. Edges, open counters and the two beads retain
+their authored shape. Reflections travel along the stems and orbit. The
+global reduced-motion preference uses still art.
 
-On macOS, claim, replay and launch run the same construction loop over a
-snapshot of the currently displayed Dock icon. The previous icon remains
-underneath while the new silver shell flows into place; it retires smoothly
-only during the final 28% of the loop. Replaying also starts a fresh shell.
+On macOS, selecting Mercury or launching with it selected runs the
+construction loop over a snapshot of the currently displayed Dock icon.
+The previous icon remains underneath while the new silver shell flows into
+place and retires smoothly during the final 28% of the loop. Replaying with
+Mercury selected also starts a fresh shell.
 A mercury bead feeds a full-scale ink front through the connected
 metal of the actual n. Flow branches where strokes meet, follows the orbit,
 and collects the two detached beads last. Intermediate forms are successive

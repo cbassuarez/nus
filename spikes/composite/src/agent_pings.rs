@@ -1,6 +1,7 @@
 //! Local CLI jobs share Hatch's UI thread. No command lines are sent to NUS.
 //! The socket can ask and poll. Only the drawer can grant the window.
 use crate::hatch_work::{Item, Status, Target};
+use crate::sound::{Signal, Sound};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::{
@@ -10,6 +11,11 @@ use std::{
 
 const CAP: usize = 32;
 const LEASE: Duration = Duration::from_secs(30);
+
+// Disjoint from the even turn scopes in agent.rs.
+fn job_scope(id: u64) -> u64 {
+    (id << 1) | 1
+}
 
 #[derive(Clone, Copy, Debug, Serialize, Eq, PartialEq)]
 #[serde(rename_all = "lowercase")]
@@ -307,10 +313,34 @@ impl Queue {
             _ => Err("unknown ping action".into()),
         }
     }
+
+    // Observe committed transitions at dispatch. A job can finish between
+    // two drawer redraws, and a heartbeat can activate a previous grant.
+    fn dispatch(&mut self, args: &Value, now: Instant) -> Result<(Value, Option<(u64, Signal)>), String> {
+        let action = args["action"].as_str().unwrap_or("");
+        let waiting = action == "poll" && self.entries.iter().any(|e| {
+            e.ping.state == State::Waiting && Some(e.ping.id) == args["id"].as_u64()
+        });
+        let reply = self.handle(args, now)?;
+        let cue = reply["id"].as_u64().and_then(|id| {
+            let signal = match action {
+                "request" if !self.granted(id) => Signal::NeedsInput,
+                "poll" if waiting && reply["state"] == "allowed" => Signal::ControlGranted,
+                "exit" if args["code"].as_u64().is_some_and(|code| code != 0) => Signal::JobFailed,
+                _ => return None,
+            };
+            Some((job_scope(id), signal))
+        });
+        Ok((reply, cue))
+    }
 }
 thread_local! {static QUEUE:RefCell<Queue>=RefCell::new(Queue::default());}
-pub fn handle(args: &Value) -> Result<Value, String> {
-    QUEUE.with_borrow_mut(|q| q.handle(args, Instant::now()))
+pub fn handle(args: &Value, sound: &mut Sound) -> Result<Value, String> {
+    let (reply, cue) = QUEUE.with_borrow_mut(|q| q.dispatch(args, Instant::now()))?;
+    if let Some((scope, signal)) = cue {
+        sound.agent_event(scope, signal);
+    }
+    Ok(reply)
 }
 pub fn snapshot() -> Vec<Ping> {
     QUEUE.with_borrow_mut(|q| {
@@ -324,8 +354,14 @@ pub fn has_session(id: u64) -> bool {
 pub fn session_allowed(id: u64) -> bool {
     QUEUE.with_borrow(|q| q.grant_row(id))
 }
-pub fn allow_session(id: u64) -> bool {
-    QUEUE.with_borrow_mut(|q| q.allow_session(id, Instant::now()))
+pub fn allow(id: u64, session: bool, sound: &mut Sound) {
+    let granted = QUEUE.with_borrow_mut(|q| {
+        let now = Instant::now();
+        if session { q.allow_session(id, now) } else { q.decide(id, true, now) }
+    });
+    if granted {
+        sound.agent_event(job_scope(id), Signal::ControlGranted);
+    }
 }
 pub fn revoke_session(id: u64) -> bool {
     QUEUE.with_borrow_mut(|q| q.revoke(id))
@@ -333,8 +369,8 @@ pub fn revoke_session(id: u64) -> bool {
 pub fn can_allow() -> bool {
     QUEUE.with_borrow(|q| q.can_allow())
 }
-pub fn decide(id: u64, allow: bool) -> bool {
-    QUEUE.with_borrow_mut(|q| q.decide(id, allow, Instant::now()))
+pub fn decline(id: u64) -> bool {
+    QUEUE.with_borrow_mut(|q| q.decide(id, false, Instant::now()))
 }
 pub fn dismiss(id: u64) -> bool {
     QUEUE.with_borrow_mut(|q| {
@@ -357,6 +393,36 @@ mod tests {
             now,
         )
         .unwrap()
+    }
+    #[test]
+    fn sound_follows_requests_and_transitions_once() {
+        let mut q = Queue::default();
+        let now = Instant::now();
+        let request = json!({"action":"request","agent":"A","session":crate::remote::new_token(),"message":"Window"});
+        let (mut first, cue) = q.dispatch(&request, now).unwrap();
+        assert_eq!(cue, Some((job_scope(1), Signal::NeedsInput)));
+        first["action"] = json!("poll");
+        assert_eq!(q.dispatch(&first, now).unwrap().1, None);
+        assert!(q.allow_session(1, now));
+        assert_eq!(q.dispatch(&first, now).unwrap().1, None);
+        first["action"] = json!("exit");
+        first["code"] = json!(7);
+        assert_eq!(q.dispatch(&first, now).unwrap().1, Some((job_scope(1), Signal::JobFailed)));
+        assert!(q.dispatch(&first, now).is_err());
+        // A session already authorized needs no answer. Its first poll
+        // actually starts control, later ones only renew the lease.
+        let (mut next, cue) = q.dispatch(&request, now).unwrap();
+        assert_eq!(cue, None);
+        next["action"] = json!("poll");
+        assert_eq!(q.dispatch(&next, now).unwrap().1, Some((job_scope(2), Signal::ControlGranted)));
+        assert_eq!(q.dispatch(&next, now).unwrap().1, None);
+        next["action"] = json!("exit");
+        next["code"] = json!(0);
+        assert_eq!(q.dispatch(&next, now).unwrap().1, None);
+        for action in ["list", "send", "run"] {
+            let args = json!({"action":action, "agent":"A", "message":"Testing"});
+            assert_eq!(q.dispatch(&args, now).unwrap().1, None);
+        }
     }
     #[test]
     fn hatch_details_and_notices_follow_the_live_request() {
@@ -519,7 +585,7 @@ fn ping_cli_roundtrip() {
                 assert!(!marker.exists());
                 assert!(queue.decide(answer["id"].as_u64().unwrap(), allow, Instant::now()));
             }
-            req.reply.send(json!({"ok":true,"result":answer})).unwrap();
+            req.reply.send(req.success(answer)).unwrap();
         }
         assert_eq!(child.wait().unwrap().code(), Some(expected));
         assert_eq!(marker.exists(), allow);

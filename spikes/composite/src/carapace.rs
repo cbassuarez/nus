@@ -3,8 +3,9 @@ use std::collections::HashMap;
 use std::time::Instant;
 
 use crate::app::{App, Pane};
+use nus_render::{Color, Instance, Rect, Scene};
 use crate::carapace_activity::{Activity, ActivityInput};
-use crate::surface::{Material, Reaction, Shell, TextureKind, TextureOn};
+use crate::surface::{Material, Reaction, Shell};
 
 #[derive(Default)]
 struct Seen {
@@ -21,6 +22,8 @@ pub(crate) struct Carapace {
     pub typed: u64,
     /// NUS_SHOT's deterministic visual fixture; ordinary windows leave it empty.
     pub fixture: Option<ActivityInput>,
+    /// Only holding workspace preview can temporarily change the pane insets.
+    pub workspace_material: Option<Material>,
     completion: u64,
     seen: HashMap<(u64, bool), Seen>,
 }
@@ -96,16 +99,73 @@ impl App {
         }
     }
 
-    /// Used by the window, the settings proof, and the small PiP carapace.
-    pub(crate) fn carapace_look(&self, width: f32, radius: f32) -> nus_render::CarapaceLook {
-        let frame = self.carapace.activity.frame();
-        nus_render::CarapaceLook {
-            material: self.surface.material.render_id(), width, radius,
-            signal: self.surface.signal, paper: self.paper(),
-            phase: frame.phase, energy: frame.energy, progress: frame.progress,
-            attention: frame.attention, band: self.surface.shell == Shell::Band,
-            grain: if self.surface.texture_on == TextureOn::Carapace && self.surface.texture_kind == TextureKind::Grain { self.surface.texture } else { 0.0 },
-            grain_scale: self.px(self.surface.texture_scale).max(0.25),
+    /// Resolve the exact pigments used by a card or by the live window.
+    /// The implicit ramp follows Accent and Text until a stop is edited.
+    pub(crate) fn frame_colors(&self, material: Material) -> Vec<Color> {
+        if material.uses_pair() {
+            let mut pair = self.surface.ramp(self.theme.ink);
+            pair.truncate(2);
+            pair
+        } else if material == Material::Plain && matches!(self.surface.shell, Shell::Gradient | Shell::Aurora) {
+            self.surface.ramp(self.theme.ink)
+        } else {
+            vec![self.surface.signal]
         }
+    }
+
+    pub(crate) fn dither_fade_px(&self, material: Material) -> f32 {
+        if material == Material::Dither { self.px(self.surface.dither_spread) } else { 0.0 }
+    }
+
+    /// The dither falloff needs its own transparent margin beyond the core.
+    /// Hover leaves the control positions fixed. Holding Space and applying
+    /// the material show the actual workspace at its new size.
+    pub(crate) fn frame_extent_px(&self) -> f32 {
+        let material = self.carapace.workspace_material.unwrap_or(self.surface.material);
+        self.px(self.surface.shell_width) + self.dither_fade_px(material)
+    }
+
+    pub(crate) fn material_look(&self, material: Material, width: f32, radius: f32, spread: f32) -> nus_render::CarapaceLook {
+        let surface = &self.surface;
+        let frame = self.carapace.activity.frame();
+        let colors = self.frame_colors(material);
+        nus_render::CarapaceLook {
+            material: material.render_id(), width, radius, band: surface.shell == Shell::Band,
+            signal: colors[0], secondary: *colors.last().unwrap(),
+            glass_fluting: surface.glass_fluting,
+            dither_pattern: surface.dither_pattern.render_id(),
+            dither_size: self.px(surface.dither_size).max(1.0),
+            dither_density: surface.dither_density,
+            dither_spread: spread,
+            phase: frame.phase, energy: frame.energy, progress: frame.progress,
+            attention: frame.attention,
+        }
+    }
+
+    /// Cards and the real window use the same pigments, pattern and activity.
+    pub(crate) fn draw_frame(&self, scene: &mut Scene, rect: Rect, material: Material, width: f32, radius: f32, spread: f32) {
+        if material != Material::Plain {
+            scene.push(Instance::carapace(rect, self.material_look(material, width, radius, spread)));
+            return;
+        }
+
+        let surface = &self.surface;
+        let band = surface.shell == Shell::Band;
+        let colors = self.frame_colors(material);
+        let clip = scene.clip();
+        let aurora = surface.shell == Shell::Aurora;
+        let phase = if aurora { self.shell_phase } else { 0.0 };
+        let breath = 1.0 + surface.breath * 0.6 * (phase * std::f32::consts::TAU * 2.0).sin();
+        let width = (width * breath).max(1.0);
+        if band {
+            let top = Rect::new(rect.x, rect.y, rect.w, width);
+            scene.layer(Some(clip.map_or(top, |c| c.intersect(&top))));
+            scene.push(Instance::rounded(rect, radius, colors[0]));
+        } else if colors.len() == 1 {
+            scene.push(Instance::stroke(rect, radius, width, colors[0], None, 0.0));
+        } else {
+            scene.push(Instance::stroke_stops(rect, radius, width, &colors, surface.angle, phase, aurora));
+        }
+        if band { scene.layer(clip); }
     }
 }

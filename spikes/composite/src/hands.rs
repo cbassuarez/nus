@@ -65,6 +65,7 @@ pub struct Ask {
     pub what: Do,
     pub reply: Sender<Value>,
     pub since: Instant,
+    scope: u64,
     // Keep the decision bound to the document that prompted it.
     document: Option<Instant>,
     url: String,
@@ -206,7 +207,9 @@ impl App {
         };
         w.hands.hits.clear();
         w.hands.band = None;
-        w.hands.ask = Some(Ask { who, what, reply, document, url, since: crate::clock::now() });
+        let scope = crate::agent::activity_scope();
+        w.hands.ask = Some(Ask { who, what, reply, document, url, scope, since: crate::clock::now() });
+        self.sound.agent_event(scope, crate::sound::Signal::NeedsInput);
         self.band_anim.replay(0.0, 1.0, self.motion.dur(crate::anim::base::BAND));
         self.play_event("toggle");
         self.dirty = true;
@@ -305,6 +308,11 @@ impl App {
                     self.save_prefs();
                 }
                 let v = self.hands_do(tab, right, &ask.who, &ask.what);
+                // A one-time read shares data but never grants page control.
+                // Only a live, approved handoff reaches this branch.
+                if v["ok"] == true {
+                    self.sound.agent_event(ask.scope, crate::sound::Signal::ControlGranted);
+                }
                 let mut v = v; crate::secrets::scrub_json(&mut v);
                 let _ = ask.reply.send(v);
             }

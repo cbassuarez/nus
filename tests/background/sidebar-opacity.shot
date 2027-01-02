@@ -1,0 +1,70 @@
+# The sidebar should reveal the desktop, never the page underneath.
+windowsize 1200 800
+appearance paper
+radius 0
+sidebarwidth 268
+tab {fixture}/browser-idle.html
+awaitpage Idle fixture
+awaitpaint
+eval document.body.style.background='rgb(255,0,255)';true
+awaitreply true
+opacity 0.6 chrome
+hover 550 400
+wait 600
+shot pinned
+sidebaralpha pinned pinned 153
+
+# Collapse, then open with a real edge hover over an opaque page.
+sidebar
+hover 550 400
+wait 600
+hover 1 500
+wait 650
+shot left-magenta
+sidebaralpha left-magenta overlay 153
+eval document.body.style.background='rgb(0,255,0)';true
+awaitreply true
+wait 500
+shot left-green
+sidebaralpha left-green overlay 153 left-magenta
+opacity 0.6 panes
+wait 350
+shot panes
+sidebaralpha panes overlay 255
+opacity 0.6 window
+wait 350
+shot window
+sidebaralpha window overlay 153
+
+# Mirror the geometry and test the icon rail and download shelf too.
+opacity 0.6 chrome
+sidebarside right
+hover 550 400
+wait 550
+hover 1199 500
+wait 650
+shot right
+sidebaralpha right overlay 153
+compact
+wait 500
+shot compact
+sidebaralpha compact overlay 153
+compact
+fakedownload notes.zip 1000000
+fakeprogress 25
+wait 500
+peekassert shelf 1
+shot shelf
+sidebaralpha shelf overlay 153
+
+# A different surface, amount and side, with the sidebar pinned again.
+sidebarwidth 268
+appearance ink
+opacity 0.75 chrome
+tab {fixture}/viewer.md
+awaitpage viewer.md
+awaitpaint
+hover 550 400
+wait 600
+shot ink
+sidebaralpha ink pinned 191

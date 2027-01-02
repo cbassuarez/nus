@@ -17,6 +17,7 @@ def run(name, steps, reduced=False, reuse=False):
     profile.mkdir(parents=True, exist_ok=True)
     if not reuse:
         (profile / 'onboarded').write_text('skip')
+        (profile / 'mercury.json').write_text(json.dumps({'version': '0.0.3'}))
         (profile / 'me.json').write_text(json.dumps({'name': 'Review', 'face': 'Initial', 'created': '2026-09-22'}))
         (profile / 'settings.json').write_text(json.dumps({
             'window_rect': [70, 70, 1100, 900], 'motion': {'reduce': reduced},
@@ -42,9 +43,9 @@ def run(name, steps, reduced=False, reuse=False):
 
 try:
     profile = run('animated', 'vaultcheck\nheldvaultcheck\nmercuryclaim\nwait 1200\nshot mercury-arrival\nwait 2600\nshot mercury-earned\nmercurycheck\ncloseprofile\nmecard\nwait 500\nshot profile\ncloseprofile\nsettingsat 14\nwait 100\nshot updates\nupdateready\nwait 150\nshot update-ready-header\nupdateheaderclick\nwait 150\nsettingseek UpdateConfirm\nupdatewarningcheck\nwait 200\nshot interruption-warning')
-    claim = json.loads((profile / 'mercury.json').read_text())
+    receipt = json.loads((profile / 'mercury.json').read_text())
     run('animated', 'mercurycheck\nmecard\nwait 500\nshot profile-relaunch', reuse=True)
-    assert json.loads((profile / 'mercury.json').read_text()) == claim
+    assert json.loads((profile / 'mercury.json').read_text()) == receipt
     run('reduced', 'mercuryclaim\nwait 100\nshot mercury-reduced\nmercurycheck', reduced=True)
 finally:
     # These credentials belong only to this script's disposable profiles.
@@ -52,4 +53,4 @@ finally:
         subprocess.run(['/usr/bin/security', 'delete-generic-password', '-s',
                         'dev.nus.local-state.v1', '-a', marker.read_text()],
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
-print('Native claim persistence, reduced motion, update warning and vault checks passed.', flush=True)
+print('Native Mercury receipt persistence, reduced motion, update warning and vault checks passed.', flush=True)

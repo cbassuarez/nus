@@ -1,0 +1,24 @@
+tab {fixture}/media.html
+awaitpage Background check
+wait 1200
+assertvideostate playing
+assertautopip ineligible
+# A background-only app never received an initial foreground event.
+pipfocus on
+pipassert closed
+eval document.querySelector('input').onclick=()=>v.requestFullscreen();'ready'
+awaitreply ready
+pagepoint 60 40
+wait 1350
+assertautopip eligible
+pipdepart desktop
+pipassert closed
+pipdepart app
+wait 950
+pipassert open
+pipwindowed
+assertvideostate playing
+eval document.fullscreenElement===null?'windowed':'fullscreen'
+awaitreply windowed
+pipclose
+pipassert closed

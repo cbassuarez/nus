@@ -1,0 +1,108 @@
+# Workspace examples must be local. No clipboard, network, shell or profile
+# side effects are needed to try a request, a remote or a restored session.
+wait 300
+settingsat 5
+wait 300
+assertpane settings
+assertchoice Terminal(Group(Typing))
+settingsbounds
+marklook
+settingclick Terminal(Group(Shells))
+wait 200
+settingclick Terminal(Ssh)
+wait 160
+settingsbounds
+shot ssh
+settingclick Terminal(Manage)
+wait 200
+settingsbounds
+shot manager
+settingclick Terminal(Manage)
+wait 200
+settingclick Terminal(Shell(None))
+wait 160
+assertlookunchanged
+assertnoshells
+asserttabs 1
+settingclick Terminal(Group(Access))
+wait 200
+assertchoice Osc52(Write)
+settingclick Terminal(Access(Read))
+wait 180
+shot blocked
+settingclick Terminal(Access(Write))
+wait 180
+settingclick Terminal(Access(Select))
+wait 160
+settingclick Terminal(Access(Middle))
+wait 180
+settingclick Terminal(Access(Link))
+wait 180
+settingsbounds
+shot confirm
+settingclick Terminal(Access(Cancel))
+wait 180
+assertlookunchanged
+settingseek Osc52(Off)
+settingclick Osc52(Off)
+wait 200
+assertchoice Osc52(Off)
+settingclick Terminal(Group(History))
+wait 220
+settingclick Terminal(Restore(Quit))
+wait 180
+assertchoice Terminal(Restore(Quit))
+settingsbounds
+shot reconnect
+marklook
+settingclick Terminal(Restore(Lost))
+wait 160
+assertchoice Terminal(Restore(Lost))
+shot lost
+settingclick Terminal(Restore(Again))
+wait 200
+settingclick Terminal(Restore(Idle))
+wait 160
+assertchoice Terminal(Restore(Idle))
+assertlookunchanged
+settingseek JournalKeep(90)
+settingclick JournalKeep(90)
+wait 220
+settingseek Journal(false)
+settingclick Journal(false)
+wait 220
+assertchoice Journal(false)
+assertchoice Replay(Days7)
+shot journal-off
+palette settings journal retention
+assertsearch journal
+enter
+wait 280
+assertrevealed
+assertchoice Terminal(Group(History))
+assertchoice Journal(false)
+settingseek Journal(true)
+settingclick Journal(true)
+wait 250
+assertchoice JournalKeep(90)
+settingseek KeepAlive(Off)
+settingclick KeepAlive(Off)
+wait 200
+assertchoice KeepAlive(Off)
+settingseek CutOffMode(Off)
+settingclick CutOffMode(Off)
+wait 200
+assertchoice CutOffMode(Off)
+settingsbounds
+shot interrupted
+palette settings osc 52
+assertsearch clipboard
+enter
+wait 300
+assertrevealed
+assertchoice Terminal(Group(Access))
+assertchoice Osc52(Off)
+settingsbounds
+assertnoshells
+asserttabs 1
+searchcheck

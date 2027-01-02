@@ -1,7 +1,7 @@
-//! What's inside a tab, at a glance: the Ledger layout of a tab row.
+//! Location and activity in Index tab rows.
 //!
-//! A row has two lines and a cell. The title, then under it where the tab
-//! is (its folder and branch, its host, its site); and at the row's end a
+//! When there is room the second line shows where the tab
+//! is (its folder and branch, its host, its site). Both densities keep a
 //! cell of fixed width and place that says what the tab is doing now, so
 //! the eye reads the list's state down one column:
 //!
@@ -33,8 +33,6 @@ use std::time::Instant;
 
 /// The cell's width, logical px: one column for every row.
 pub const CELL_W: f32 = 58.0;
-/// The second line's height, logical px.
-pub const SUB_H: f32 = 13.0;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Cell {
@@ -143,6 +141,29 @@ pub fn short_dir(dir: &str, home: Option<&str>) -> String {
     format!("…/{}", parts[parts.len() - 2..].join("/"))
 }
 
+fn document_path(url: &str) -> Option<std::path::PathBuf> {
+    if !url.starts_with("file:") { return None; }
+    url::Url::parse(url).ok()?.to_file_path().ok()
+}
+
+/// Local documents have no host. Show their parent like an editor tab,
+/// without query strings or the repeated document name.
+fn document_folder(url: &str, home: Option<&str>) -> Option<String> {
+    let path = document_path(url)?;
+    Some(short_dir(&path.parent()?.to_string_lossy(), home))
+}
+
+/// Use the same formats as the native file viewer. Favicon and emoji win.
+pub(crate) fn document_icon(url: &str) -> Option<(&'static str, &'static str)> {
+    use crate::file_viewer::Kind;
+    Some(match Kind::of(&document_path(url)?)? {
+        Kind::Markdown => icons::BOOK_TEXT,
+        Kind::Csv => icons::TILES,
+        Kind::Json => icons::CODE,
+        Kind::Text => icons::TEXT_AA,
+    })
+}
+
 /// The second line, in parts the row draws in order.
 pub enum Bit {
     Text(String),
@@ -155,11 +176,6 @@ pub enum Bit {
 impl App {
     pub(crate) fn tab_state_on(&self) -> bool {
         self.behavior.tab_state
-    }
-
-    /// The second line's height for a row (0 when rows are one line).
-    pub(crate) fn sub_h(&self) -> f32 {
-        if self.tab_state_on() && !self.sidebar_icons() { self.px(SUB_H) } else { 0.0 }
     }
 
     fn pane_cell(&self, p: &Pane, tab_id: u64) -> Cell {
@@ -271,7 +287,11 @@ impl App {
                 match s.notices.latest.as_ref().filter(|_| s.notices.unseen > 0) {
                     Some(n) => bits.push(Bit::News(n.line())),
                     None if !host.is_empty() => bits.push(Bit::Text(host)),
-                    None => {}
+                    None => {
+                        if let Some(dir) = document_folder(&s.url, home.as_deref()) {
+                            bits.push(Bit::Text(dir));
+                        }
+                    }
                 }
             }
             Pane::Editor(e) => {
@@ -507,6 +527,19 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn document_details_only_show_the_containing_folder() {
+        assert_eq!(document_folder("https://example.org/work", None), None);
+        assert_eq!(document_icon("https://example.org/work.md"), None);
+        let path = std::env::temp_dir().join("Field notes").join("take.md");
+        let mut url = url::Url::from_file_path(&path).unwrap();
+        url.set_query(Some("preview=1"));
+        let home = std::env::temp_dir();
+        assert_eq!(document_icon(url.as_str()), Some(icons::BOOK_TEXT));
+        let folder = document_folder(url.as_str(), home.to_str()).unwrap();
+        assert!(folder.ends_with("Field notes"), "{folder}");
+    }
 
     #[test]
     fn the_ladder_puts_you_first() {

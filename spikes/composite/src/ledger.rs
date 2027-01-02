@@ -161,7 +161,10 @@ impl App {
                 scene.outline(r, self.px(m::HAIRLINE), ink);
                 let color = if first { self.on_fill(if hot { signal } else { ink }) } else { ink };
                 self.fonts.draw(scene, Style { color, ..strong }, r.x + self.px(8.0), r.y + bh / 2.0 + self.px(4.0), word);
-                self.side_hits.push((r, SideHit::Answer(i, answer)));
+                let hit = scene.clip().map_or(r, |clip| clip.intersect(&r));
+                if hit.w > 0.0 && hit.h > 0.0 {
+                    self.side_hits.push((hit, SideHit::Answer(i, answer)));
+                }
                 bx = r.right() + self.px(6.0);
             }
         }

@@ -37,8 +37,10 @@ def main():
               f'themeeditor {fixture}', 'wait 600', 'asserteditorready']
     for theme in ['carbon', 'indigo', 'folio', 'ledger']:
         steps += [f'theme {theme}', 'wait 200', f'shot work-{theme}']
-    steps += ['theme blueprint', 'looktab 0', 'wait 300', 'settingsbounds', 'shot theme-picker',
-              'looktab 3', 'wait 300', 'settingsbounds', 'shot theme-behavior',
+    steps += ['theme blueprint', 'looktab 0', 'wait 300', 'settingsbounds', 'assertlookcatalog', 'shot theme-picker',
+              'marklook', 'settingclick ThemeShortcut(3)', 'wait 250', 'asserttheme blueprint citron', 'assertlookunchanged',
+              'settingclick Appearance', 'wait 300', 'asserttheme blueprint', 'assertlookunchanged',
+              'settingsbounds', 'shot theme-behavior',
               'trafficsize 900 680', 'wait 300', 'settingsbounds', 'shot theme-behavior-narrow']
     shot = root / 'check.shot'
     shot.write_text('\n'.join(steps) + '\n')

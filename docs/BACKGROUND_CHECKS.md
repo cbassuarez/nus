@@ -28,6 +28,11 @@ Requests from a Codex thread share its thread identifier. For other tools, start
 
 This is coordination between trusted local tools. The reason describes the proposed work and does not enforce what a program can do. Request approval wraps the command after `--`. A request with no command releases its one-time grant immediately. Declined or failed requests do not launch commands. Timeout returns 124. Completed jobs return the child’s exit status.
 
+If the CLI reports an invalid job ticket while the drawer still shows a
+pending request, quit and reopen the updated NUS app. Older desktop builds
+could redact the ticket before the CLI started waiting. The abandoned row
+expires on its own. Submit the request again after restarting.
+
 ## Run trusted macOS checks without activation
 
 ```sh
@@ -37,6 +42,19 @@ python3 scripts/run-background.py --app dist/nus.app tests/background/pings.shot
 python3 scripts/run-background.py --first-run --app dist/nus.app tests/first-run/*.shot
 python3 scripts/run-background.py --first-run --app dist/nus.app --mode ink --size 420x520 tests/first-run/profile.shot
 ```
+
+`notes-reopen.shot` clicks Notes, presses Enter, edits the new note, then
+searches for it by tag and opens it again. `notes-history.shot` also checks
+revision recovery. Both use the disposable test vault.
+
+`autofill.shot` uses `{autofill}/autofill.html` for a disposable loopback
+origin. The runner serves only that page. Use synthetic accounts and
+addresses in this fixture. The check never opens the system Passwords app.
+
+`pip-fullscreen.shot` and `video-new-tab.shot` start with the main window
+logically focused. They use real page fullscreen and playback in the hidden
+app. The first supplies the destination of an app switch, so a manual check
+is still needed to confirm the macOS Space closes.
 
 Use `--first-run` for setup scripts. It leaves the disposable profile’s
 onboarding marker absent and allows normal arrival animation. Hatch

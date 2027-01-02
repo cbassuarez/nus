@@ -119,6 +119,31 @@ pub fn window_chord(ch: &str, shift: bool) -> Option<Command> {
     ITEMS.iter().filter(|i| WINDOW_CHORDS.contains(&i.command)).find(|i| i.key.is_some_and(|k| chord(k, ch, shift))).map(|i| i.command)
 }
 
+// A WKWebView in element fullscreen has its own key window. The AppKit
+// monitor cannot borrow the event loop's apps. Hold a weak reference and
+// recheck the actual window on key-down, including during Space transitions.
+#[cfg(target_os = "macos")]
+thread_local! {
+    static FULLSCREEN_PAGE: std::cell::RefCell<std::rc::Weak<std::cell::RefCell<crate::browser::Shared>>>
+        = const { std::cell::RefCell::new(std::rc::Weak::new()) };
+}
+
+#[cfg(target_os = "macos")]
+fn fullscreen_key_page(page: &crate::browser::SharedRef) -> bool {
+    page.try_borrow().is_ok_and(|p| p.native.as_ref().is_some_and(|n| n.owns_fullscreen_key_window()))
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn fullscreen_owner(apps: &[App]) -> Option<usize> {
+    apps.iter().position(|app| [false, true].into_iter().any(|right| {
+        let Some(web) = app.web_pane_ref(app.active, right) else { return false };
+        let page = &web.tab.shared;
+        if !fullscreen_key_page(page) { return false; }
+        FULLSCREEN_PAGE.with(|slot| slot.replace(std::rc::Rc::downgrade(page)));
+        true
+    }))
+}
+
 /// AppKit offers a ⌘ chord to the key window's views and the main menu
 /// before the window sees it, and on the way nus's window chords were
 /// lost: ⌘T and the rest worked from the menu bar only. A local monitor
@@ -138,7 +163,10 @@ pub fn watch_window_chords(proxy: winit::event_loop::EventLoopProxy<crate::UserE
             let ch = ev.charactersIgnoringModifiers().map(|s| s.to_string()).unwrap_or_default();
             if let Some(command) = window_chord(&ch, flags.contains(NSEventModifierFlags::Shift)) {
                 let ours = NSApplication::sharedApplication(mtm).keyWindow().is_some_and(|w| w.class().name().to_bytes().starts_with(b"Winit"));
-                if ours {
+                let player = !ours && command == Command::NewTab && FULLSCREEN_PAGE.with(|slot| {
+                    slot.borrow().upgrade().as_ref().is_some_and(fullscreen_key_page)
+                });
+                if ours || player {
                     let _ = proxy.send_event(crate::UserEvent::ApplicationCommand(command));
                     return std::ptr::null_mut();
                 }

@@ -75,45 +75,18 @@ fn fixture_url(url: &str, run: &str) -> bool {
                 && remote.path() == format!("/{github}")))
 }
 
-// An interrupted run can be followed by a different run in the same
-// disposable repo. Authenticate the exact prior seed before any write.
-fn preflight(git: &Git, run: &str) {
+// Each fresh run has its own key and repository. Joining an unrelated
+// encrypted profile must fail even for an otherwise valid synthetic fixture.
+fn preflight(git: &Git) {
     let refs = Command::new("git")
         .args(["ls-remote", "--refs", &git.remote])
         .output()
         .unwrap();
     assert!(refs.status.success(), "cannot reach the disposable repo");
-    if refs.stdout.is_empty() {
-        assert!(
-            env::var_os("NUS_GATE_RETRY").is_none(),
-            "retry requires a prior run"
-        );
-        return;
-    }
-    let previous =
-        env::var("NUS_GATE_RETRY").expect("nonempty repo requires explicit NUS_GATE_RETRY");
-    assert!(model::valid_id(&previous) && previous != run && previous[..8] == run[..8]);
-    git.before().unwrap();
-    let seed = seed(&previous).to_bytes();
-    let hash = sha256(&seed);
     assert!(
-        [1, 2].into_iter().any(|n| {
-            let prior = key(&previous, n);
-            Store::new(&git.work, &prior)
-                .read(&previous, &hash)
-                .unwrap()
-                .as_ref()
-                == Some(&seed)
-        }),
-        "the repo lacks the claimed synthetic fixture"
+        refs.stdout.is_empty(),
+        "start a new run in an empty disposable repository"
     );
-    for n in [1, 2] {
-        let fresh = key(run, n);
-        assert!(
-            Store::new(&git.work, &fresh).catalogs().unwrap().is_empty(),
-            "reuse requires a fresh run ID"
-        );
-    }
 }
 
 fn transport(dir: &Path, run: &str, initial: bool) -> (PathBuf, Box<dyn Carrier>) {
@@ -127,7 +100,7 @@ fn transport(dir: &Path, run: &str, initial: bool) -> (PathBuf, Box<dyn Carrier>
             let root = dir.join("clone");
             let git = Git::new(&url, &root);
             if initial {
-                preflight(&git, run);
+                preflight(&git);
             }
             (root, Box::new(git))
         }
@@ -340,10 +313,11 @@ fn independent_processes() {
     #[cfg(windows)]
     let dir = crate::notes_store::windows_path(&dir);
     let first = model::new_id().unwrap();
-    let retry = format!("{}{}", &first[..8], &model::new_id().unwrap()[8..]);
-    let bare = dir.join(format!("nus-notes-gate-{}.git", &first[..8]));
+    let retry = model::new_id().unwrap();
+    let repository = |run: &str| dir.join(format!("nus-gate-{run}.git"));
     for (git, run) in [(false, &first), (true, &first), (true, &retry)] {
-        if git && run == &first {
+        let bare = repository(run);
+        if git {
             assert!(Command::new("git")
                 .args(["init", "--bare", "--quiet"])
                 .arg(&bare)
@@ -360,13 +334,9 @@ fn independent_processes() {
                 .env("NUS_GATE_RUN", run)
                 .env("NUS_GATE_ROLE", role)
                 .env_remove("NUS_GATE_GIT")
-                .env_remove("NUS_GATE_RETRY")
                 .env_remove("NUS_GATE_FOLDER");
             if git {
                 cmd.env("NUS_GATE_GIT", &bare);
-                if run == &retry && role == "desk" {
-                    cmd.env("NUS_GATE_RETRY", &first);
-                }
             } else {
                 cmd.env("NUS_GATE_FOLDER", &dir);
             }
@@ -392,16 +362,32 @@ fn independent_processes() {
         assert_eq!(recovered, rotated.replace("rotated", "recovered"));
         assert!(recover.wait().unwrap().success());
     }
-    let retained = Git::new(bare.to_str().unwrap(), &dir.join("verify"));
-    retained.before().unwrap();
-    for run in [first, retry] {
-        let expected = seed(&run).to_bytes();
-        let rotated = key(&run, 2);
+    for (run, other) in [(&first, &retry), (&retry, &first)] {
+        let bare = repository(run);
+        let retained = Git::new(bare.to_str().unwrap(), &dir.join(format!("verify-{run}")));
+        retained.before().unwrap();
+        let head = || {
+            let output = Command::new("git")
+                .current_dir(&bare)
+                .args(["rev-parse", "HEAD"])
+                .output()
+                .unwrap();
+            assert!(output.status.success());
+            output.stdout
+        };
+        let before = head();
+        let sent = dir.join(format!("wrong-key-{run}"));
+        fs::create_dir(&sent).unwrap();
+        fs::write(sent.join("me.json"), b"{}").unwrap();
+        let wrong_key = key(other, 1);
+        let rejected = nus_sync::exchange(&sent, "unrelated", &wrong_key, false, &[&retained]);
+        assert!(!rejected.errors.is_empty() && rejected.pushed.is_empty());
+        assert!(retained.manifests(&wrong_key).is_empty());
+        assert_eq!(head(), before);
+        let expected = seed(run).to_bytes();
+        let rotated = key(run, 2);
         let store = Store::new(&retained.work, &rotated);
         assert!(!store.catalogs().unwrap().is_empty());
-        assert_eq!(
-            store.read(&run, &sha256(&expected)).unwrap(),
-            Some(expected)
-        );
+        assert_eq!(store.read(run, &sha256(&expected)).unwrap(), Some(expected));
     }
 }

@@ -36,7 +36,7 @@ fn slot(key: &[u8; KEY_LEN], label: &str) -> String {
 pub struct Store<'a> {
     root: &'a Path,
     key: &'a [u8; KEY_LEN],
-    namespace: PathBuf,
+    pub(super) namespace: PathBuf,
 }
 
 impl<'a> Store<'a> {

@@ -90,6 +90,8 @@ pub struct Shared {
     /// elsewhere, and transport must run in the selected player's world.
     pub(crate) video_frames: VideoFrames,
     pub next_msg: i32,
+    /// Defaults last overridden for this Chromium target, for precise resets.
+    pub(crate) web_fonts: Option<StdRc<crate::web_fonts::WebFonts>>,
     /// CDP target id of this page (for the DevTools frontend URL).
     pub target_id: Option<String>,
     pub target_msg: i32,
@@ -199,6 +201,8 @@ pub struct Shared {
     /// An address for another app (mailto:, zoommtg:, …) the page tried to
     /// open: not a page nus can show, so the app offers to hand it on.
     pub external: Option<String>,
+    /// Set by the client's container for both top-level pages and popups.
+    pub(crate) allow_form_helpers: bool,
     /// Makes the page for a window this page opens (`window.open`,
     /// `target=_blank`): its own client, so Chromium can keep the two
     /// joined (`window.opener`, `postMessage`, the popup closing itself).
@@ -220,6 +224,12 @@ pub struct Shared {
     /// A paint has arrived since the main document committed: the page
     /// shows something of its own (a woken page is shown from then).
     pub(crate) painted_committed: bool,
+    /// Start and most recent poll of this uninterrupted presentation.
+    /// Background loads can commit while external frames are paused.
+    pub(crate) presentation: Option<(std::time::Instant, std::time::Instant)>,
+    /// Only this transcript may be dismissed by a late view paint. A
+    /// renderer crash or a failed load may have replaced it in the meantime.
+    pub(crate) missing_frame: Option<String>,
     /// Made by Chromium for a popup, waiting for its browser.
     pub(crate) created_by_chromium: bool,
     /// The page called `window.print()`: there is no print dialog for a
@@ -327,27 +337,63 @@ impl Shared {
             .filter(|p| p.kind != crate::interstitial::Kind::Index))
     }
 
-    /// A load that's gone quiet. Nothing answered yet: say so over the page
-    /// and keep waiting, since slow servers and big uploads are not errors.
-    /// The document arrived but never drew: that is nus's failure. True
-    /// when the load should stop.
-    fn check_navigation_deadline(&mut self, now: std::time::Instant) -> bool {
+    /// The first watch after activation, or a break in the event loop,
+    /// grants a full visible deadline and asks Chromium for a fresh view.
+    fn present(&mut self, shown: bool, now: std::time::Instant) -> bool {
+        if !shown || self.suspended || self.native.is_some() || self.native_ask.is_some() {
+            self.presentation = None;
+            return false;
+        }
+        if let Some((_, last)) = &mut self.presentation {
+            if now.saturating_duration_since(*last) < std::time::Duration::from_secs(2) {
+                *last = now;
+                return false;
+            }
+        }
+        self.presentation = Some((now, now));
+        if let Some((_, at)) = &mut self.ping { *at = now; }
+        true
+    }
+
+    pub(crate) fn waking(&self) -> bool {
+        self.overlay.as_ref().is_some_and(|p| p.kind == crate::interstitial::Kind::Sleep && p.acts.is_empty())
+    }
+
+    /// A popup, progress change or title update is not a document frame.
+    /// A late frame should uncover the live document without reloading it.
+    fn view_painted(&mut self) {
+        if !self.committed { return; }
+        self.painted_committed = true;
+        if let Some(token) = self.missing_frame.take() {
+            if self.interstitial.as_ref().is_some_and(|p| p.token == token) {
+                self.interstitial = None;
+            }
+        }
+    }
+
+    /// Give a slow response and the first paint separate budgets. Background
+    /// time belongs to the network trace, never to the presentation timeout.
+    fn check_navigation_deadline(&mut self, now: std::time::Instant) {
+        let Some((shown_at, _)) = self.presentation else { return };
         if self.suspended || self.native.is_some() || self.native_ask.is_some()
             || self.download_waiting || self.download_only || self.dialog.is_some()
-            || self.interstitial.is_some() || self.overlay.is_some() || self.painted_committed { return false; }
-        let Some(at) = self.navigation_at else { return false };
-        let waited = now.saturating_duration_since(at);
-        if waited < std::time::Duration::from_secs(30) { return false; }
-        self.navigation_at = None;
+            || self.interstitial.is_some() || (self.overlay.is_some() && !self.waking())
+            || self.painted_committed { return; }
+        let Some(mut at) = self.navigation_at else { return };
+        if let Some(commit) = self.opened_at.filter(|_| self.committed) { at = at.max(commit); }
+        let waited = now.saturating_duration_since(at.max(shown_at));
+        if waited < std::time::Duration::from_secs(30) { return; }
         self.paints += 1;
         if !self.committed {
             self.overlay = Some(crate::interstitial::Page::slow(&self.url, waited));
-            return false;
+            return;
         }
-        self.interstitial = Some(crate::interstitial::Page::browser_failed(&self.url, "The document loaded but no frame was displayed. If this repeats, restart nus and check the graphics driver."));
-        self.loading = false;
-        self.progress = 1.0;
-        true
+        // Keep loading and receiving frames. Only an explicit Retry should
+        // navigate, since the page may already hold unsaved state.
+        self.overlay = None;
+        let page = crate::interstitial::Page::browser_failed(&self.url, "The document loaded but no frame was displayed. If this repeats, restart nus and check the graphics driver.");
+        self.missing_frame = Some(page.token.clone());
+        self.interstitial = Some(page);
     }
 
     /// A load Chromium dropped (a 204, Stay on this page, Stop): nothing came
@@ -451,7 +497,7 @@ impl Shared {
         if self.overlay.as_ref().is_some_and(|o|o.kind!=crate::interstitial::Kind::Sleep) {self.overlay=None;}
         self.failed_url=None;
         self.navigation_at=Some(crate::clock::now());
-        self.committed=false;self.painted_committed=false;
+        self.committed=false;self.painted_committed=false;self.missing_frame=None;
         self.ping=None;self.answered=None;
         self.ended=None;
         self.port_watch=None;self.loaded_in=None;self.opened_at=None;
@@ -609,7 +655,7 @@ wrap_load_handler! {
                 });
             }
         }
-        fn on_load_start(&self,_browser:Option<&mut Browser>,frame:Option<&mut Frame>,_transition_type:TransitionType) {
+        fn on_load_start(&self,browser:Option<&mut Browser>,frame:Option<&mut Frame>,_transition_type:TransitionType) {
             // A document of its own: this tab is more than a download.
             if let Some(frame)=frame.filter(|f|f.is_main()!=0) {
                 let url=CefString::from(&frame.url()).to_string();
@@ -631,6 +677,10 @@ wrap_load_handler! {
                 s.protected_video=false;
                 // CEF's blank backing document is not the native page's document.
                 if s.native.is_none() && s.native_ask.is_none() { s.reset_favicon(); }
+                drop(s);
+                if let Some(browser) = browser {
+                    crate::web_fonts::sync(browser, &self.shared, Some(&url));
+                }
             }
         }
         fn on_load_end(&self,_browser:Option<&mut Browser>,frame:Option<&mut Frame>,_status: ::std::os::raw::c_int) {
@@ -1569,14 +1619,14 @@ wrap_render_handler! {
                         // A <select> dropdown or similar widget, composited over the page.
                         s.select.bind = Some(bind);
                     } else {
+                        if s.bind.is_none() {
+                            tracing::info!("first paint +{}ms", s.created.elapsed().as_millis());
+                        }
                         s.bind = Some(bind);
-                        if s.committed { s.painted_committed = true; }
+                        s.view_painted();
                         let size = (texture.width(), texture.height());
                         if s.paint_size != size { tracing::info!("page paint {}x{} for view {:?} at {}x", size.0, size.1, s.size, s.scale); }
                         s.paint_size = size;
-                        if s.paints == 0 {
-                            tracing::info!("first paint +{}ms", s.created.elapsed().as_millis());
-                        }
                     }
                     s.paints += 1;
                 }
@@ -1626,7 +1676,7 @@ wrap_render_handler! {
             else {
                 s.bind = Some(bind);
                 s.paint_size = (width, height);
-                if s.committed { s.painted_committed = true; }
+                s.view_painted();
             }
             s.paints += 1;
             crate::browser_runtime::wake();
@@ -1966,7 +2016,8 @@ wrap_dev_tools_message_observer! {
                         let rect = p.get("rect").and_then(|r| r.as_array()).filter(|r| r.len() == 4);
                         let Some(rect) = rect.map(|r| [num(r.first()), num(r.get(1)), num(r.get(2)), num(r.get(3))]) else { return };
                         let kinds = p.get("kinds").and_then(|k| k.as_array()).map(|k| k.iter().take(32).filter_map(|x| x.as_str()).map(|x| x.chars().take(32).collect()).collect()).unwrap_or_default();
-                        crate::passwords::Report::Focus { origin, context, field: text("field"), kinds, rect, dpr: num(p.get("dpr")).clamp(0.25, 8.0), value: text("value").chars().take(64).collect() }
+                        let Some(token) = p.get("token").and_then(|n| n.as_i64()).filter(|n| *n > 0) else { return };
+                        crate::passwords::Report::Focus { origin, context, token, field: text("field"), kinds, rect, dpr: num(p.get("dpr")).clamp(0.25, 8.0), value: text("value").chars().take(64).collect() }
                     }
                     "filled" => {
                         let fields = payload.as_ref().and_then(|p| p.get("fields")).and_then(|f| f.as_object())
@@ -2816,6 +2867,7 @@ wrap_jsdialog_handler! {
 
 /// The handlers a page's browser answers to, all bound to its `Shared`.
 fn make_client(shared: &SharedRef, device: wgpu::Device, queue: wgpu::Queue, bind_texture: StdRc<dyn Fn(&wgpu::Texture) -> Arc<wgpu::BindGroup>>, container: &str) -> Client {
+    shared.borrow_mut().allow_form_helpers = !crate::private::enabled() && container != crate::containers::ASSISTANT;
     let osr = Osr { shared: shared.clone(), device, queue, software: Default::default(), bind_texture };
     ClientBuilder::new(
         RenderBuilder::new(osr),
@@ -2992,6 +3044,7 @@ impl BrowserTab {
         let tab = BrowserTab { browser: Some(browser), shared, _observer: registration };
         tab.devtools("Runtime.enable", serde_json::json!({}));
         tab.devtools("Page.enable", serde_json::json!({}));
+        crate::web_fonts::attach(&tab);
         tab.devtools("Network.enable", serde_json::json!({}));
         tab.devtools("Runtime.addBinding", serde_json::json!({ "name": "nusVideo" }));
         tab.devtools("Runtime.addBinding", serde_json::json!({ "name": "nusInterstitial" }));
@@ -3000,12 +3053,12 @@ impl BrowserTab {
         tab.devtools("Runtime.addBinding", serde_json::json!({ "name": "nusNotify" }));
         tab.devtools("Page.addScriptToEvaluateOnNewDocument", serde_json::json!({ "source": crate::notices::NOTIFY_JS, "runImmediately": true }));
         tab.devtools("Runtime.evaluate", serde_json::json!({ "expression": crate::notices::NOTIFY_JS }));
-        if !crate::private::enabled() {
+        if tab.shared.borrow().allow_form_helpers {
             tab.devtools("Runtime.addBinding", serde_json::json!({ "name": "nusPassword" }));
-            tab.devtools("Page.addScriptToEvaluateOnNewDocument", serde_json::json!({ "source": crate::passwords::JS }));
-            tab.devtools("Runtime.evaluate", serde_json::json!({ "expression": crate::passwords::JS }));
-            tab.devtools("Page.addScriptToEvaluateOnNewDocument", serde_json::json!({ "source": crate::autofill::JS }));
-            tab.devtools("Runtime.evaluate", serde_json::json!({ "expression": crate::autofill::JS }));
+            // Install the form helpers and their consumers together in each page world.
+            let source = format!("{};\n{}", crate::passwords::JS, crate::autofill::JS);
+            tab.devtools("Page.addScriptToEvaluateOnNewDocument", serde_json::json!({ "source": source, "runImmediately": true }));
+            tab.devtools("Runtime.evaluate", serde_json::json!({ "expression": source }));
         }
         tab.devtools("Page.addScriptToEvaluateOnNewDocument", serde_json::json!({ "source": VIDEO_JS, "runImmediately": true }));
         tab.devtools("Page.addScriptToEvaluateOnNewDocument", serde_json::json!({ "source": PRINT_JS }));
@@ -3114,14 +3167,14 @@ impl BrowserTab {
 
     /// Send a DevTools protocol command; returns its message id.
     /// Fill a saved sign-in into the page world it was asked for.
-    pub fn fill_password(&self, context: i64, user: &str, pass: &str) {
-        self.devtools("Runtime.evaluate", serde_json::json!({ "expression": crate::passwords::fill_js(user, pass), "contextId": context, "silent": true }));
+    pub fn fill_password(&self, context: i64, token: i64, user: &str, pass: Option<&str>) {
+        self.devtools("Runtime.evaluate", serde_json::json!({ "expression": crate::passwords::fill_js(user, pass, token), "contextId": context, "silent": true }));
     }
 
     /// Fill a card, an address or a new password into the form of the
     /// field that asked, in the page world it asked from.
-    pub fn fill_form(&self, context: i64, values: &std::collections::BTreeMap<String, String>) {
-        self.devtools("Runtime.evaluate", serde_json::json!({ "expression": crate::autofill::fill_js(values), "contextId": context, "silent": true }));
+    pub fn fill_form(&self, context: i64, token: i64, values: &std::collections::BTreeMap<String, String>) {
+        self.devtools("Runtime.evaluate", serde_json::json!({ "expression": crate::autofill::fill_js(values, token), "contextId": context, "silent": true }));
     }
 
     /// BROWSER · SCROLLBARS · HIDDEN for this page, live.
@@ -3130,13 +3183,17 @@ impl BrowserTab {
     }
 
     pub fn devtools(&self, method: &str, params: serde_json::Value) -> i32 {
+        Self::devtools_on(self.browser.as_ref(), &self.shared, method, params)
+    }
+
+    pub(crate) fn devtools_on(browser: Option<&Browser>, shared: &SharedRef, method: &str, params: serde_json::Value) -> i32 {
         let id = {
-            let mut s = self.shared.borrow_mut();
+            let mut s = shared.borrow_mut();
             s.next_msg += 1;
             s.next_msg
         };
         let msg = serde_json::json!({ "id": id, "method": method, "params": params }).to_string();
-        if let Some(h) = self.host() {
+        if let Some(h) = browser.and_then(|b| b.host()) {
             h.send_dev_tools_message(Some(msg.as_bytes()));
         }
         id
@@ -3611,13 +3668,26 @@ impl BrowserTab {
     /// reading is left alone however long it is busy (a collection, a
     /// machine short of memory): as in Chrome, unresponsive means it is not
     /// answering you. Chromium's own hang signal (on input) raises it too.
-    pub fn watch(&self) {
-        let expired = self.shared.borrow_mut().check_navigation_deadline(crate::clock::now());
-        if expired { if let Some(b) = &self.browser { b.stop_load(); } }
+    pub fn watch(&self, shown: bool) {
+        let now = crate::clock::now();
+        let resumed = {
+            let mut s = self.shared.borrow_mut();
+            let resumed = s.present(shown && self.browser.is_some(), now);
+            if s.presentation.is_none() { return; }
+            s.check_navigation_deadline(now);
+            resumed
+        };
+        // Release the borrow before either CEF call. Paint callbacks may
+        // arrive synchronously. A resize here can stall the first macOS frame.
+        if resumed {
+            if let Some(h) = self.host() {
+                h.invalidate(PaintElementType::VIEW);
+                h.send_external_begin_frame();
+            }
+        }
         const EVERY: std::time::Duration = std::time::Duration::from_secs(3);
         const HUNG_AFTER: std::time::Duration = std::time::Duration::from_secs(10);
         const WAITED: std::time::Duration = std::time::Duration::from_secs(5);
-        if self.browser.is_none() { return; }
         let ask = {
             let mut s = self.shared.borrow_mut();
             if s.interstitial.is_some() || s.suspended { return; }
@@ -3646,7 +3716,7 @@ impl BrowserTab {
                 s.held_size = None;
                 return;
             }
-            if cfg!(target_os = "macos") && host.is_some() && s.paints == 0 {
+            if cfg!(target_os = "macos") && host.is_some() && s.bind.is_none() {
                 s.held_size = Some((w, h));
                 return;
             }
@@ -3712,7 +3782,7 @@ impl BrowserTab {
         let Some(h) = self.host() else { return };
         let held = {
             let mut s = self.shared.borrow_mut();
-            if s.paints > 0 { s.held_size.take() } else { None }
+            if s.bind.is_some() { s.held_size.take() } else { None }
         };
         if let Some((w, hh)) = held {
             self.resized(w, hh);
@@ -4001,7 +4071,8 @@ mod browser_failure_tests {
         s.aborted("https://page.test/nocontent", "https://page.test/");
         assert_eq!(s.url, "https://page.test/");
         assert!(s.navigation_at.is_none() && s.committed && s.painted_committed);
-        assert!(!s.check_navigation_deadline(at + Duration::from_secs(60)));
+        s.present(true, at);
+        s.check_navigation_deadline(at + Duration::from_secs(60));
         assert!(s.transcript().is_none());
         // A newer load took over: its deadline and address stand.
         s.navigation("https://page.test/next");
@@ -4088,10 +4159,11 @@ mod browser_failure_tests {
         s.navigation("https://silent.test/");
         let at = Instant::now();
         s.navigation_at = Some(at);
-        assert!(!s.check_navigation_deadline(at + Duration::from_secs(29)));
+        s.present(true, at);
+        s.check_navigation_deadline(at + Duration::from_secs(29));
         assert!(s.transcript().is_none());
         // Said, never stopped: the load goes on, and can still arrive.
-        assert!(!s.check_navigation_deadline(at + Duration::from_secs(30)));
+        s.check_navigation_deadline(at + Duration::from_secs(30));
         assert_eq!(s.transcript().unwrap().kind, Kind::Slow);
         assert!(s.loading && s.interstitial.is_none());
         assert_eq!(s.transcript().unwrap().default_act().unwrap().verb, "wait");
@@ -4107,6 +4179,7 @@ mod browser_failure_tests {
         let at = Instant::now();
         let mut s = Shared { url: "https://paint.test/".into(), committed: true,
             navigation_at: Some(at), ..Default::default() };
+        s.present(true, at);
         s.check_navigation_deadline(at + Duration::from_secs(31));
         assert_eq!(s.transcript().unwrap().kind, Kind::Crash);
         assert!(s.transcript().unwrap().body.contains("no frame was displayed"));
@@ -4119,11 +4192,88 @@ mod browser_failure_tests {
     }
 
     #[test]
+    fn background_commit_gets_its_first_frame_after_activation() {
+        let at = Instant::now();
+        let back = at + Duration::from_secs(90);
+        for previously_visible in [false, true] {
+            let mut s = Shared { committed: true, navigation_at: Some(at), opened_at: Some(at),
+                ..Default::default() };
+            if previously_visible { assert!(s.present(true, at)); }
+            assert!(!s.present(false, at + Duration::from_secs(1)));
+            s.check_navigation_deadline(back);
+            assert!(s.transcript().is_none());
+            assert!(s.present(true, back), "request a view paint once on activation");
+            assert!(!s.present(true, back + Duration::from_millis(50)));
+            s.check_navigation_deadline(back + Duration::from_secs(29));
+            assert!(s.transcript().is_none());
+            assert_eq!(s.navigation_at, Some(at), "preserve the actual network timing");
+            s.view_painted();
+            s.check_navigation_deadline(back + Duration::from_secs(60));
+            assert!(s.painted_committed && s.transcript().is_none());
+        }
+    }
+
+    #[test]
+    fn commit_after_a_slow_response_gets_a_separate_paint_budget() {
+        let at = Instant::now();
+        let commit = at + Duration::from_secs(29);
+        let mut s = Shared { navigation_at: Some(at), opened_at: Some(commit),
+            committed: true, loading: true, ..Default::default() };
+        s.present(true, at);
+        s.check_navigation_deadline(commit + Duration::from_secs(1));
+        assert!(s.transcript().is_none());
+        s.check_navigation_deadline(commit + Duration::from_secs(30));
+        assert_eq!(s.transcript().unwrap().kind, Kind::Crash);
+        assert!(s.loading, "waiting for pixels must not stop a live load");
+        s.view_painted();
+        assert!(s.painted_committed && s.transcript().is_none());
+    }
+
+    #[test]
+    fn only_the_transient_frame_error_can_be_dismissed_by_a_paint() {
+        let at = Instant::now();
+        let url = "https://paint.test/";
+        for kind in [Kind::Crash, Kind::Cert, Kind::Unreachable] {
+            let mut s = Shared { navigation_at: Some(at), committed: true,
+                overlay: Some(crate::interstitial::Page::sleep(url, Duration::from_secs(90), true)),
+                ..Default::default() };
+            s.present(true, at);
+            s.check_navigation_deadline(at + Duration::from_secs(30));
+            assert!(s.missing_frame.is_some() && s.overlay.is_none());
+            s.interstitial = Some(crate::interstitial::Page::sample(kind));
+            s.view_painted();
+            assert_eq!(s.transcript().unwrap().kind, kind);
+        }
+        for kind in [Kind::Sleep, Kind::Dialog] {
+            let mut s = Shared { navigation_at: Some(at), committed: true,
+                overlay: Some(crate::interstitial::Page::sample(kind)), ..Default::default() };
+            s.present(true, at);
+            s.check_navigation_deadline(at + Duration::from_secs(30));
+            assert_eq!(s.transcript().unwrap().kind, kind);
+            assert!(s.interstitial.is_none());
+        }
+    }
+
+    #[test]
+    fn resuming_the_event_loop_restarts_the_paint_and_ping_budgets() {
+        let at = Instant::now();
+        let back = at + Duration::from_secs(90);
+        let mut s = Shared { navigation_at: Some(at), committed: true, ..Default::default() };
+        s.present(true, at);
+        s.ping = Some((123, at));
+        assert!(s.present(true, back));
+        assert_eq!(s.ping, Some((123, back)));
+        s.check_navigation_deadline(back);
+        assert!(s.transcript().is_none());
+    }
+
+    #[test]
     fn downloads_and_suspended_pages_are_not_navigation_timeouts() {
         for suspended in [false, true] {
             let at = Instant::now();
             let mut s = Shared { suspended, download_waiting: !suspended,
                 navigation_at: Some(at), ..Default::default() };
+            s.present(true, at);
             s.check_navigation_deadline(at + Duration::from_secs(120));
             assert!(s.transcript().is_none());
         }

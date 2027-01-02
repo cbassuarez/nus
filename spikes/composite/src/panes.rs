@@ -327,6 +327,22 @@ impl App {
         true
     }
 
+    /// The outline and the drop share the part of a tab the user can see.
+    fn pane_row_target(&self, x: f32, y: f32) -> Option<(usize, Rect)> {
+        if !self.sidebar_visible() || !self.showing_tab_rows() {
+            return None;
+        }
+        let sb = self.list_rect();
+        if !sb.contains(x, y) {
+            return None;
+        }
+        let g = self.sidebar_geometry();
+        g.rows.iter().find_map(|&(i, ry, rh)| {
+            let cell = g.clip(sb, ry, rh)?;
+            (cell.contains(x, y) && self.row_visible(i)).then_some((i, cell))
+        })
+    }
+
     /// Release with a pane in hand: onto a row, the NEW TAB row, or nowhere.
     pub(crate) fn pane_drop(&mut self, x: f32, y: f32) {
         let Some((from, right, x0, y0)) = self.pane_drag.take() else { return };
@@ -344,8 +360,7 @@ impl App {
         } else if let Some(d) = self.drop_at(x, y, what) {
             self.apply_drop(what, d);
         } else if self.sidebar_visible() && self.sidebar_rect().contains(x, y) {
-            let g = self.sidebar_geometry();
-            if let Some(&(i, _, _)) = g.rows.iter().find(|&&(_, ry, rh)| y >= ry && y < ry + rh) {
+            if let Some((i, _)) = self.pane_row_target(x, y) {
                 self.move_pane_to(from, right, i);
             } else if self.side_hits.iter().any(|(r, h)| *h == SideHit::NewShell && r.contains(x, y)) {
                 self.activate(from);
@@ -388,13 +403,13 @@ impl App {
         scene.outline(ghost, self.px(m::STRUCTURE), ink);
         self.fonts.draw(scene, strong, ghost.x + self.px(12.0), ghost.y + self.px(17.0), &text);
         // The row under the pointer takes a signal outline when it has room.
-        if self.sidebar_visible() && self.sidebar_rect().contains(mx, my) {
-            let g = self.sidebar_geometry();
-            let sb = self.sidebar_rect();
-            if let Some(&(i, ry, rh)) = g.rows.iter().find(|&&(_, ry, rh)| my >= ry && my < ry + rh) {
-                let room = i != from && self.tabs[i].right.is_none();
-                scene.outline(Rect::new(sb.x + self.px(4.0), ry + self.px(2.0), sb.w - self.px(8.0), rh - self.px(4.0)), self.px(m::STRUCTURE), if room { self.surface.signal } else { t.dim });
-            }
+        if let Some((i, cell)) = self.pane_row_target(mx, my) {
+            let room = i != from && self.tabs[i].right.is_none();
+            let inset = self.px(2.0).min(cell.h / 4.0);
+            let r = Rect::new(cell.x + self.px(4.0), cell.y + inset, cell.w - self.px(8.0), cell.h - 2.0 * inset);
+            scene.layer(Some(cell));
+            scene.outline(r, self.px(m::STRUCTURE), if room { self.surface.signal } else { t.dim });
+            scene.layer(None);
         }
         self.dirty = true;
     }

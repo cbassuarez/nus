@@ -36,10 +36,54 @@ fn due(start: Instant, last: Option<Instant>, every: u64, now: Instant) -> bool 
 }
 
 
+/// A running exchange may already have taken its snapshot. Drain it before
+/// saving the final session, sharing one timeout across every window and the
+/// final exchange. Even on timeout the caller still saves local changes.
+pub(crate) fn drain_for_quit(windows: &mut [App]) -> Instant {
+    use std::time::Duration;
+    let deadline = Instant::now() + Duration::from_secs(8);
+    for app in windows {
+        if !finish_exchange(app.sync.rx.take(), deadline) { return deadline; }
+    }
+    // A closed window can leave a worker without a receiver. Its reservation
+    // is released only once it has written the receipt.
+    while WRITING.load(std::sync::atomic::Ordering::Acquire) {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            tracing::warn!("Timed out waiting for profile writes at quit");
+            break;
+        }
+        std::thread::sleep(left.min(Duration::from_millis(10)));
+    }
+    deadline
+}
+
+fn finish_exchange(rx: Option<Receiver<nus_sync::Report>>, deadline: Instant) -> bool {
+    let Some(rx) = rx else { return true };
+    match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        Ok(report) => {
+            if !report.errors.is_empty() { tracing::warn!("Sync reported errors at quit"); }
+            true
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            tracing::warn!("Sync worker stopped before reporting at quit");
+            true
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            tracing::warn!("Timed out waiting for sync at quit");
+            false
+        }
+    }
+}
+
 pub struct SyncState {
     pub rx: Option<Receiver<nus_sync::Report>>,
     pub last: Option<(Instant, nus_sync::Report)>,
     pub running_since: Option<Instant>,
+    pub snapshot: Option<Receiver<Result<(),String>>>,
+    pub last_snapshot: Option<Instant>,
+    pub schedule: super::sync_watch::Schedule,
+    pub panel: crate::me::sync_panel::Panel,
     pub last_auto: Option<Instant>,
     /// A `nus sync` job on a worker (synccli.rs).
     pub job: Option<crate::synccli::Job>,
@@ -51,13 +95,17 @@ pub struct SyncState {
 
 impl Default for SyncState {
     fn default() -> Self {
-        SyncState { rx: None, last: None, running_since: None, last_auto: None, job: None, forge: None, pair_cancel: None }
+        SyncState { snapshot:None,last_snapshot:None,schedule: Default::default(), panel: Default::default(), rx: None, last: None, running_since: None, last_auto: None, job: None, forge: None, pair_cancel: None }
     }
 }
 
-fn profile_dir() -> PathBuf {
+pub(crate) fn profile_dir() -> PathBuf {
     std::env::current_dir().unwrap_or_default().join("profile")
 }
+
+#[path="sync_receipt.rs"]
+mod receipt;
+pub(crate) use receipt::{SetupRollback,begin_transfer,pending_transfer};
 
 fn key_path() -> PathBuf {
     profile_dir().join("sync").join("key")
@@ -85,13 +133,12 @@ pub fn make_key() -> Result<String, String> {
 
 pub fn write_key(word: &str) -> Result<(), String> {
     let _guard = try_profile_write()?;
-    save_key(word)
-}
-
-pub(crate) fn finish_pairing(word: &str, expected: Option<[u8; nus_sync::KEY_LEN]>) -> Result<(), String> {
-    let _guard = try_profile_write()?;
-    if key() != expected {
-        return Err("The sync key changed during pairing. Start pairing again.".into());
+    if key_path().try_exists().map_err(|e| e.to_string())? {
+        let existing = key().ok_or("Unlock the existing sync key before joining.")?;
+        if nus_sync::decode_key(word.trim()) != Some(existing) {
+            return Err("This device already belongs to another profile. Disconnect and forget that key before joining.".into());
+        }
+        return Ok(());
     }
     save_key(word)
 }
@@ -124,6 +171,7 @@ pub fn set_notes_enabled(enabled: bool) -> Result<(), String> {
 
 pub fn forget_key() -> Result<(), String> {
     let _guard = try_profile_write()?;
+    nus_sync::cancel_preference(&profile_dir()).map_err(|e|e.to_string())?;
     if let Some(k) = key() {
         crate::notes_history::set_enabled(&profile_dir(), &k, false)?;
     }
@@ -134,9 +182,91 @@ pub fn forget_key() -> Result<(), String> {
     }
 }
 
+pub(crate) fn stored_destinations_match(folder: &str, git: &str) -> bool {
+    let Ok(bytes) = std::fs::read(profile_dir().join("settings.json")) else {return false};
+    let Ok(b) = serde_json::from_slice::<serde_json::Value>(&bytes) else {return false};
+    let b = &b["behavior"];
+    b.is_object() && b["sync_folder"].as_str().unwrap_or_default().trim() == folder
+        && b["sync_git"].as_str().unwrap_or_default().trim() == git
+}
+
+pub(crate) fn validate_folder(path: &std::path::Path) -> Result<(),String> {
+    if !path.is_absolute() || !path.is_dir() {
+        return Err("Choose an existing folder using its full path.".into());
+    }
+    let path = path.canonicalize().map_err(|e| e.to_string())?;
+    let profile = profile_dir().canonicalize().map_err(|e| e.to_string())?;
+    if path.starts_with(&profile) || profile.starts_with(&path) {
+        return Err("Choose a dedicated folder outside your NUS profile.".into());
+    }
+    Ok(())
+}
+
 impl App {
+    pub(crate) fn sign_out_sync(&mut self) -> Result<(),String> {
+        let guard=try_profile_write()?;
+        self.refresh_shared_prefs();
+        if let Some(f)=crate::forge::load() {
+            if self.behavior.sync_git==f.clone_url {
+                self.save_destinations(&guard,None,Some(String::new()))?;
+            }
+            if self.behavior.forge_git { crate::forge::set_git_uses(&f.host,false)?; }
+        }
+        crate::forge::forget()?;
+        self.behavior.forge_git=false;
+        self.save_prefs();
+        Ok(())
+    }
+
+    /// One transaction for all windows, the profile card, the settings page and CLI.
+    /// A transport switch never races a running worker or implicitly publishes.
+    pub(crate) fn sync_destinations(&mut self, folder: Option<String>, git: Option<String>) -> Result<(), String> {
+        if crate::private::enabled() { return Err("Sync is unavailable in private windows.".into()); }
+        let guard = try_profile_write()?;
+        self.save_destinations(&guard, folder, git)
+    }
+
+    pub(crate) fn save_destinations(&mut self, _guard:&ProfileWrite, folder:Option<String>,git:Option<String>) -> Result<(),String>{
+        if crate::private::enabled() { return Err("Sync is unavailable in private windows.".into()); }
+        self.refresh_shared_prefs();
+        let old = (self.behavior.sync_folder.clone(), self.behavior.sync_git.clone());
+        let next = (folder.as_deref().unwrap_or(&old.0).trim().to_string(),
+                    git.as_deref().unwrap_or(&old.1).trim().to_string());
+        if !next.0.is_empty() && folder.is_some() {
+            validate_folder(std::path::Path::new(&next.0))?;
+        }
+        if git.is_some() && !next.1.is_empty() {
+            nus_sync::validate_git_remote(&next.1).map_err(|e| e.to_string())?;
+        }
+        let retained = (!old.0.is_empty() && old.0==next.0) || (!old.1.is_empty() && old.1==next.1);
+        self.behavior.sync_folder = next.0.clone();
+        self.behavior.sync_git = next.1.clone();
+        self.save_prefs();
+        if !stored_destinations_match(&next.0, &next.1) {
+            (self.behavior.sync_folder, self.behavior.sync_git) = old;
+            return Err("Could not verify saved sync settings. Check that the profile is writable.".into());
+        }
+        if !retained {
+            nus_sync::cancel_preference(&profile_dir()).map_err(|e|e.to_string())?;
+            receipt::clear()?;
+        }
+        self.sync.last = None;
+        self.sync.last_auto = None;
+        self.sync.schedule = Default::default();
+        Ok(())
+    }
+
+    pub(crate) fn keep_here(&mut self) -> Result<(), String> {
+        self.sync_destinations(Some(String::new()), Some(String::new()))?;
+        if let Some(flow) = self.sync.forge.take() { flow.cancel(); }
+        if let Some(cancel) = self.sync.pair_cancel.take() {
+            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
     /// The carriers the settings name, if any.
-    fn sync_carriers(&self) -> (Option<PathBuf>, Option<String>) {
+    pub(crate) fn sync_carriers(&self) -> (Option<PathBuf>, Option<String>) {
         let b = &self.behavior;
         let folder = (!b.sync_folder.trim().is_empty()).then(|| PathBuf::from(b.sync_folder.trim()));
         let git = (!b.sync_git.trim().is_empty()).then(|| b.sync_git.trim().to_string());
@@ -153,23 +283,23 @@ impl App {
 
     /// Run one exchange on a worker; the report comes back through tick.
     pub(crate) fn sync_now(&mut self) {
-        if self.sync.rx.is_some() { return; }
-        let guard = match try_profile_write() {
-            Ok(guard) => guard,
-            Err(message) => {
-                self.notice_problem("Sync busy", message);
-                return;
-            }
-        };
-        let Some(k) = key() else {
-            self.notice(nus_render::text::icons::LOCK_KEY, "No Sync Key Yet", "nus sync key");
-            return;
-        };
-        let (folder, git) = self.sync_carriers();
-        if folder.is_none() && git.is_none() {
-            self.notice(nus_render::text::icons::NETWORK, "No Sync Carrier", "a folder or a git remote in settings");
-            return;
+        if let Err(e) = self.try_sync_now() {
+            self.notice_problem("Could not start sync", e);
         }
+    }
+
+    pub(crate) fn try_sync_now(&mut self) -> Result<(), String> {
+        if self.sync.rx.is_some() { return Err("Sync is already running.".into()); }
+        if crate::private::enabled() { return Err("Sync is unavailable in private windows.".into()); }
+        let guard = try_profile_write()?;
+        self.refresh_shared_prefs();
+        let spec = self.spec();
+        if !self.has_carrier() { return Err("This device is local. Connect a destination in Profile → Sync.".into()); }
+        if !stored_destinations_match(spec.folder.as_ref().and_then(|f| f.to_str()).unwrap_or_default(),
+            spec.git.as_deref().unwrap_or_default()) {
+            return Err("Your sync destinations changed. Review them before syncing.".into());
+        }
+        let k = key().ok_or("Unlock the saved key or pair with your other device in Profile → Sync.")?;
         self.library.flush(true);
         let profile = profile_dir();
         let session = self.behavior.sync_session;
@@ -180,42 +310,60 @@ impl App {
         if let Err(e) = std::thread::Builder::new()
             .name("sync".into())
             .spawn(move || {
-                let device = crate::me::device();
-                let mut carriers: Vec<(PathBuf, Box<dyn nus_sync::Carrier>)> = Vec::new();
-                if let Some(f) = folder {
-                    carriers.push((f.clone(), Box::new(nus_sync::Folder { root: f })));
-                }
-                if let Some(g) = git {
-                    // A forge's repo speaks with its token, as a header.
-                    let auth = crate::forge::load().filter(|f| f.clone_url == g).and_then(|_| crate::forge::auth_header());
-                    let root = profile.join("sync/git");
-                    carriers.push((root.clone(), Box::new(nus_sync::Git::with_auth(&g, &root, auth))));
-                }
+                let (carriers,errors) = spec.available(&profile);
                 let roots: Vec<_> = carriers.iter().map(|(root, c)| (root.clone(), c.as_ref())).collect();
-                let rep = crate::notes_history::sync(&profile, &device, &k, session, &roots, &busy);
+                let mut rep = match nus_sync::enrollment::device_id(&profile) {
+                    Ok(device) if !roots.is_empty() => crate::notes_history::sync(&profile, &device, &k, session, &roots, &busy),
+                    Ok(_) => nus_sync::Report::default(),
+                    Err(e) => {
+                        tracing::warn!("Could not load the local sync device ID: {e}");
+                        nus_sync::Report {
+                            errors: vec!["Couldn’t open this device’s sync ID. Check that the local profile folder is writable, then retry.".into()],
+                            ..Default::default()
+                        }
+                    },
+                };
+                rep.errors.extend(errors);
+                // The window may already be closing. Finish the receipt under
+                // the same reservation so a later setup cannot lose its marker.
+                if let Err(e) = receipt::record(&profile, &rep) {
+                    rep.errors.push(e);
+                }
                 drop(guard);
                 let _ = tx.send(rep);
             })
         {
             self.sync.rx = None;
             self.sync.running_since = None;
-            self.notice_problem("Could Not Start Sync", e.to_string());
+            return Err(e.to_string());
         }
+        self.sync.last_auto = Some(crate::clock::now());
+        self.sync.schedule.started();
         self.dirty = true;
+        Ok(())
     }
 
     /// Once a loop: the timer, and a finished exchange.
     pub(crate) fn sync_tick(&mut self) {
-        // Check the clock before doing any filesystem or vault work.
-        // The primary window owns the automatic timer for this profile.
-        let every = u64::from(self.behavior.sync_every_min) * 60;
-        if self.sync.rx.is_none() && every > 0 && self.has_carrier()
-            && due(self.started, self.sync.last_auto, every, crate::clock::now())
-            && self.windows.first().is_none_or(|w| w.ordinal == self.ordinal)
-            && !WRITING.load(std::sync::atomic::Ordering::Relaxed)
-        {
-            self.sync.last_auto = Some(crate::clock::now());
-            if key().is_some() { self.sync_now(); }
+        self.sync_panel_tick();
+        if !crate::private::enabled() && self.windows.first().is_none_or(|w| w.ordinal == self.ordinal) {
+            let every = u64::from(self.behavior.sync_every_min) * 60;
+            let now = crate::clock::now();
+            if every > 0 && self.has_carrier() {
+                self.sync.schedule.tick(now, &self.behavior.sync_folder);
+                if self.sync.rx.is_none() && self.sync.job.is_none()
+                    && (!self.me_card.open || (self.me_card.step==Some(crate::me::Step::Key)
+                        && self.me_card.sync_page==crate::me::sync_panel::Page::Transfer))
+                    && !WRITING.load(std::sync::atomic::Ordering::Relaxed)
+                    && self.sync.schedule.ready(now, due(self.started, self.sync.last_auto, every, now))
+                {
+                    if let Err(e) = self.try_sync_now() {
+                        self.sync.last_auto = Some(now);
+                        self.sync.schedule.failed(now);
+                        self.sync.last = Some((now,nus_sync::Report{errors:vec![e],..Default::default()}));
+                    }
+                }
+            }
         }
         // Jobs a terminal started finish here when nobody collects them;
         // collected answers go through `sync job` instead.
@@ -233,14 +381,23 @@ impl App {
         };
         self.sync.rx = None;
         self.sync.running_since = None;
+        if rep.errors.is_empty() {
+            self.dismiss_sync_error();
+        }
         let pulled = !rep.pulled.is_empty();
         let problem = rep.errors.first().cloned();
-        let summary = format!("{} in · {} out{}", rep.pulled.len(), rep.pushed.len(), if rep.kept.is_empty() { String::new() } else { format!(" · {} kept as .lost", rep.kept.len()) });
+        let summary = format!("{} in · {} out{}", rep.pulled.len(), rep.pushed.len(), if rep.kept.is_empty() { String::new() } else { format!(" · {} saved in Sync → Saved versions", rep.kept.len()) });
         if pulled {
             let received = |rel: &str| rep.pulled.iter().any(|(path, _)| path == rel);
+            if received("mercury.json") {
+                crate::mercury::observe_installation(None);
+            }
             if received("settings.json") {
                 self.apply_prefs(crate::prefs::Prefs::load());
                 self.rebuild_theme();
+            }
+            if received("mercury.json") || received("settings.json") {
+                self.refresh_icon();
             }
             if received("me.json") {
                 if let Some(me) = crate::me::Me::load() {
@@ -275,7 +432,11 @@ impl App {
         let previous = self.notes_side.conflicts;
         self.refresh_note_conflicts();
         let conflicts = self.notes_side.conflicts;
-        if pulled || !rep.errors.is_empty() || conflicts > previous {
+        let setting_up=self.me_card.open && self.me_card.step==Some(crate::me::Step::Key) &&
+            self.me_card.sync_page==crate::me::sync_panel::Page::Transfer;
+        if setting_up {
+            self.transfer_result(&rep);
+        } else if pulled || !rep.errors.is_empty() || conflicts > previous {
             match problem {
                 None if conflicts > 0 => self.notice(nus_render::text::icons::PENCIL,
                     "Review Note History", format!("{conflicts} with competing versions · Open Notes → History")),
@@ -283,42 +444,58 @@ impl App {
                 None => self.notice(nus_render::text::icons::NETWORK, "Synced", summary),
             }
         }
+        if rep.errors.is_empty() { self.sync.schedule.succeeded(); }
+        else { self.sync.schedule.failed(crate::clock::now()); }
         self.sync.last = Some((crate::clock::now(), rep));
         self.dirty = true;
     }
 
-    /// At quit: one last exchange, waited on briefly.
-    pub(crate) fn sync_at_quit(&mut self) {
-        if !self.behavior.sync_at_quit || !self.sync_ready() {
+    /// Publish the final saves with the time left after draining older workers.
+    pub(crate) fn sync_at_quit(&mut self, deadline: Instant) {
+        if Instant::now() >= deadline || crate::private::enabled() { return; }
+        self.refresh_shared_prefs();
+        if !self.behavior.sync_at_quit || self.behavior.sync_every_min == 0 || !self.sync_ready() {
             return;
         }
-        self.sync_now();
-        if let Some(rx) = self.sync.rx.take() {
-            let _ = rx.recv_timeout(std::time::Duration::from_secs(8));
+        if Instant::now() >= deadline { return; }
+        if let Err(e) = self.try_sync_now() {
+            tracing::warn!("Could not start final sync: {e}");
+            return;
         }
+        finish_exchange(self.sync.rx.take(), deadline);
     }
 
     /// A line for the settings page.
     pub(crate) fn sync_status(&self) -> String {
+        self.sync_status_with(crate::forge::load().as_ref())
+    }
+
+    pub(crate) fn sync_status_with(&self, account: Option<&crate::forge::Forge>) -> String {
+        if !self.has_carrier() { return "This device only · no sync destination".into(); }
         let key = key().is_some();
         let (f, g) = self.sync_carriers();
         let mut s = String::new();
-        s.push_str(if key { "key on this device" } else { "no key" });
+        s.push_str(if key { "Encrypted" } else { "Waiting for a key" });
         s.push_str(" · ");
         // A forge's repo by its name, not its url.
-        let g = g.map(|g| match crate::forge::load() {
+        let g = g.map(|g| match account {
             Some(f) if f.clone_url == g => f.word(),
-            _ => format!("git {g}"),
+            _ if nus_sync::validate_git_remote(&g).is_ok() => format!("git {g}"),
+            _ => "Git · check repository address".into(),
         });
-        s.push_str(&match (f, g) {
-            (Some(f), Some(g)) => format!("folder {} + {}", f.display(), g),
-            (Some(f), None) => format!("folder {}", f.display()),
+        let folder = f.as_deref().map(crate::me::sync_panel::folder_label);
+        s.push_str(&match (folder, g) {
+            (Some(f), Some(g)) => format!("{f} + {g}"),
+            (Some(f), None) => f,
             (None, Some(g)) => g,
             (None, None) => "no carrier".into(),
         });
+        if pending_transfer().is_some() { s.push_str(" · first transfer pending"); }
         if notes_enabled() { s.push_str(" · personal note history on"); }
         if self.sync.rx.is_some() {
             s.push_str(" · syncing…");
+        } else if self.sync.schedule.pending() {
+            s.push_str(" · changes pending");
         } else if let Some((at, rep)) = &self.sync.last {
             let ago = crate::clock::since(at).as_secs();
             let when = if ago < 60 { format!("{ago}s ago") } else if ago < 3600 { format!("{}m ago", ago / 60) } else { format!("{}h ago", ago / 3600) };
@@ -327,6 +504,9 @@ impl App {
             } else {
                 s.push_str(&format!(" · last {when}: {}", rep.errors[0]));
             }
+        }
+        if self.sync.last.as_ref().is_none_or(|(_,r)| r.pulled.is_empty() && r.pushed.is_empty()) && self.sync.rx.is_none() {
+            if let Some(summary)=receipt::last_success() {s.push_str(&format!(" · {summary}"));}
         }
         s
     }
@@ -346,6 +526,18 @@ mod tests {
         assert!(!due(start, Some(at(30)), 600, at(629)));
         assert!(due(start, Some(at(30)), 600, at(630)));
         assert!(!due(start, None, 0, at(9000)));
+    }
+
+    #[test]
+    fn quit_accepts_a_completed_transfer_but_never_renews_an_expired_budget() {
+        let deadline = Instant::now();
+        let (tx, rx) = channel();
+        assert!(!finish_exchange(Some(rx), deadline));
+        drop(tx);
+        let (tx, rx) = channel();
+        tx.send(nus_sync::Report::default()).unwrap();
+        assert!(finish_exchange(Some(rx), deadline));
+        assert!(finish_exchange(None, deadline));
     }
 
     #[test]
