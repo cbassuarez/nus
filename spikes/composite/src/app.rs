@@ -2287,11 +2287,7 @@ impl App {
 
     /// (top, right, bottom, left) physical px the shell takes from the window.
     fn shell_insets(&self) -> (f32, f32, f32, f32) {
-        let w = self.frame_extent_px();
-        match self.surface.shell {
-            Shell::Band => (w, 0.0, 0.0, 0.0),
-            _ => (w, w, w, w),
-        }
+        self.surface.frame_insets(self.frame_extent_px())
     }
 
     pub fn strip_rect(&self) -> Rect {
@@ -2418,18 +2414,9 @@ impl App {
     /// How much of the desktop a region's ground lets through, as LOOK ·
     /// OPACITY says: PANES thins the panes, CHROME TOO the strip and the
     /// sidebar as well. WHOLE WINDOW keeps every ground opaque and thins
-    /// the finished frame instead (`window_fade`), words and all. Opaque
-    /// wherever the window cannot be see-through.
+    /// the finished frame instead, words and all.
     pub(crate) fn ground_alpha(&self, chrome: bool) -> f32 {
-        use crate::surface::OpacityOn;
-        if !self.target.translucent() {
-            return 1.0;
-        }
-        match self.surface.opacity_on {
-            OpacityOn::Panes if chrome => 1.0,
-            OpacityOn::Panes | OpacityOn::Chrome => self.surface.opacity,
-            OpacityOn::Window => 1.0,
-        }
+        self.surface.ground_alpha(self.target.translucent(), chrome)
     }
 
     /// Write the chrome's own paper, discarding any pane or shadow below it.
@@ -2448,15 +2435,6 @@ impl App {
     /// `color` as thin as the panes are.
     pub(crate) fn pane_paper_of(&self, color: nus_render::Color) -> nus_render::Color {
         [color[0], color[1], color[2], color[3] * self.ground_alpha(false)]
-    }
-
-    /// The whole frame's opacity: below 1 only for WHOLE WINDOW.
-    pub(crate) fn window_fade(&self) -> f32 {
-        if self.target.translucent() && self.surface.opacity_on == crate::surface::OpacityOn::Window {
-            self.surface.opacity
-        } else {
-            1.0
-        }
     }
 
     /// The colour for words on a `fill`: paper or ink, whichever reads
@@ -4470,27 +4448,14 @@ impl App {
         let trial = self.begin_theme_trial();
         let material = if trial.is_some() { self.surface.material } else { material };
         let hidden = if self.settings_preview.is_some() { self.settings_view.take() } else { None };
-        self.build(material);
+        let frame = self.window_frame(&self.target, material, self.frame_extent_px(), arrival_frame);
+        self.build(&frame);
         if hidden.is_some() { self.settings_view = hidden; }
         // A resize or scroll can move a card under or away from the pointer
         // while build refreshes the clipped settings hits, even with motion off.
         self.dirty |= material != self.display_material();
         self.draw_window_shell();
-        // Outside a rounded shell: the desktop, or the opposite theme's paper
-        // where the window cannot be see-through. Elsewhere the chrome's
-        // paper, as thin as LOOK makes the chrome; panes thinner than that
-        // lay their own ground over it (`build`).
-        let clear = if arrival_frame && self.target.translucent() {
-            [0.0; 4]
-        } else if (self.surface.shell_radius > 0.0 || material.has_transmission()) && self.target.translucent() {
-            [0.0; 4]
-        } else if self.surface.shell_radius > 0.0 && !self.target.translucent() {
-            if self.theme.mode == nus_render::Mode::Ink { Theme::paper().paper } else { Theme::ink().paper }
-        } else {
-            let p = self.paper();
-            let a = self.ground_alpha(true);
-            [p[0] * a, p[1] * a, p[2] * a, a]
-        };
+        let clear = frame.clear;
         self.end_theme_trial(trial);
         self.sync_traffic_lights();
         self.sync_webkit();
@@ -4894,7 +4859,7 @@ impl App {
         let _ = dim;
     }
 
-    fn build(&mut self, material: crate::surface::Material) {
+    fn build(&mut self, frame: &crate::carapace::WindowFrame) {
         self.intel.hits.clear();
         self.beat_want = None;
         self.art_deadline = None;
@@ -4920,40 +4885,12 @@ impl App {
         let w = self.target.size.0 as f32;
         let h = self.target.size.1 as f32;
 
-        // Shell + top strip.
-        scene.layer(None);
-        let win = Rect::new(0.0, 0.0, w, h);
-        let radius = self.px(self.surface.shell_radius);
-        scene.corner_radius = radius;
-        scene.fade = Some(self.window_fade()).filter(|&f| f < 1.0);
-        let chrome_a = self.ground_alpha(true);
-        let sw = self.px(self.surface.shell_width);
-        // Hover keeps the hit targets still. Fit that preview within the
-        // empty toolbar margin. Space and applied frames have the full inset.
-        let inset = self.frame_extent_px();
-        let spread = self.dither_fade_px(material).min((inset - sw).max(self.px(6.0)));
-        let extent = (sw + spread).min(inset);
-        // A transparent pixel in Dither or Glass should expose the desktop,
-        // even with opaque toolbars. Leave just the frame clear and supply
-        // the same chrome ground inside it, including for square windows.
-        let transmissive = material.has_transmission() && self.target.translucent();
-        if transmissive || radius > 0.0 || self.arriving() {
-            let (body, inner_radius) = if !transmissive {
-                (win, radius)
-            } else if self.surface.shell == Shell::Band {
-                (Rect::new(0.0, extent, w, h - extent), 0.0)
-            } else {
-                (win.inset(extent), (radius - extent).max(0.0))
-            };
-            let p = self.paper();
-            scene.push(nus_render::Instance::rounded(body, inner_radius, [p[0], p[1], p[2], chrome_a]));
-        }
+        frame.ground(&mut scene);
         // Panes supply their own ground when thinner than the surrounding chrome.
-        if self.ground_alpha(false) < chrome_a {
-            let p = self.paper();
-            self.pane_ground(&mut scene, self.content_rect(), p);
+        if self.ground_alpha(false) < self.ground_alpha(true) {
+            self.pane_ground(&mut scene, self.content_rect(), self.paper());
         }
-        self.draw_frame(&mut scene, win, material, sw, radius, spread);
+        frame.edge(self, &mut scene);
         if !self.focus {
             self.draw_strip(&mut scene);
         }

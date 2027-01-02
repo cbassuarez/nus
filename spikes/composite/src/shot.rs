@@ -926,6 +926,7 @@ impl App {
             "littlekeep" => self.keep_little(),
             "littlekey" => self.shot_key_in(rest, true),
             "littleime" => self.little_ime(rest),
+            "shotlittle" if crate::background_check::enabled() => self.shot_little(rest),
             "assertlittle" => {
                 if rest == "closed" { assert!(self.little.is_none()); }
                 else {
@@ -3790,6 +3791,40 @@ impl App {
                 assert!(rgba[l..r] == before[l..r], "covered page changed sidebar at y={y}");
             }
         }
+    }
+
+    // Read the last presented scenes, including the native targets' clear colors.
+    // The fixture keeps both toolbar centers and the center of the page free.
+    fn shot_little(&mut self, args: &str) {
+        let mut args = args.split_whitespace();
+        let name = args.next().expect("shotlittle <name> <toolbar alpha> <page alpha>");
+        assert!(name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'));
+        let toolbar: u8 = args.next().unwrap().parse().unwrap();
+        let page: u8 = args.next().unwrap().parse().unwrap();
+        let l = self.little.as_ref().expect("little window");
+        let (w, h) = l.target.size;
+        let pixels = self.gpu.snapshot_alpha((w, h), &l.scene, l.clear);
+        let shot = self.shot.as_ref().unwrap();
+        std::fs::create_dir_all(&shot.out).unwrap();
+        write_png(&shot.out.join(format!("{name}-{}.png", shot.face)), w, h, &pixels).unwrap();
+
+        let frame = self.window_frame(&self.target, self.display_material(), self.frame_extent_px(), false);
+        let main = self.gpu.snapshot_alpha(self.target.size, &self.scene, frame.clear);
+        let strip = self.strip_rect();
+        let sample = |data: &[u8], width: u32, y: u32| -> [u8; 4] {
+            let index = ((width * y + width / 2) * 4) as usize;
+            data[index..index + 4].try_into().unwrap()
+        };
+        let scale = l.window.scale_factor() as f32;
+        let regular = sample(&main, self.target.size.0, (strip.y + strip.h / 2.0) as u32);
+        let header = sample(&pixels, w, (l.pane.page.y - 17.0 * scale) as u32);
+        let content = sample(&pixels, w, h / 2);
+        eprintln!("shot: {name} regular={regular:?} little={header:?} page={content:?}");
+        assert!(regular.iter().zip(header).all(|(a, b)| a.abs_diff(b) <= 2), "toolbar mismatch");
+        assert!(header[3].abs_diff(toolbar) <= 1 && content[3].abs_diff(page) <= 1, "opacity mismatch");
+        assert_eq!(l.pane.tab.shared.borrow().origin, (l.pane.page.x, l.pane.page.y));
+        assert_eq!(l.scene.corner_radius, (self.surface.shell_radius * scale).round());
+        if l.scene.corner_radius >= 6.0 { assert_eq!(pixels[3], 0, "opaque corner"); }
     }
 
     /// The colour behind the frame, as the draw computes it.

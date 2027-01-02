@@ -1,5 +1,5 @@
 //! Little nus: a link from another app opens here, in a small floating
-//! window with our band and one page — keep it (Ctrl+Shift+O) and it
+//! window with the current frame and one page — keep it (Ctrl+Shift+O) and it
 //! becomes a tab in the main window; Esc and it is gone. Also the single-
 //! instance handoff that makes that possible, and default-browser
 //! registration (Windows; the others are noted).
@@ -192,9 +192,8 @@ pub struct Little {
     pub focused: bool,
     pub last_frame: Instant,
     pub mods: winit::keyboard::ModifiersState,
-    /// Header hit rects: keep, close.
-    pub keep: Rect,
-    pub close: Rect,
+    pub(crate) clear: nus_render::Color,
+    layout: LittleLayout,
     pub menu: crate::page_menu::LittleMenu,
     clicks: crate::clicks::Counter,
     /// Only buttons whose press reached Chromium can drag or release there.
@@ -210,6 +209,31 @@ pub struct Little {
 
 pub const LITTLE_W: f64 = 560.0;
 pub const LITTLE_H: f64 = 720.0;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct LittleLayout {
+    scale: f32,
+    header: Rect,
+    page: Rect,
+    keep: Rect,
+    close: Rect,
+}
+
+impl LittleLayout {
+    fn new(size: (u32, u32), scale: f32, surface: &crate::surface::Surface) -> Self {
+        let (w, h) = (size.0 as f32, size.1 as f32);
+        let (top, right, bottom, left) = surface.frame_insets(surface.frame_extent(surface.material, scale));
+        let header = Rect::new(left, top, (w - left - right).max(1.0), (34.0 * scale).round());
+        let page = Rect::new(left, header.bottom(), header.w, (h - header.bottom() - bottom).max(1.0));
+        let button = |end: f32, width: f32| {
+            let width = (width * scale).round();
+            Rect::new(end - width, top, width, header.h)
+        };
+        let close = button(header.right(), 30.0);
+        let keep = button(close.x, 38.0);
+        Self { scale, header, page, keep, close }
+    }
+}
 
 fn page_point(page: Rect, scale: f32, (x, y): (f32, f32)) -> (i32, i32) {
     (((x - page.x) / scale).floor() as i32, ((y - page.y) / scale).floor() as i32)
@@ -377,7 +401,10 @@ impl App {
         let Some(pane) = self.new_web_pane(url) else { return };
         window.set_ime_allowed(true);
         self.little_pos = (-1.0, -1.0);
+        let layout = LittleLayout::new(target.size, window.scale_factor() as f32, &self.surface);
         let mut l = Little {
+            layout,
+            clear: [0.0; 4],
             window,
             target,
             scene: Scene::new(),
@@ -385,8 +412,6 @@ impl App {
             focused: true,
             last_frame: crate::clock::now(),
             mods: Default::default(),
-            keep: Rect::new(0.0, 0.0, 0.0, 0.0),
-            close: Rect::new(0.0, 0.0, 0.0, 0.0),
             clicks: Default::default(),
             menu: Default::default(),
             buttons: 0,
@@ -397,30 +422,27 @@ impl App {
         };
         crate::background_check::show(&l.window);
         crate::background_check::focus(&l.window);
-        self.little_layout(&mut l);
+        Self::little_layout(&mut l, layout);
         l.pane.tab.focus(!l.native());
         self.little = Some(l);
     }
 
-    fn little_layout(&self, l: &mut Little) {
-        let scale = l.window.scale_factor() as f32;
-        let (w, h) = (l.target.size.0 as f32, l.target.size.1 as f32);
-        let band = (4.0 * scale).round();
-        let head = (34.0 * scale).round();
-        l.pane.rect = Rect::new(0.0, band + head, w, (h - band - head).max(1.0));
-        l.pane.page = l.pane.rect;
+    fn little_layout(l: &mut Little, layout: LittleLayout) {
+        l.layout = layout;
+        l.menu.close();
+        l.prompt = None;
+        let LittleLayout { page, scale, .. } = layout;
+        l.pane.rect = page;
+        l.pane.page = page;
         {
             let mut s = l.pane.tab.shared.borrow_mut();
-            s.origin = (0.0, band + head);
+            s.origin = (page.x, page.y);
             if let Ok(p) = l.window.outer_position() {
                 s.window_pos = (p.x, p.y);
             }
         }
         l.pane.tab.set_scale(scale);
-        l.pane.tab.resized((w / scale).floor().max(1.0), (l.pane.page.h / scale).floor().max(1.0));
-        let isz = (16.0 * scale).round();
-        l.close = Rect::new(w - 14.0 * scale - isz, band, isz + 14.0 * scale, head);
-        l.keep = Rect::new(l.close.x - 14.0 * scale - isz - 8.0 * scale, band, isz + 22.0 * scale, head);
+        l.pane.tab.resized((page.w / scale).floor().max(1.0), (page.h / scale).floor().max(1.0));
     }
 
     /// A popup is already a live Chromium document. Preserve its opener
@@ -458,7 +480,7 @@ impl App {
         }
     }
 
-    /// Draw the little window: band, header (title · keep · close), page.
+    /// Draw the current frame, title, controls and live page.
     pub fn little_frame(&mut self) {
         let Some(mut l) = self.little.take() else { return };
         if crate::clock::since(l.last_frame).as_millis() < 16 {
@@ -469,21 +491,35 @@ impl App {
         self.little_links(&l);
         let gone = { let s = l.pane.tab.shared.borrow(); s.gone || s.download_only };
         if gone { return; }
+        // A live Look change can move the page without an OS resize event.
+        let scale = l.window.scale_factor() as f32;
+        let layout = LittleLayout::new(l.target.size, scale, &self.surface);
+        if layout != l.layout { Self::little_layout(&mut l, layout); }
         // WebKit creates a real subview. It must be attached to this
         // window, not whichever main window happened to pump last.
         crate::webkit::set_host(&l.window);
         l.pane.tab.tend_native();
         crate::webkit::set_host(&self.window);
         l.pane.tab.begin_frame();
-        let scale = l.window.scale_factor() as f32;
-        let (w, h) = (l.target.size.0 as f32, l.target.size.1 as f32);
+        // Helpers for labels, popups and the frame use the drawing window's scale.
+        let saved = std::mem::replace(&mut self.scale, scale);
+        self.paint_little(&mut l);
+        self.scale = saved;
+        crate::app::upload_glyphs(&mut self.fonts, &self.gpu, &mut self.dirty);
+        l.window.pre_present_notify();
+        self.gpu.render(&mut l.target, &l.scene, l.clear);
+        self.little = Some(l);
+    }
+
+    fn paint_little(&mut self, l: &mut Little) {
+        let LittleLayout { scale, header, keep, close, .. } = l.layout;
+        let head = header.h;
         let t: Theme = self.theme.clone();
         let ink = t.ink;
-        let band = (4.0 * scale).round();
-        let head = (34.0 * scale).round();
+        let frame = self.window_frame(&l.target, self.surface.material, header.y, false);
         l.scene.clear();
-        l.scene.layer(None);
-        l.scene.rect(Rect::new(0.0, 0.0, w, band), self.surface.signal);
+        frame.ground(&mut l.scene);
+        l.clear = frame.clear;
         l.prompt = None;
         let mut request = l.request();
         let (title, url, bind, painted) = {
@@ -494,20 +530,21 @@ impl App {
             }
             (s.title.clone(), s.url.clone(), s.bind.clone(), s.paint_size)
         };
-        let label = Style { font: self.f.ui, px: (m::LABEL_PX * scale).round(), color: ink, tracking: m::LABEL_PX * scale * m::LABEL_TRACKING };
-        let base = band + head / 2.0 + (m::LABEL_PX * scale) / 2.0 - 2.0 * scale;
-        let isz = (16.0 * scale).round();
-        let mut x = 14.0 * scale;
+        let label = self.label();
+        let base = header.y + head / 2.0 + label.px / 2.0 - self.px(2.0);
+        let isz = self.px(16.0);
+        let mut x = header.x + self.px(14.0);
         self.fonts.draw_icon(&mut l.scene, icons::GLOBE, isz, x, base - isz + 2.0 * scale, ink);
         x += isz + 8.0 * scale;
         let shown = if title.is_empty() { url } else { title };
-        let maxw = l.keep.x - 14.0 * scale - x;
+        let maxw = keep.x - 14.0 * scale - x;
         let text = self.fit(label, shown.caps(), maxw.max(0.0));
         self.fonts.draw(&mut l.scene, label, x, base, &text);
         // Keep: arrow-square-in. Close: x.
-        self.fonts.draw_icon(&mut l.scene, icons::OPEN_EXTERNAL, isz, l.keep.x + 8.0 * scale, base - isz + 2.0 * scale, ink);
-        self.fonts.draw_icon(&mut l.scene, icons::CLOSE, isz, l.close.x + 7.0 * scale, base - isz + 2.0 * scale, ink);
-        l.scene.hline(0.0, band + head - scale, w, scale, ink);
+        self.fonts.draw_icon(&mut l.scene, icons::OPEN_EXTERNAL, isz, keep.x + 8.0 * scale, base - isz + 2.0 * scale, ink);
+        self.fonts.draw_icon(&mut l.scene, icons::CLOSE, isz, close.x + 7.0 * scale, base - isz + 2.0 * scale, ink);
+        let rule = self.px(m::HAIRLINE);
+        l.scene.hline(header.x, header.bottom() - rule, header.w, rule, ink);
         // Page.
         l.scene.rect(l.pane.page, t.page);
         if let Some(b) = bind {
@@ -515,9 +552,7 @@ impl App {
             l.scene.layer(None);
         }
         if request.is_none() && !l.native() {
-            let saved = std::mem::replace(&mut self.scale, scale);
             self.draw_page_popups(&mut l.scene, &mut l.pane);
-            self.scale = saved;
             // A long origin must not put Deny outside the window or leave
             // a partial, clickable permission prompt behind the banner.
             if l.pane.perm_hits.iter().any(|(chip, _)| chip.right() > l.pane.page.right()) {
@@ -534,7 +569,7 @@ impl App {
             let bar = Rect::new(page.x, page.y, page.w, head);
             l.scene.rect(bar, ink);
             let style = Style { color: t.paper, ..label };
-            let by = bar.y + base - band;
+            let by = bar.y + base - header.y;
             let (text, primary, dismiss) = if let Some((action, token)) = leave {
                 if l.leave_shown.as_ref().is_none_or(|(shown, _)| *shown != token) {
                     l.leave_shown = Some((token, crate::clock::now()));
@@ -561,22 +596,19 @@ impl App {
                 if ready < 1.0 { l.scene.hline(accept.x, accept.bottom() - 3.0 * scale, accept.w * ready, scale, t.paper); }
             }
             l.prompt = Some((accept, cancel));
-            let shown = self.fit(style, text, (right - 12.0 * scale).max(0.0));
-            self.fonts.draw(&mut l.scene, style, 12.0 * scale, by, &shown);
+            let x = bar.x + self.px(12.0);
+            let shown = self.fit(style, text, (right - x).max(0.0));
+            self.fonts.draw(&mut l.scene, style, x, by, &shown);
         } else if l.pane.perm_hits.is_empty() {
-            self.draw_little_menu(&mut l);
+            self.draw_little_menu(l);
         } else {
             l.menu.close();
         }
-        if l.focused {
-            let th = (m::FLOATING * scale).round();
-            l.scene.push(nus_render::Instance::stroke(Rect::new(0.0, 0.0, w, h), 0.0, th, ink, None, 0.0));
-        }
+        // The page reaches the bottom of this window. Keep its texture under
+        // the curved stroke, including when the window is inactive.
+        l.scene.layer(None);
+        frame.edge(self, &mut l.scene);
         l.scene.finish();
-        crate::app::upload_glyphs(&mut self.fonts, &self.gpu, &mut self.dirty);
-        let clear = self.paper();
-        self.gpu.render(&mut l.target, &l.scene, clear);
-        self.little = Some(l);
     }
 
     /// Keep: the page becomes a tab in the main window.
@@ -621,9 +653,9 @@ impl App {
 
     pub fn little_resized(&mut self, w: u32, h: u32) {
         let Some(mut l) = self.little.take() else { return };
-        l.menu.close();
         l.target.resize(&self.gpu.device, w, h);
-        self.little_layout(&mut l);
+        let layout = LittleLayout::new(l.target.size, l.window.scale_factor() as f32, &self.surface);
+        Self::little_layout(&mut l, layout);
         self.little = Some(l);
     }
 
@@ -725,10 +757,10 @@ impl App {
             return;
         }
         if pressed && button == MouseButton::Left && y >= 0.0 && y < l.pane.rect.y {
-            if l.keep.contains(x, y) {
+            if l.layout.keep.contains(x, y) {
                 return self.keep_little();
             }
-            if l.close.contains(x, y) {
+            if l.layout.close.contains(x, y) {
                 return self.close_little();
             }
             let _ = l.window.drag_window();
@@ -794,6 +826,28 @@ impl App {
 #[cfg(test)]
 mod little_tests {
     use super::*;
+
+    #[test]
+    fn header_buttons_and_page_share_the_applied_frame_insets() {
+        use crate::surface::{Material, Shell, Surface};
+        let mut surface = Surface {
+            shell: Shell::Stroke, shell_width: 4.0, material: Material::Dither,
+            dither_spread: 6.0, ..Default::default()
+        };
+        let a = LittleLayout::new((1120, 1440), 2.0, &surface);
+        assert_eq!(a.header, Rect::new(20.0, 20.0, 1080.0, 68.0));
+        assert_eq!(a.keep.right(), a.close.x);
+        assert_eq!(a.close.right(), a.header.right());
+        assert_eq!(a.page, Rect::new(20.0, 88.0, 1080.0, 1332.0));
+        assert_eq!(page_point(a.page, a.scale, (140.0, 168.0)), (60, 40));
+
+        surface.material = Material::Plain;
+        surface.shell = Shell::Band;
+        let b = LittleLayout::new((700, 900), 1.25, &surface);
+        assert_eq!(b.header, Rect::new(0.0, 5.0, 700.0, 43.0));
+        assert_eq!(b.page, Rect::new(0.0, 48.0, 700.0, 852.0));
+        assert_eq!(b.close.right(), b.page.right());
+    }
 
     #[test]
     fn page_input_uses_its_own_origin_and_display_scale() {
