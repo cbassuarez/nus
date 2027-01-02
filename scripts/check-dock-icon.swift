@@ -1,6 +1,7 @@
 // Native icon regression: compare the packaged and post-exit system images,
 // plus AppKit's restored default captured immediately before quitting.
 import AppKit
+import UniformTypeIdentifiers
 
 let arguments = CommandLine.arguments
 // The Python check supplies only the PID of its own isolated child process.
@@ -12,8 +13,8 @@ if arguments.count == 3 && arguments[1] == "--quit" {
     }
     exit(0)
 }
-guard arguments.count >= 4 else {
-    fatalError("usage: check-dock-icon.swift bundle.app expected.png app-icon.tiff...")
+guard arguments.count >= 5 else {
+    fatalError("usage: check-dock-icon.swift bundle.app expected.png terminus.tiff quit-default.tiff...")
 }
 let bundle = URL(fileURLWithPath: arguments[1])
 let size = 256
@@ -40,10 +41,13 @@ func load(_ path: String) -> NSImage {
     return image
 }
 let expected = pixels(load(arguments[2]))
-func check(_ label: String, _ image: NSImage) {
-    let actual = pixels(image)
-    let error = zip(actual, expected).reduce(0.0) { $0 + abs(Double($1.0) - Double($1.1)) }
+func pixelError(_ actual: [UInt8], _ reference: [UInt8]) -> Double {
+    zip(actual, reference).reduce(0.0) { $0 + abs(Double($1.0) - Double($1.1)) }
         / Double(actual.count) / 255.0
+}
+func check(_ label: String, _ image: NSImage, against references: [[UInt8]]) {
+    let actual = pixels(image)
+    let error = references.map { pixelError(actual, $0) }.min()!
     // Different icon resolutions have slightly different antialiased edges.
     // The old protruding n fails by a wide margin (also checked as a fixture).
     if error >= 0.012 {
@@ -52,8 +56,25 @@ func check(_ label: String, _ image: NSImage) {
     }
     print("PASS \(label): normalized pixel error \(error)")
 }
-let plist = NSDictionary(contentsOf: bundle.appendingPathComponent("Contents/Info.plist"))!
-let resource = plist["CFBundleIconFile"] as! String
-check("packaged icon", load(bundle.appendingPathComponent("Contents/Resources/\(resource)").path))
-check("system icon after exit", NSWorkspace.shared.icon(forFile: bundle.path))
-for path in arguments.dropFirst(3) { check("AppKit icon \(path)", load(path)) }
+func artwork(_ app: URL) -> NSImage {
+    let plist = NSDictionary(contentsOf: app.appendingPathComponent("Contents/Info.plist"))!
+    let resource = plist["CFBundleIconFile"] as! String
+    return load(app.appendingPathComponent("Contents/Resources/\(resource)").path)
+}
+check("packaged icon", artwork(bundle), against: [expected])
+check("running Terminus icon", load(arguments[3]), against: [expected])
+
+// Finder may scale the artwork onto a system tile. The helper ships the
+// identical icon and never changes it at runtime, so it gives us the system
+// rendering without relying on the main app's cached icon or an OS version.
+let helper = bundle.appendingPathComponent("Contents/Frameworks/nus Helper.app")
+check("helper icon", artwork(helper), against: [expected])
+let workspace = NSWorkspace.shared
+let tile = pixels(workspace.icon(forFile: helper.path))
+guard pixelError(tile, pixels(workspace.icon(for: .applicationBundle))) >= 0.012 else {
+    fatalError("Helper resolved to the generic application icon")
+}
+check("system icon after exit", workspace.icon(forFile: bundle.path), against: [tile])
+for path in arguments.dropFirst(4) {
+    check("restored AppKit icon \(path)", load(path), against: [expected, tile])
+}
