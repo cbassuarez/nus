@@ -1,0 +1,38 @@
+name: PR report
+
+on:
+  workflow_run:
+    workflows: ["Dependency review"]
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  report:
+    # workflow_run uses the default branch. Never execute the PR's code,
+    # restore its caches or read its artifacts in this write-capable job.
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.path == '.github/workflows/dependency-review.yml' &&
+      github.event.workflow_run.conclusion != 'cancelled'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: write
+    concurrency:
+      group: nus-report-${{ github.event.workflow_run.head_repository.id }}-${{ github.event.workflow_run.head_branch }}
+      cancel-in-progress: false
+    steps:
+      - name: Read the trusted report script from main
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: scripts/pr_report.py
+          sparse-checkout-cone-mode: false
+      - name: Update one review comment
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/pr_report.py
