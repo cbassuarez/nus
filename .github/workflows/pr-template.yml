@@ -1,0 +1,44 @@
+name: Contribution
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, edited, synchronize, reopened, ready_for_review]
+
+permissions: {}
+
+concurrency:
+  group: pr-template-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  description:
+    name: PR template
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      # Read only the event payload. No checkout, secrets or shell interpolation.
+      - name: Check the four answers
+        shell: python
+        run: |
+          import json
+          import os
+          import re
+
+          with open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8") as event:
+              body = json.load(event)["pull_request"]["body"] or ""
+
+          required = ("Problem and change", "Validation", "Compatibility and risks", "Assistance")
+          body = re.sub(r"<!--.*?(?:-->|\Z)", "", body, flags=re.S)
+          answered = set()
+          for section in re.split(r"(?m)^##[ \t]+", body)[1:]:
+              title, _, answer = section.partition("\n")
+              if answer.strip():
+                  answered.add(title.strip().casefold())
+
+          missing = [title for title in required if title.casefold() not in answered]
+          if missing:
+              for title in missing:
+                  print(f"::error::Add an answer under '## {title}'.")
+              raise SystemExit("Edit the pull request description using .github/PULL_REQUEST_TEMPLATE.md.")
+          print("All four sections have answers.")

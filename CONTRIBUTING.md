@@ -35,10 +35,16 @@ review, however green the CI.
 ## The mechanics
 
 See [the review and build guide](docs/REVIEWING.md) for prerequisites, both
-Rust workspaces, release verification, and the repository map. Branch from
-`main`; use a focused feature branch and open a PR back to `main`. Release tags
-identify immutable packages. A feature branch is not a supported release.
+Rust workspaces, release verification, and the repository map.
 
+Fork the repository and branch from the latest `main`. Open a pull request
+back to `cbassuarez/nus` on `main`. Keep all four headings in the
+[pull request template](.github/PULL_REQUEST_TEMPLATE.md) and answer each
+one. Editing the description reruns the template check.
+
+Before merging, bring the branch up to date with `main`, resolve review
+threads and pass the macOS, Windows and Linux checks. These rules apply
+to maintainers too. Release tags identify immutable packages.
 
 - `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`
   and `cargo test --workspace` must pass; CI runs them on three OSes.

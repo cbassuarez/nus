@@ -1,15 +1,15 @@
 ## Problem and change
 
-<!-- Explain the trigger, previous behavior, and resulting behavior. Link the relevant issue; behavior or design changes should be discussed first. -->
+<!-- What happened before? What happens now? Link the issue or design discussion if there is one. -->
 
 ## Validation
 
-<!-- List commands and results, the OS tested, and any checks you could not run. For app changes, test spikes/composite as well as the root workspace. Distinguish unit/build checks from hands-on behavior. -->
+<!-- Say what you ran, on which OS, and what you saw. Mention anything you couldn't test. For visual changes, include a screenshot or recording. -->
 
 ## Compatibility and risks
 
-<!-- Note changes to profiles, saved data, security boundaries, dependencies, or platform behavior. Write “None” if not applicable. -->
+<!-- Note any effect on saved data, permissions, dependencies or other platforms. Write "None" if there's no impact. -->
 
 ## Assistance
 
-<!-- Disclose AI assistance. You remain responsible for understanding and verifying the change. -->
+<!-- Describe any AI assistance and how you checked the result. Write "None" if you didn't use it. -->
